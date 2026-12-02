@@ -1,0 +1,1307 @@
+<div class="callout key"><span class="lbl">In this phase</span><p>You will pick a database from the questions your app asks rather than from fashion, design indexes and read query plans, choose isolation levels and stop lost updates, model data for MongoDB, DynamoDB and Cassandra, and design replication and failover that survive a real outage.</p></div>
+
+<div class="part-label">Chapter 17 · Choosing a Database</div>
+<section id="choosing-db" data-toc="Choosing a database"><h2>Choosing a database</h2>
+
+<p>There is no best database. There is only the best fit for a given <strong>access pattern</strong>, consistency need, scale and team. Each family makes a different bet:</p>
+<ul>
+  <li><strong>Relational</strong> (PostgreSQL, MySQL): tables with strict schemas, rich queries, joins and transactions.</li>
+  <li><strong>Document</strong> (MongoDB): flexible JSON-like documents, one aggregate per document.</li>
+  <li><strong>Key-value and wide-column</strong> (DynamoDB, Cassandra): huge volumes of predictable lookups by key.</li>
+  <li><strong>Analytical / columnar</strong> (ClickHouse, BigQuery, Snowflake): scan billions of rows to answer aggregate questions.</li>
+  <li><strong>Search</strong> (Elasticsearch, OpenSearch): text matching, relevance and facets.</li>
+  <li><strong>Graph</strong> (Neo4j): follow relationships many hops deep.</li>
+</ul>
+<p>Choosing well means starting from the questions the application will ask the data. Most real systems end up using more than one store. That is called <strong>polyglot persistence</strong>.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Think of a hospital. The <strong>filing cabinet of strict forms</strong> is relational: every form has the same fields and clerks can cross-reference anything. Each <strong>patient's personal folder</strong> is a document store: everything about one patient in one place, in whatever shape it arrived. The <strong>coat check</strong> is key-value: hand over a ticket, get your coat instantly, but you can't ask for "all the red coats". The <strong>statistics office</strong> is analytical: it never cares about one patient, only "average stay by department last year". The <strong>library catalogue</strong> is search: find anything mentioning "diabetes", typos tolerated, ranked by relevance. The <strong>family tree</strong> is graph. A hospital uses all of them, and so do large systems.</p></div>
+
+<h3>How the parts connect</h3>
+<p>One store is the <strong>source of truth</strong>. Everything else is derived from it, usually through change data capture (CDC), and can be rebuilt.</p>
+<pre class="mermaid">
+flowchart LR
+  App[Application services] -->|transactions| DB[("Relational or document DB: source of truth")]
+  App -->|hot lookups| KV["Cache / key-value"]
+  DB -->|CDC stream| K["Kafka / CDC pipeline"]
+  K --> S[Search engine]
+  K --> A[(Columnar analytics DB)]
+  K --> L[Object storage data lake]
+  A --> BI[Dashboards / BI]
+  App -->|full-text queries| S
+</pre>
+
+<h3>Start with access patterns</h3>
+<p>Before you name any database, write these six things in the design doc:</p>
+<ol>
+  <li><strong>Entities and relationships.</strong> Orders, items, suppliers, invoices. One-to-many, many-to-many.</li>
+  <li><strong>The top 10 queries</strong> with frequency and latency targets. For example: "get order by ID: 2,000/s, p99 under 20 ms"; "list a tenant's orders by date, paginated: 300/s"; "monthly spend by supplier per tenant: 20/min, under 2 s".</li>
+  <li><strong>Write patterns.</strong> Rate, size, hot spots, bursts. Append-only, or updates in place?</li>
+  <li><strong>Consistency per operation.</strong> Which updates must be atomic together?</li>
+  <li><strong>Data size and growth.</strong> Today, in a year, in three years. Retention.</li>
+  <li><strong>Operational constraints.</strong> Team skills, managed vs self-hosted, budget, compliance (data residency, encryption).</li>
+</ol>
+
+<div class="quiz" data-id="db-1">
+  <p class="qq">A teammate opens the design doc with "We'll use Cassandra because it scales". What's the strongest pushback?</p>
+  <ol>
+    <li>Cassandra is too old to use for new services</li>
+    <li data-correct>We haven't listed the queries, write patterns and consistency needs yet, so we can't judge any fit</li>
+    <li>We should use MongoDB because it also scales</li>
+    <li>Scaling never matters for a new service</li>
+  </ol>
+  <div class="why"><p>The choice must follow the access patterns. Cassandra may well be right for a huge write-heavy time series, but it is painful for ad-hoc queries and multi-row transactions. Swapping in another "scalable" name repeats the same mistake.</p></div>
+</div>
+
+<h3>OLTP vs OLAP</h3>
+<div class="tbl"><table><thead><tr><th></th><th>OLTP (transactional)</th><th>OLAP (analytical)</th></tr></thead><tbody>
+<tr><td>Typical query</td><td>Read or write a few rows by key</td><td>Scan and aggregate millions to billions of rows</td></tr>
+<tr><td>Latency</td><td>Milliseconds</td><td>Hundreds of ms to seconds</td></tr>
+<tr><td>Concurrency</td><td>Thousands of small queries per second</td><td>Fewer, heavier queries</td></tr>
+<tr><td>Storage layout</td><td>Row-oriented</td><td>Column-oriented</td></tr>
+<tr><td>Examples</td><td>PostgreSQL, MySQL, MongoDB, DynamoDB</td><td>ClickHouse, BigQuery, Snowflake, Redshift, Druid</td></tr>
+</tbody></table></div>
+<div class="callout warn"><span class="lbl">Watch out</span><p>Running heavy analytics on the OLTP primary is one of the most common causes of production slowdowns. Separate the two early (chapter 22).</p></div>
+
+<div class="quiz" data-id="db-2">
+  <p class="qq">Which query belongs on an OLAP store rather than the OLTP primary?</p>
+  <ol>
+    <li>Fetch order 991 with its lines for the order page</li>
+    <li>Decrement stock for one SKU when an order is placed</li>
+    <li data-correct>Total spend by supplier and month across 2 billion line items</li>
+  </ol>
+  <div class="why"><p>An aggregate across billions of rows is a scan, which is what column stores are built for. The other two touch a handful of rows by key and need transactions: classic OLTP.</p></div>
+</div>
+
+<h3>The main families</h3>
+<div class="tbl"><table><thead><tr><th>Family</th><th>Examples</th><th>Strengths</th><th>Weaknesses</th><th>Good for</th></tr></thead><tbody>
+<tr><td>Relational</td><td>PostgreSQL, MySQL/MariaDB, SQL Server, Oracle; distributed SQL: CockroachDB, YugabyteDB, Spanner, TiDB</td><td>SQL, joins, constraints, transactions, mature tooling, flexible for questions you don't know yet</td><td>Schema changes need care at scale; scaling writes horizontally needs sharding or distributed SQL</td><td>The default for business data with relationships and transactions</td></tr>
+<tr><td>Document</td><td>MongoDB, Couchbase, Firestore, Cosmos DB</td><td>Flexible schema; one aggregate (order plus items) per document; built-in sharding; natural JSON</td><td>Cross-document joins limited or slow; schema discipline moves into the app; multi-document transactions (MongoDB 4.0+) cost more</td><td>Content, catalogues, user profiles, event data, varied shapes</td></tr>
+<tr><td>Key-value</td><td>Redis, DynamoDB (simple use), Riak, etcd</td><td>Simple, very fast lookups by key, easy to scale</td><td>Anything not by key is limited or needs secondary indexes</td><td>Sessions, caches, config</td></tr>
+<tr><td>Wide-column</td><td>Cassandra, ScyllaDB, HBase, Bigtable (DynamoDB often grouped here)</td><td>Massive write throughput, linear scaling, multi-DC replication, predictable latency at scale</td><td>Design a table per query; no joins; limited ad-hoc queries; eventually consistent by default</td><td>Time series, IoT, inboxes, activity feeds</td></tr>
+<tr><td>Columnar analytical</td><td>ClickHouse, BigQuery, Snowflake, Redshift, Druid, Pinot, DuckDB (local)</td><td>Fast aggregation over huge data; compression</td><td>Not for high-rate single-row updates or transactions</td><td>Dashboards, BI</td></tr>
+<tr><td>Search</td><td>Elasticsearch, OpenSearch, Solr, Meilisearch, Typesense</td><td>Full-text, relevance, facets, fuzzy matching, log search</td><td>Not a source of truth; near-real-time; needs operational care</td><td>Product search, logs</td></tr>
+<tr><td>Time series</td><td>TimescaleDB, InfluxDB, Prometheus, QuestDB</td><td>Time partitioning, downsampling, retention policies</td><td>Narrow purpose</td><td>Metrics, sensor data</td></tr>
+<tr><td>Graph</td><td>Neo4j, Neptune, JanusGraph</td><td>Deep traversal ("friends of friends who bought X")</td><td>Niche skills; harder to scale</td><td>Fraud rings, recommendations</td></tr>
+<tr><td>Vector</td><td>pgvector, Pinecone, Weaviate, Milvus, Qdrant; vector search in OpenSearch, Elasticsearch, MongoDB</td><td>Similarity search over embeddings</td><td>Young ecosystem</td><td>AI features, semantic search</td></tr>
+</tbody></table></div>
+<p><strong>Object storage</strong> (S3, GCS, Azure Blob) is not a database, but it is the right home for files and data lakes (chapter 24).</p>
+
+<h3>A decision guide</h3>
+<div class="tbl"><table><thead><tr><th>If you need…</th><th>Start with</th></tr></thead><tbody>
+<tr><td>Business transactions, relationships, flexible queries</td><td>PostgreSQL or MySQL</td></tr>
+<tr><td>Flexible document shapes, aggregate-oriented access, built-in sharding</td><td>MongoDB or a managed document DB</td></tr>
+<tr><td>Single-digit-ms key lookups at any scale, serverless ops, known access patterns</td><td>DynamoDB (or Bigtable, Cosmos DB)</td></tr>
+<tr><td>Very high write throughput, multi-region active-active, time-ordered data</td><td>Cassandra / ScyllaDB</td></tr>
+<tr><td>Dashboards and analytics over billions of rows</td><td>ClickHouse, BigQuery, Snowflake</td></tr>
+<tr><td>Text search, facets, typo tolerance</td><td>Elasticsearch / OpenSearch</td></tr>
+<tr><td>Global strong consistency with SQL</td><td>Spanner, CockroachDB, YugabyteDB</td></tr>
+<tr><td>Caching, counters, rate limits, leaderboards</td><td>Redis / Valkey</td></tr>
+<tr><td>Files, backups, data lake</td><td>Object storage</td></tr>
+</tbody></table></div>
+
+<div class="sort" data-id="db-pick" data-title="Which database for this workload?" data-bins="Relational|Key-value / wide-column|Columnar OLAP|Search">
+  <p>Drop each workload in the family you'd start with.</p>
+  <ul>
+    <li data-bin="Relational">Invoices with their lines and a stock update that must commit together<span class="note">Multi-row transactions and constraints are the relational sweet spot.</span></li>
+    <li data-bin="Key-value / wide-column">20,000 sensor readings per second, read back by sensor and time<span class="note">High write volume with a fixed query shape fits Cassandra or DynamoDB.</span></li>
+    <li data-bin="Columnar OLAP">Monthly spend by category over 2 billion line items<span class="note">Aggregations over billions of rows need a column store.</span></li>
+    <li data-bin="Search">"panner" should find "paneer", with facets by brand<span class="note">Fuzzy matching and relevance ranking are what search engines do.</span></li>
+    <li data-bin="Key-value / wide-column">Session lookup by session ID, p99 under 5 ms at any scale<span class="note">A pure lookup by key: the simplest key-value use.</span></li>
+    <li data-bin="Relational">Admin screens with filters nobody has thought of yet<span class="note">Ad-hoc queries over related data favour SQL.</span></li>
+    <li data-bin="Search">Searching application logs for an error string over the last hour<span class="note">Log search is a classic Elasticsearch/OpenSearch use.</span></li>
+  </ul>
+</div>
+
+<h3>PostgreSQL as the "default"</h3>
+<p>Many teams start with PostgreSQL because it covers a lot of ground:</p>
+<ul>
+  <li>relational data, plus <strong>JSONB</strong> documents with indexes;</li>
+  <li>basic full-text search, geospatial with <strong>PostGIS</strong>;</li>
+  <li>time series with the TimescaleDB extension or native partitioning;</li>
+  <li>vector search with <strong>pgvector</strong>;</li>
+  <li>queues with <code>SKIP LOCKED</code>;</li>
+  <li>logical replication for CDC.</li>
+</ul>
+<p>One well-understood database run well usually beats five specialised ones run poorly. Move a workload out when it clearly outgrows Postgres or starts hurting the primary workload.</p>
+
+<h3>Managed vs self-hosted</h3>
+<p>Managed databases (RDS/Aurora, Cloud SQL/AlloyDB, Azure Database, MongoDB Atlas, DynamoDB, Cosmos DB, ClickHouse Cloud and so on) handle backups, patching, failover and monitoring. They cost more per unit of hardware but usually less in total once you count engineer time and incidents. Self-hosting makes sense with strong in-house expertise, special requirements, or very large scale where the price gap is big.</p>
+
+<h3>Cost and lock-in</h3>
+<ul>
+  <li><strong>Pricing models differ wildly:</strong> provisioned instances (RDS), per request (DynamoDB on-demand), per byte scanned (BigQuery on-demand), per compute time (Snowflake credits). A query pattern that is cheap on one can be expensive on another.</li>
+  <li><strong>Lock-in:</strong> proprietary APIs (DynamoDB, Firestore, Cosmos DB, Spanner) are harder to leave than Postgres- or MySQL-compatible services. Sometimes the lock-in is worth it.</li>
+</ul>
+
+<div class="quiz" data-id="db-3">
+  <p class="qq">A dashboard on BigQuery on-demand runs <code>SELECT *</code> over a 4 TB table every 5 minutes. What is the first thing to worry about?</p>
+  <ol>
+    <li>Row locks on the table</li>
+    <li data-correct>Cost: on-demand pricing charges per byte scanned, so every refresh scans terabytes</li>
+    <li>Replication lag to the read replicas</li>
+  </ol>
+  <div class="why"><p>BigQuery bills by bytes scanned, so the query shape drives the bill. Select only needed columns, partition and cluster the table, or use materialized views. Locks and replicas are OLTP concerns, not the issue here.</p></div>
+</div>
+
+<h3>Worked example: stores for a procurement platform</h3>
+<p>Illustrative workloads:</p>
+<ol>
+  <li>Purchase orders, invoices, goods-received notes (GRNs), suppliers, users. Transactions needed: an invoice, its lines and the stock update together. About 500 writes/s peak, 5,000 reads/s, 2 TB in 3 years.</li>
+  <li>Supplier catalogues: attributes vary by category (dairy has fat %, vegetables have grade). 30M products, updated nightly, queried by ID and by search.</li>
+  <li>Product search with typo tolerance: "panner" should find "paneer".</li>
+  <li>Dashboards: spend by supplier, category and outlet over time, across 2 billion line items.</li>
+  <li>POS sales events from restaurants: 20,000 events/s at dinner peak, kept 2 years, queried by outlet and time.</li>
+  <li>Uploaded invoice PDFs and images.</li>
+</ol>
+<details class="try"><summary>Try it yourself first, then reveal the worked answer</summary>
+<div class="tbl"><table><thead><tr><th>Workload</th><th>Choice</th><th>Why</th><th>Rejected, and why</th></tr></thead><tbody>
+<tr><td>1. Core transactions</td><td>Managed PostgreSQL, partitioned by tenant later</td><td>Transactions, constraints, joins</td><td>MongoDB: multi-entity transactions everywhere. DynamoDB: ad-hoc queries needed.</td></tr>
+<tr><td>2. Catalogue</td><td>PostgreSQL JSONB for attributes (MongoDB if a separate catalogue team has wildly varying schemas)</td><td>Varied attributes with GIN indexes; one less system</td><td>A separate DB early adds ops cost</td></tr>
+<tr><td>3. Search</td><td>OpenSearch/Elasticsearch fed by CDC</td><td>Relevance, fuzzy matching, facets</td><td>Postgres full-text: weaker typo tolerance and relevance tuning</td></tr>
+<tr><td>4. Dashboards</td><td>ClickHouse (or BigQuery/Snowflake) fed by CDC</td><td>Fast aggregation over billions of rows</td><td>A Postgres replica: too slow at this size</td></tr>
+<tr><td>5. POS events</td><td>Kafka → ClickHouse; raw events to object storage</td><td>High write volume, time-based queries</td><td>Cassandra: great writes, but analytics is the main use</td></tr>
+<tr><td>6. Files</td><td>Object storage + CDN</td><td>Cheap, durable</td><td>Database BLOBs: expensive, bloat backups</td></tr>
+</tbody></table></div>
+<p>The catalogue in PostgreSQL JSONB, with a GIN index for containment and an expression index for ranges:</p>
+<pre><code>CREATE TABLE products (
+  id bigint PRIMARY KEY,
+  supplier_id bigint NOT NULL,
+  category text NOT NULL,
+  name text NOT NULL,
+  attrs jsonb NOT NULL DEFAULT '{}'
+);
+CREATE INDEX products_attrs_gin ON products USING gin (attrs jsonb_path_ops);
+
+-- Dairy with fat &gt;= 4: a partial expression index makes the range fast
+CREATE INDEX products_fat ON products (((attrs-&gt;&gt;'fat_pct')::numeric)) WHERE category = 'dairy';
+SELECT id, name FROM products
+WHERE category = 'dairy' AND (attrs-&gt;&gt;'fat_pct')::numeric &gt;= 4;
+
+-- Containment query served by the GIN index
+SELECT id, name FROM products WHERE attrs @&gt; '{"organic": true}';</code></pre>
+<p>The same item as a MongoDB document:</p>
+<pre><code>db.products.insertOne({
+  _id: 99812, supplierId: 417, category: "dairy", name: "Paneer 1kg",
+  attrs: { fatPct: 4.5, organic: true, shelfLifeDays: 7 }
+});
+db.products.createIndex({ category: 1, "attrs.fatPct": 1 });
+db.products.find({ category: "dairy", "attrs.fatPct": { $gte: 4 } });</code></pre>
+<p>And if orders had gone into DynamoDB, a single-table sketch shows the "design per access pattern" mindset:</p>
+<div class="tbl"><table><thead><tr><th>PK</th><th>SK</th><th>Attributes</th></tr></thead><tbody>
+<tr><td><code>TENANT#t1</code></td><td><code>ORDER#2026-11-27#o99</code></td><td>status, total</td></tr>
+<tr><td><code>ORDER#o99</code></td><td><code>META</code></td><td>supplier, createdAt</td></tr>
+<tr><td><code>ORDER#o99</code></td><td><code>LINE#001</code></td><td>sku, qty, price</td></tr>
+</tbody></table></div>
+<p>"Orders for tenant t1 in November" becomes <code>PK = TENANT#t1 AND begins_with(SK, 'ORDER#2026-11')</code>. Every new query pattern may need a new GSI: powerful but rigid.</p>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Database</th><th>Model</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>PostgreSQL</td><td>Relational (+JSONB, extensions)</td><td>Feature-rich, standards, extensions, community</td><td>Write scaling beyond one node needs sharding (Citus)</td><td>Default for most business apps</td></tr>
+<tr><td>MySQL</td><td>Relational</td><td>Very widely deployed; simple replication; Vitess for sharding</td><td>Fewer advanced SQL features (gap narrowing)</td><td>Web apps, MySQL-skilled teams</td></tr>
+<tr><td>MongoDB</td><td>Document</td><td>Flexible schema, built-in sharding, Atlas</td><td>Limited joins; schema drift risk</td><td>Varied, aggregate-shaped data</td></tr>
+<tr><td>DynamoDB</td><td>Key-value / wide-column</td><td>Serverless, predictable latency, massive scale</td><td>Access patterns must be known; ad-hoc is hard; AWS only</td><td>High-scale key access on AWS</td></tr>
+<tr><td>Cassandra / ScyllaDB</td><td>Wide-column</td><td>Write throughput, multi-DC, no single point of failure</td><td>Query-per-table modeling; tombstones; ops expertise</td><td>Huge write volumes, time-ordered data</td></tr>
+<tr><td>CockroachDB / YugabyteDB / Spanner / TiDB</td><td>Distributed SQL</td><td>SQL + horizontal scale + strong consistency</td><td>Higher per-write latency; cost; complexity</td><td>Global or very large transactional workloads</td></tr>
+<tr><td>ClickHouse / BigQuery / Snowflake</td><td>Columnar OLAP</td><td>Fast analytics</td><td>Not OLTP</td><td>Analytics (ch 22)</td></tr>
+<tr><td>Elasticsearch / OpenSearch</td><td>Search</td><td>Text search, aggregations</td><td>Not a source of truth</td><td>Search (ch 23)</td></tr>
+<tr><td>Redis</td><td>In-memory KV</td><td>Speed, data structures</td><td>Memory-bound</td><td>Caching and fast state (ch 10)</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="db-monday" data-title="Monday 10 a.m. slowdown">
+  <div class="step" data-step="start">
+    <p>Every Monday at 10:00 the app slows down. The PostgreSQL primary sits at 100% CPU for 40 minutes. <code>pg_stat_activity</code> shows six sessions from user <code>bi_reader</code> running <code>GROUP BY supplier_id, date_trunc('month', created_at)</code> over <code>order_lines</code>, each running for 12+ minutes. What do you do right now?</p>
+    <button data-go="scaleup">Double the primary's instance size</button>
+    <button data-go="kill">Cancel the long BI queries and point the dashboards at a read replica</button>
+    <button data-go="index">Add an index on <code>created_at</code> to speed up the reports</button>
+  </div>
+  <div class="step" data-step="scaleup" data-end="bad"><p>A bigger box takes a restart or a failover in the middle of the incident, costs double every hour of the week, and the next quarter's dashboards will eat the extra CPU too. You treated the symptom of mixing OLAP into OLTP with money.</p></div>
+  <div class="step" data-step="index" data-end="meh"><p>Building an index on a huge table during the incident adds load, and an index barely helps a query that aggregates most of the table anyway. It might shave a bit, but the root cause, scans on the primary, is untouched.</p></div>
+  <div class="step" data-step="kill">
+    <p><code>SELECT pg_cancel_backend(pid)</code> on the six sessions brings CPU down to 35%. The dashboards now hit a replica and take 4 minutes each. Next week, how do you fix this for good?</p>
+    <button data-go="cdc">Stream changes with CDC into ClickHouse and give the BI role a <code>statement_timeout</code> on Postgres</button>
+    <button data-go="morereplicas">Add three more replicas just for BI</button>
+    <button data-go="schedule">Ask management to look at dashboards only on Sunday nights</button>
+  </div>
+  <div class="step" data-step="cdc" data-end="good"><p>Right. Analytics belongs in a column store, fed by CDC so the source of truth stays in Postgres. A <code>statement_timeout</code> on reporting roles makes sure nobody can accidentally run a 12-minute scan on the primary again.</p></div>
+  <div class="step" data-step="morereplicas" data-end="meh"><p>It keeps the primary safe, but row-store replicas are still slow at aggregating billions of rows, long queries on replicas cause replay conflicts and lag, and you now pay for three full copies of the database.</p></div>
+  <div class="step" data-step="schedule" data-end="bad"><p>Working around the business is not a fix. The workload will grow and someone will run the report on Monday anyway.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>App slows every Monday 10 a.m.; DB CPU 100%</td><td>Dashboards run heavy <code>GROUP BY</code> on the OLTP primary</td><td>Kill the long queries; move dashboards to a replica</td><td>CDC into an analytics DB; statement timeouts for reporting users</td></tr>
+<tr><td><code>price</code> is sometimes a number, sometimes a string, sometimes missing; reports wrong</td><td>No schema validation; several app versions wrote different shapes</td><td>Normalise with a migration script</td><td><code>$jsonSchema</code> validators in MongoDB; typed models; a schema version field</td></tr>
+<tr><td>DynamoDB <code>ProvisionedThroughputExceededException</code> with plenty of total capacity</td><td>Partition key is <code>date</code>, so all of today's writes hit one partition</td><td>Switch to on-demand temporarily; retry with backoff</td><td>High-cardinality keys; write sharding (<code>date#0..N</code>); review access patterns</td></tr>
+<tr><td>After an Elasticsearch failure, some product data is gone for good</td><td>New fields were written only to the search index</td><td>Rebuild from whatever sources remain</td><td>Search is always derived; source of truth is a durable DB; test the rebuild pipeline</td></tr>
+<tr><td>Frequent incidents in rarely touched systems (a forgotten Cassandra cluster ran out of disk)</td><td>Every feature picked its own DB; the team can't run them all</td><td>Fix the outage</td><td>Consolidate onto fewer stores; prefer managed; a "technology radar" of approved choices</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><ul>
+  <li>Write access patterns and consistency needs into the design doc before naming a database.</li>
+  <li>One source of truth per piece of data. Every other store is derived and rebuildable.</li>
+  <li>Default to a boring relational database until a specific workload proves otherwise.</li>
+  <li>Count operational cost: every new database means backups, upgrades, monitoring, on-call and expertise.</li>
+  <li>Separate OLTP and OLAP early.</li>
+  <li>On pay-per-query systems, model the bill with real query patterns.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>How do you choose a database?</div><div>From access patterns, consistency needs, scale, cost and team skills, written down before naming a product.</div></div>
+  <div class="fc"><div>OLTP vs OLAP</div><div>OLTP: row stores, few rows by key, milliseconds. OLAP: column stores, scan and aggregate billions of rows. Keep them apart.</div></div>
+  <div class="fc"><div>Why PostgreSQL as the default?</div><div>Relational plus JSONB, full-text, PostGIS, pgvector, SKIP LOCKED queues and logical replication: one well-run DB covers a lot.</div></div>
+  <div class="fc"><div>Query-first modeling</div><div>Key-value and wide-column stores need tables and keys designed around the exact queries you'll run.</div></div>
+  <div class="fc"><div>Polyglot persistence</div><div>Several stores, each for its job, with one source of truth and the rest derived via CDC and rebuildable.</div></div>
+  <div class="fc"><div>Hidden cost of a new database</div><div>Backups, upgrades, monitoring, on-call and expertise. Five databases run poorly lose to one run well.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>How do you choose a database for a new service? What questions do you ask first?</summary><div class="a">
+<p><strong>Clarify the workload</strong> before naming any product. I ask for: the entities and relationships; the top queries with rates and latency targets ("get order by ID, 2,000/s, p99 20 ms"); write rate, size, burstiness and whether writes are appends or updates; which operations must be atomic together; data size now and in three years plus retention; and constraints such as team skills, managed vs self-hosted, budget and data residency.</p>
+<p><strong>Then match.</strong> Related business data with transactions and unknown future queries points to PostgreSQL or MySQL. Known key lookups at huge scale point to DynamoDB. Massive time-ordered writes across regions point to Cassandra. Aggregations go to a column store, and text search to a search engine.</p>
+<p><strong>Trade-offs:</strong> I default to a boring relational DB and add specialised stores only when a workload proves it, because each one carries operational cost. I keep one source of truth and feed derived stores with CDC.</p>
+</div></details>
+<details class="q"><summary>Compare relational, document, key-value and wide-column databases with an example use for each.</summary><div class="a">
+<ul>
+<li><strong>Relational</strong> (PostgreSQL): tables, schemas, joins, ACID. Example: orders, invoices and stock that must change together.</li>
+<li><strong>Document</strong> (MongoDB): flexible JSON documents, each holding an aggregate. Example: a product catalogue where attributes vary by category, or user profiles.</li>
+<li><strong>Key-value</strong> (Redis, DynamoDB): get and put by key, very fast. Example: sessions, feature flags, rate-limit counters.</li>
+<li><strong>Wide-column</strong> (Cassandra): partition key plus sorted clustering columns, built for huge write throughput and multi-DC. Example: IoT readings by sensor and time, or a messaging inbox.</li>
+</ul>
+<p>The trade-off runs from query flexibility (relational) towards predictable scale with fixed queries (key-value, wide-column).</p>
+</div></details>
+<details class="q"><summary>What's the difference between OLTP and OLAP? Why separate them?</summary><div class="a">
+<p>OLTP handles many small reads and writes of a few rows by key, in milliseconds, with transactions, on row-oriented storage. OLAP runs fewer, heavier queries that scan and aggregate millions or billions of rows, on column-oriented storage that reads only the needed columns and compresses well.</p>
+<p>Separate them because analytical scans compete for CPU, I/O and buffer cache with latency-sensitive transactions. The classic incident is a Monday-morning dashboard pinning the primary at 100% CPU. Feed the OLAP store via CDC or ETL, and set statement timeouts on reporting roles so nobody scans the primary by accident.</p>
+</div></details>
+<details class="q"><summary>When would you choose MongoDB over PostgreSQL, and vice versa?</summary><div class="a">
+<p><strong>MongoDB</strong> when the data is naturally document-shaped and read as a whole (an order with its items, a profile), shapes vary a lot, the team wants built-in sharding, and most operations touch one document so you rarely need multi-document transactions.</p>
+<p><strong>PostgreSQL</strong> when there are many relationships and many-to-many joins, multi-entity transactions are common, ad-hoc reporting matters, or strong constraints are needed. With JSONB and GIN indexes, Postgres also covers "some flexible attributes" without a second system.</p>
+<p>Risks either way: MongoDB needs schema discipline (<code>$jsonSchema</code> validators, typed models); Postgres needs sharding or distributed SQL once writes outgrow one node.</p>
+</div></details>
+<details class="q"><summary>Why must you know access patterns before designing a DynamoDB or Cassandra schema?</summary><div class="a">
+<p>Both only serve queries efficiently by key. In DynamoDB, a query must name a partition key and can only filter on the sort key, so anything else needs a GSI or a full Scan, which is slow and expensive. In Cassandra, the partition key decides which nodes hold the data and the clustering columns decide sort order; a query without the partition key needs <code>ALLOW FILTERING</code>, which is a red flag.</p>
+<p>So you list the queries first and design keys, sort orders, duplicated tables and GSIs to answer each one. A new query later may need a new table or index plus a backfill. That rigidity is the price of predictable latency at scale.</p>
+</div></details>
+<details class="q"><summary>What is polyglot persistence, and what are its risks?</summary><div class="a">
+<p>Using several data stores in one system, each for what it does best: Postgres for transactions, Redis for hot lookups, OpenSearch for search, ClickHouse for analytics, S3 for files.</p>
+<p>Risks: <strong>operational load</strong> (every store needs backups, upgrades, monitoring, on-call skills); <strong>consistency</strong> between stores (dual writes drift, so use CDC or an outbox); <strong>accidental sources of truth</strong> (data that exists only in the search index is lost when the cluster dies); and cost. Mitigate with one source of truth per piece of data, CDC-fed derived stores, tested rebuild pipelines, managed services and an approved technology list.</p>
+</div></details>
+<details class="q"><summary>What does distributed SQL (Spanner, CockroachDB) offer, and what does it cost?</summary><div class="a">
+<p><strong>Offers:</strong> SQL, ACID transactions and strong consistency, with automatic sharding and horizontal scaling across nodes and even regions. Data is split into ranges replicated with consensus (Paxos/Raft), so you get no manual sharding and survive node or zone loss without data loss.</p>
+<p><strong>Costs:</strong> each write needs a consensus round trip, so per-write latency is higher, especially across regions. Cross-range transactions need coordination. It is more expensive and complex to operate and tune (hot ranges, locality settings), and some Postgres features or extensions are missing. Choose it for global or very large transactional workloads where you have outgrown one node and can't accept application-level sharding.</p>
+</div></details>
+<details class="q"><summary>Should search indexes ever be a source of truth? Why or why not?</summary><div class="a">
+<p>No. Search engines are near-real-time (refresh intervals), have weaker durability and transaction guarantees, and are often re-indexed when mappings change. If a field lives only in the index, a cluster failure or a bad reindex loses it for good.</p>
+<p>Keep the truth in a durable database and feed search through CDC or an outbox. Make the index rebuildable from the source, and test that rebuild regularly so you know how long it takes.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 18 · Relational Databases in Depth</div>
+<section id="relational" data-toc="Indexes, transactions, isolation"><h2>Relational databases in depth: indexes, transactions and isolation</h2>
+
+<p>Three ideas decide how fast and how correct a relational database is:</p>
+<ul>
+  <li><strong>Indexes</strong> are sorted lookup structures that find rows without reading the whole table. The right one turns a 3-second query into 3 milliseconds.</li>
+  <li><strong>Transactions</strong> group changes so they all happen or none do, survive crashes and respect the rules.</li>
+  <li><strong>Isolation levels</strong> decide what concurrent transactions can see of each other. Weaker levels are faster but allow anomalies such as lost updates and phantom rows.</li>
+</ul>
+<p>A senior engineer can read a query plan, design indexes from real queries, pick an isolation level, and avoid locking trouble.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A table with no index is a library where books sit in the order they arrived: to find one, you walk every shelf. An <strong>index</strong> is the card catalogue sorted by title. A second catalogue by author is a second index, and both must be updated whenever a book arrives, which is why indexes slow writes. A <strong>transaction</strong> is checking out three books at once: all three are recorded or none are. <strong>Isolation</strong> is about two librarians working at once: can one see the other's half-finished paperwork?</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TD
+  Q[SQL query] --> P[Parser]
+  P --> O["Planner / optimizer (uses statistics)"]
+  O --> IS[Index scan]
+  O --> SS[Sequential scan]
+  O --> J["Join: nested loop / hash / merge"]
+  IS & SS & J --> E[Executor]
+  E --> BP[Buffer pool in memory]
+  BP -->|miss| DF[Data files]
+  E -->|changes| W["Write-ahead log (fsync on commit)"]
+</pre>
+
+<h3>How data is stored</h3>
+<ul>
+  <li>Rows live in fixed-size <strong>pages</strong>: 8 KB in PostgreSQL, 16 KB by default in MySQL InnoDB.</li>
+  <li><strong>PostgreSQL</strong> keeps rows in an unordered <strong>heap</strong>; indexes point at row locations.</li>
+  <li><strong>InnoDB</strong> stores rows inside the primary-key B-tree (a <strong>clustered index</strong>). Secondary indexes hold the primary key, so a secondary lookup does a second lookup by PK.</li>
+  <li>So in InnoDB a <strong>random UUID primary key</strong> scatters inserts across the tree (page splits, poor locality). Sequential keys (auto-increment, UUIDv7, ULID) append at the end.</li>
+  <li>The <strong>buffer pool</strong> caches pages in memory. If hot data and indexes fit, queries are fast; if not, disk I/O dominates.</li>
+</ul>
+
+<h3>B-tree indexes</h3>
+<p>The default index nearly everywhere is the B-tree (strictly a B+ tree): a balanced tree of sorted keys. Lookups, range scans and sorted reads cost O(log n). The rules that matter:</p>
+<ol>
+  <li><strong>Leftmost prefix.</strong> An index on <code>(tenant_id, status, created_at)</code> serves filters on <code>tenant_id</code>; on <code>tenant_id AND status</code>; and on those plus a <code>created_at</code> range. It does <em>not</em> serve a filter on <code>status</code> alone.</li>
+  <li><strong>Equality first, then range or sort.</strong> <code>WHERE tenant_id = ? AND status = ? ORDER BY created_at DESC LIMIT 50</code> wants <code>(tenant_id, status, created_at)</code>.</li>
+  <li><strong>Covering indexes</strong> hold every column the query needs, so the table is never touched (an "index-only scan"). PostgreSQL: <code>INCLUDE (col)</code>. MySQL: add the columns to the index.</li>
+  <li><strong>Selectivity.</strong> A column with few distinct values (a boolean <code>is_active</code>) rarely helps alone. A <strong>partial index</strong> (<code>WHERE is_active</code>) can.</li>
+  <li><strong>Functions break index use.</strong> <code>WHERE lower(email) = ?</code> needs an expression index on <code>lower(email)</code>. <code>WHERE created_at::date = '2026-11-27'</code> won't use an index on <code>created_at</code>; write a range instead.</li>
+  <li><strong>Leading wildcards</strong> (<code>LIKE '%paneer'</code>) can't use a B-tree. Use trigram indexes (<code>pg_trgm</code>) or a search engine.</li>
+  <li><strong>Every index costs writes and space.</strong> Each insert updates every index. Drop unused ones: PostgreSQL <code>pg_stat_user_indexes.idx_scan = 0</code>; MySQL <code>sys.schema_unused_indexes</code>.</li>
+</ol>
+<div class="tbl"><table><thead><tr><th>Other index type</th><th>Use</th></tr></thead><tbody>
+<tr><td>Hash</td><td>Equality only</td></tr>
+<tr><td>GIN (Postgres)</td><td>Arrays, JSONB, full-text</td></tr>
+<tr><td>GiST / SP-GiST</td><td>Geometry, ranges</td></tr>
+<tr><td>BRIN</td><td>Very large, naturally ordered tables such as time series: tiny and cheap</td></tr>
+<tr><td>FULLTEXT (MySQL)</td><td>Basic text search</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="rel-1">
+  <p class="qq">You have an index on <code>(tenant_id, status, created_at)</code>. Which query can it NOT serve efficiently?</p>
+  <ol>
+    <li><code>WHERE tenant_id = 5</code></li>
+    <li><code>WHERE tenant_id = 5 AND status = 'PAID' ORDER BY created_at DESC</code></li>
+    <li data-correct><code>WHERE status = 'PAID'</code></li>
+    <li><code>WHERE tenant_id = 5 AND status = 'PAID' AND created_at &gt; now() - interval '1 day'</code></li>
+  </ol>
+  <div class="why"><p>A composite B-tree is sorted by its first column first. Without <code>tenant_id</code> the database can't jump into the tree; <code>status</code> values are scattered under every tenant. The others all use a leftmost prefix.</p></div>
+</div>
+
+<div class="quiz" data-id="rel-2">
+  <p class="qq">Which predicate lets PostgreSQL use a plain B-tree index on <code>created_at</code>?</p>
+  <ol>
+    <li><code>WHERE created_at::date = '2026-11-27'</code></li>
+    <li data-correct><code>WHERE created_at &gt;= '2026-11-27' AND created_at &lt; '2026-11-28'</code></li>
+    <li><code>WHERE date_trunc('day', created_at) = '2026-11-27'</code></li>
+  </ol>
+  <div class="why"><p>Wrapping the column in a cast or function hides it from the index, which stores raw <code>created_at</code> values. A half-open range on the raw column is index-friendly. You could also build an expression index, but rewriting the query is simpler.</p></div>
+</div>
+
+<h3>Reading query plans</h3>
+<p><code>EXPLAIN</code> shows the plan. <code>EXPLAIN ANALYZE</code> runs the query and shows real times and row counts. Careful: it really executes the statement, so wrap writes in a transaction and roll back.</p>
+<div class="tbl"><table><thead><tr><th>You see</th><th>It suggests</th></tr></thead><tbody>
+<tr><td>Seq Scan on a big table for a selective query</td><td>Missing or unused index</td></tr>
+<tr><td>Estimated rows far from actual rows</td><td>Stale statistics (run <code>ANALYZE</code>) or correlated columns</td></tr>
+<tr><td>Nested Loop with a large outer side</td><td>Possibly slow; a hash join may be better</td></tr>
+<tr><td>Sort Method: external merge Disk</td><td>Not enough <code>work_mem</code>, or no index for the <code>ORDER BY</code></td></tr>
+<tr><td>Large "Rows Removed by Filter"</td><td>Index not selective enough</td></tr>
+<tr><td>High <code>Buffers: shared read</code></td><td>Reading from disk, not cache (use <code>EXPLAIN (ANALYZE, BUFFERS)</code>)</td></tr>
+</tbody></table></div>
+<p><strong>MySQL:</strong> in <code>EXPLAIN</code>, <code>type: ALL</code> means a full scan; <code>ref</code>, <code>range</code> and <code>eq_ref</code> mean index use. Check <code>key</code>, <code>rows</code>, and <code>Extra</code> for <code>Using filesort</code> or <code>Using temporary</code>. <code>EXPLAIN ANALYZE</code> exists from 8.0.18.</p>
+
+<h3>Worked example: a slow orders list</h3>
+<pre><code>SELECT id, supplier_id, total, created_at
+FROM orders
+WHERE tenant_id = 812 AND status = 'PENDING'
+ORDER BY created_at DESC
+LIMIT 50;</code></pre>
+<p>Illustrative numbers: 120M rows, an existing index on <code>(tenant_id)</code>, p99 2.4 s. The plan:</p>
+<pre><code>Limit (actual time=2380..2380 rows=50)
+  -&gt; Sort (Sort Key: created_at DESC) (Sort Method: top-N heapsort)
+     -&gt; Index Scan using orders_tenant_idx on orders (rows=410000)
+          Index Cond: (tenant_id = 812)
+          Filter: (status = 'PENDING') Rows Removed by Filter: 395000
+          Buffers: shared hit=1200 read=88000</code></pre>
+<details class="try"><summary>Try it yourself first: what's wrong, and what index fixes it?</summary>
+<p><strong>Diagnosis:</strong> the index finds all 410,000 rows of this large tenant, throws away 395,000 by filter, then sorts the rest. 88,000 pages come from disk.</p>
+<p><strong>Fix:</strong> a composite index in equality → equality → sort order, covering the selected columns:</p>
+<pre><code>CREATE INDEX CONCURRENTLY orders_tenant_status_created
+  ON orders (tenant_id, status, created_at DESC) INCLUDE (supplier_id, total);</code></pre>
+<p>The new plan is <code>Index Only Scan ... rows=50</code> with a few buffer hits, and p99 drops to about 3 ms. <code>CONCURRENTLY</code> builds the index without blocking writes in PostgreSQL; MySQL 8 builds most secondary indexes online with <code>ALGORITHM=INPLACE, LOCK=NONE</code>.</p>
+</details>
+
+<div class="order" data-id="rel-explain" data-title="Diagnose a slow query">
+  <p>Put the steps of diagnosing a slow query in a sensible order.</p>
+  <ol>
+    <li>Find the top queries by total time in <code>pg_stat_statements</code></li>
+    <li>Run <code>EXPLAIN (ANALYZE, BUFFERS)</code> on the worst one</li>
+    <li>Compare estimated and actual rows; look for seq scans, filters and disk sorts</li>
+    <li>Design an index from the query: equality columns, then range or sort, then covering</li>
+    <li>Build it with <code>CREATE INDEX CONCURRENTLY</code></li>
+    <li>Re-run <code>EXPLAIN ANALYZE</code> and watch p99 in production</li>
+  </ol>
+  <div class="why"><p>Start with the queries that cost the most in aggregate, not the one someone complained about. Read the real plan before changing anything, design the index from the query shape, build it without locking writes, and verify with measurements.</p></div>
+</div>
+
+<h3>Transactions and ACID</h3>
+<div class="tbl"><table><thead><tr><th>Letter</th><th>Means</th><th>Implemented by</th></tr></thead><tbody>
+<tr><td>Atomicity</td><td>All or nothing</td><td>Undo and redo logs</td></tr>
+<tr><td>Consistency</td><td>Constraints (PK, FK, unique, check) hold after every transaction</td><td>Constraint checks</td></tr>
+<tr><td>Isolation</td><td>Concurrent transactions interfere only as much as the level allows</td><td>MVCC and locks</td></tr>
+<tr><td>Durability</td><td>Committed changes survive a crash</td><td>WAL (Postgres) / redo log (InnoDB), fsynced on commit</td></tr>
+</tbody></table></div>
+<p>Durability settings trade safety for speed. PostgreSQL <code>synchronous_commit=off</code> or MySQL <code>innodb_flush_log_at_trx_commit=2</code> can lose the last moments of commits on a crash in return for throughput. Use them only knowingly.</p>
+<div class="callout key"><span class="lbl">Key idea</span><p>Keep transactions short. Long ones hold locks, block vacuum in Postgres, grow undo logs in InnoDB and cause replication lag. Never call an external API or wait for user input inside a transaction.</p></div>
+
+<h3>Concurrency anomalies</h3>
+<div class="tbl"><table><thead><tr><th>Anomaly</th><th>What happens</th><th>Example</th></tr></thead><tbody>
+<tr><td>Dirty read</td><td>You see another transaction's uncommitted changes</td><td>Seeing a payment that later rolls back</td></tr>
+<tr><td>Non-repeatable read</td><td>The same row read twice gives different values</td><td>A price changes between two reads in one transaction</td></tr>
+<tr><td>Phantom read</td><td>The same query returns new rows the second time</td><td>A new order appears when "count orders" is re-run</td></tr>
+<tr><td>Lost update</td><td>Two read-modify-write cycles overwrite each other</td><td>Two clerks both set stock = 10 − 1 = 9 instead of 8</td></tr>
+<tr><td>Write skew</td><td>Two transactions read overlapping data, write different rows, and together break a rule</td><td>Two doctors each check "at least one other doctor is on call" and both go off call</td></tr>
+</tbody></table></div>
+
+<h3>Isolation levels</h3>
+<div class="tbl"><table><thead><tr><th>Level</th><th>Prevents</th><th>PostgreSQL</th><th>MySQL InnoDB</th></tr></thead><tbody>
+<tr><td>Read uncommitted</td><td>Nothing much</td><td>Behaves as read committed</td><td>Allows dirty reads</td></tr>
+<tr><td>Read committed</td><td>Dirty reads</td><td><strong>Default.</strong> Each statement sees a fresh snapshot</td><td>Each statement sees the latest committed data</td></tr>
+<tr><td>Repeatable read</td><td>+ non-repeatable reads</td><td>Snapshot for the whole transaction; also prevents phantoms; detects some write conflicts (serialization errors)</td><td><strong>Default.</strong> Consistent snapshot for plain reads; locking reads use next-key/gap locks against phantoms</td></tr>
+<tr><td>Serializable</td><td>All anomalies</td><td>Serializable Snapshot Isolation (SSI): detects dangerous patterns and aborts one transaction</td><td>Turns plain SELECTs into locking reads; more blocking</td></tr>
+</tbody></table></div>
+<ul>
+  <li>Most apps run at read committed (Postgres default) or repeatable read (MySQL default). <strong>Neither prevents lost updates in read-modify-write code by default.</strong></li>
+  <li>Serializable is safest but causes aborts (Postgres) or blocking (MySQL). Apps must retry on serialization failures, <code>SQLSTATE 40001</code>.</li>
+  <li>Know your database's real behaviour, not just the level's name.</li>
+</ul>
+
+<div class="quiz" data-id="rel-3">
+  <p class="qq">Two on-call doctors each run "SELECT count(*) FROM on_call WHERE shift = 42" (result 2), then each removes themselves. Both commit, leaving nobody on call. Which anomaly is this, and which level stops it?</p>
+  <ol>
+    <li>Dirty read; read committed stops it</li>
+    <li>Lost update; repeatable read stops it</li>
+    <li data-correct>Write skew; serializable stops it</li>
+    <li>Phantom read; read uncommitted stops it</li>
+  </ol>
+  <div class="why"><p>Each transaction reads overlapping data and writes a <em>different</em> row, so no row-level conflict is visible. Snapshot isolation (Postgres repeatable read) lets both commit. Serializable (SSI in Postgres) detects the read-write dependency and aborts one. <code>SELECT ... FOR UPDATE</code> on the rows read also works.</p></div>
+</div>
+
+<h3>Preventing lost updates</h3>
+<ol>
+  <li><strong>Atomic updates</strong> (best when possible): <code>UPDATE stock SET qty = qty - 1 WHERE sku = ? AND qty &gt;= 1</code>.</li>
+  <li><strong>Pessimistic locking:</strong> <code>SELECT ... FOR UPDATE</code> locks the row until commit; others wait. Use <code>NOWAIT</code> or <code>SKIP LOCKED</code> for queue-like patterns.</li>
+  <li><strong>Optimistic locking:</strong> a <code>version</code> column. <code>UPDATE ... SET ..., version = version + 1 WHERE id = ? AND version = ?</code>. Zero rows updated means someone else got there first: reload and retry, or tell the user. Great for low-contention edits like forms and admin screens.</li>
+  <li><strong>Serializable isolation</strong> with retries.</li>
+  <li><strong>Unique constraints</strong> stop duplicate inserts under concurrency. Let the database enforce it.</li>
+</ol>
+<p>The buggy code: two warehouse staff receive stock for one SKU at the same moment.</p>
+<pre><code>qty = db.fetch_one("SELECT qty FROM stock WHERE sku=%s", sku)
+db.execute("UPDATE stock SET qty=%s WHERE sku=%s", (qty + received, sku))</code></pre>
+<p>Fix with an atomic update:</p>
+<pre><code>db.execute("UPDATE stock SET qty = qty + %s WHERE sku = %s", (received, sku))</code></pre>
+<p>Optimistic locking for an editable form (TypeScript):</p>
+<pre><code>const res = await db.query(
+  `UPDATE suppliers SET name=$1, gstin=$2, version=version+1
+    WHERE id=$3 AND version=$4`, [name, gstin, id, expectedVersion]);
+if (res.rowCount === 0) throw new ConflictError("Someone else edited this supplier. Please reload.");</code></pre>
+<p>Java/JPA does the same with <code>@Version</code>: it adds <code>WHERE version = ?</code> and throws <code>OptimisticLockException</code> on conflict.</p>
+<pre><code>@Entity
+public class Supplier {
+    @Id Long id;
+    String name;
+    @Version Long version;
+}</code></pre>
+<p>Retrying serialization failures and deadlocks in Go (pgx), with growing jittered sleeps:</p>
+<pre><code>func withSerializableRetry(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) error {
+    for attempt := 0; attempt &lt; 5; attempt++ {
+        err := pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{IsoLevel: pgx.Serializable}, fn)
+        var pgErr *pgconn.PgError
+        if errors.As(err, &amp;pgErr) &amp;&amp; (pgErr.Code == "40001" || pgErr.Code == "40P01") {
+            time.Sleep(time.Duration(attempt*attempt*10+rand.Intn(20)) * time.Millisecond)
+            continue
+        }
+        return err
+    }
+    return errors.New("too many serialization retries")
+}</code></pre>
+
+<div class="quiz" data-id="rel-4">
+  <p class="qq">An admin form edits supplier details. Conflicts are rare but must not silently overwrite. What's the best fit?</p>
+  <ol>
+    <li><code>SELECT ... FOR UPDATE</code> when the form opens, held until save</li>
+    <li data-correct>A version column checked in the <code>UPDATE ... WHERE id = ? AND version = ?</code></li>
+    <li>Raise the isolation level to read committed</li>
+  </ol>
+  <div class="why"><p>Holding a row lock while a human edits a form keeps a transaction open for minutes, which is exactly what you must never do. Read committed is already the Postgres default and doesn't stop lost updates. Optimistic locking costs nothing until a real conflict, then tells the user to reload.</p></div>
+</div>
+
+<h3>Locks and deadlocks</h3>
+<ul>
+  <li><strong>Kinds of lock:</strong> row locks (<code>FOR UPDATE</code>, updates), table locks (some DDL), advisory locks (<code>pg_advisory_lock</code>).</li>
+  <li><strong>Deadlock:</strong> T1 locks A and wants B; T2 locks B and wants A. The database detects it and aborts one (<code>deadlock detected</code>, MySQL error 1213). Fix: lock rows in a consistent order (sorted by ID), keep transactions short, retry on deadlock.</li>
+  <li><strong>Lock queues and DDL:</strong> in Postgres, <code>ALTER TABLE</code> needs an <code>ACCESS EXCLUSIVE</code> lock. If a long query holds a conflicting lock, the ALTER waits, and <em>every new query queues behind the ALTER</em>. A two-second migration can freeze the table. Set <code>lock_timeout</code> in migrations.</li>
+</ul>
+
+<h3>MVCC and vacuum</h3>
+<p>Postgres and InnoDB both use <strong>MVCC</strong> (multi-version concurrency control): readers see a snapshot and don't block writers.</p>
+<ul>
+  <li><strong>PostgreSQL</strong> keeps old row versions in the table; <strong>autovacuum</strong> cleans them. Long-running transactions block cleanup and cause bloat. Vacuum also prevents <strong>transaction ID wraparound</strong>, a serious failure if ignored.</li>
+  <li><strong>InnoDB</strong> keeps old versions in undo logs. Long transactions grow the <em>history list length</em>, slowing everything.</li>
+</ul>
+
+<h3>Connection management</h3>
+<p>Each Postgres connection is a process with its own memory, so thousands of connections hurt. Pool them: in the app (HikariCP, pgx pool, node-postgres Pool, SQLAlchemy) and/or with an external pooler (PgBouncer in transaction mode, pgcat, Odyssey, RDS Proxy; ProxySQL for MySQL). A good shape: a small DB connection count, often a few times the CPU core count, shared by many app instances.</p>
+
+<div class="quiz" data-id="rel-5">
+  <p class="qq">Autoscaling takes the app from 20 to 60 pods, each with a pool of 20. Postgres <code>max_connections</code> is 500. What happens?</p>
+  <ol>
+    <li>Nothing; the pools share connections across pods</li>
+    <li data-correct>The pods want 1,200 connections, so new ones fail with "too many clients already"</li>
+    <li>Postgres queues the extra connections until memory runs out</li>
+  </ol>
+  <div class="why"><p>Total connections = instances × pool size. 60 × 20 = 1,200, far over 500. Each pool is private to its pod. Put PgBouncer or RDS Proxy in front and budget connections across the fleet.</p></div>
+</div>
+
+<h3>Diagnostic queries to keep handy</h3>
+<pre><code>-- PostgreSQL: what is running and waiting?
+SELECT pid, state, wait_event_type, wait_event, now() - xact_start AS xact_age, left(query, 120)
+FROM pg_stat_activity WHERE state &lt;&gt; 'idle' ORDER BY xact_age DESC NULLS LAST;
+
+-- PostgreSQL: top queries by total time (needs pg_stat_statements)
+SELECT calls, round(total_exec_time) AS total_ms, round(mean_exec_time,1) AS mean_ms, left(query,120)
+FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 10;
+
+-- PostgreSQL: unused indexes
+SELECT relname, indexrelname, idx_scan, pg_size_pretty(pg_relation_size(indexrelid))
+FROM pg_stat_user_indexes WHERE idx_scan = 0 ORDER BY pg_relation_size(indexrelid) DESC;
+
+-- MySQL: running queries, InnoDB status, full scans
+SHOW FULL PROCESSLIST;
+SHOW ENGINE INNODB STATUS\G
+SELECT * FROM sys.statements_with_full_table_scans LIMIT 10;</code></pre>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Purpose</th><th>Notes</th></tr></thead><tbody>
+<tr><td>PostgreSQL vs MySQL</td><td>Engines</td><td>Postgres: richer SQL, extensions, SSI serializable. MySQL: clustered PK, simple ops, Vitess ecosystem</td></tr>
+<tr><td>pg_stat_statements / MySQL Performance Schema and sys</td><td>Query statistics</td><td>Top queries by total time</td></tr>
+<tr><td>auto_explain / slow query log</td><td>Capture slow plans</td><td>Log plans above a threshold</td></tr>
+<tr><td>PgBouncer / pgcat / RDS Proxy / ProxySQL</td><td>Connection pooling</td><td>Transaction pooling breaks session features (prepared statements without support, <code>SET</code>, advisory locks): check compatibility</td></tr>
+<tr><td>pgBadger, pganalyze, Percona PMM, Datadog DBM</td><td>Analysis and monitoring</td><td>Trend slow queries, index advice</td></tr>
+<tr><td>gh-ost, pt-online-schema-change (MySQL); pg_repack, pgroll, Reshape (Postgres)</td><td>Online schema change</td><td>Avoid long locks in migrations</td></tr>
+<tr><td>ORMs (Prisma, TypeORM, Sequelize, SQLAlchemy, Hibernate, GORM)</td><td>Data access</td><td>Watch for N+1 queries and hidden transactions</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="rel-migration" data-title="The migration that froze orders">
+  <div class="step" data-step="start">
+    <p>14:02, during a deploy. Every query on <code>orders</code> hangs. Connections pile up and the API returns 504s. <code>pg_stat_activity</code> shows <code>ALTER TABLE orders ADD COLUMN ...</code> waiting on a lock, a 25-minute-old reporting query on <code>orders</code>, and 300 sessions waiting behind the ALTER. What do you do?</p>
+    <button data-go="cancel">Cancel the migration (or the report) to release the queue</button>
+    <button data-go="restart">Restart PostgreSQL</button>
+    <button data-go="wait">Wait; the ALTER only takes 2 seconds</button>
+  </div>
+  <div class="step" data-step="restart" data-end="bad"><p>A restart kills every connection, causes a much longer outage than the lock queue, and teaches you nothing. The migration will hit the same report on the next try.</p></div>
+  <div class="step" data-step="wait" data-end="bad"><p>The ALTER itself is fast, but it can't start until the 25-minute report finishes, and every new query waits behind it. You might wait many more minutes with the table frozen.</p></div>
+  <div class="step" data-step="cancel">
+    <p>You run <code>pg_cancel_backend</code> on the ALTER. The queue drains in seconds and latency recovers. How do you stop this happening again?</p>
+    <button data-go="locktimeout">Set <code>lock_timeout = '3s'</code> in migrations with retries, and keep long reports off the primary</button>
+    <button data-go="night">Run all migrations at 3 a.m. from now on</button>
+    <button data-go="noddl">Ban schema changes on <code>orders</code></button>
+  </div>
+  <div class="step" data-step="locktimeout" data-end="good"><p>With a lock timeout, a blocked migration gives up after 3 seconds instead of freezing the table, and a retry loop tries again. Moving reports to a replica or OLAP store removes the long lock holders. Online schema-change tools and expand/contract migrations finish the job.</p></div>
+  <div class="step" data-step="night" data-end="meh"><p>Fewer users notice, but a nightly batch or report can still hold a lock at 3 a.m. and the same queue forms. The mechanism isn't fixed.</p></div>
+  <div class="step" data-step="noddl" data-end="bad"><p>The product still needs to evolve. Banning change just pushes teams into risky workarounds.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>All queries on <code>orders</code> hang 90 s during a deploy</td><td><code>ALTER TABLE ... ADD COLUMN ... DEFAULT</code> waited for ACCESS EXCLUSIVE behind a long report; everything queued behind it</td><td>Cancel the migration or the report</td><td><code>SET lock_timeout = '3s'</code> with retries; no long queries on the primary; online schema change; expand/contract</td></tr>
+<tr><td><code>deadlock detected</code> spikes during a nightly price import</td><td>Parallel workers update overlapping rows in different orders</td><td>Reduce parallelism</td><td>Sort rows by PK before updating; smaller batches; retry on deadlock</td></tr>
+<tr><td>Queries slow over days; table doubles; autovacuum busy but useless</td><td>A session "idle in transaction" for 3 days holds back the xmin horizon</td><td><code>pg_terminate_backend</code></td><td><code>idle_in_transaction_session_timeout</code>; alert on oldest transaction age; <code>pg_repack</code> for existing bloat</td></tr>
+<tr><td>A 5 ms query takes 8 s after the nightly <code>ANALYZE</code></td><td>New stats flipped the plan (e.g. a nested loop with a bad estimate)</td><td>Re-<code>ANALYZE</code> with a larger statistics target on the skewed column; better index</td><td>Extended statistics (<code>CREATE STATISTICS</code>); auto_explain; plan management (Aurora QPM, <code>pg_hint_plan</code>)</td></tr>
+<tr><td><code>FATAL: sorry, too many clients already</code> / MySQL <code>Too many connections</code></td><td>Autoscaling added instances, each with a pool of 20</td><td>Lower per-instance pool; restart idle-heavy services</td><td>PgBouncer/ProxySQL; budget instances × pool size</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><ul>
+  <li>Design indexes from queries: equality columns first, then range or sort; consider covering. Verify with <code>EXPLAIN ANALYZE</code>.</li>
+  <li>Every index is a write cost. Audit unused ones regularly.</li>
+  <li>Prefer atomic SQL and constraints over application-level checks for correctness under concurrency.</li>
+  <li>Know your isolation level's real behaviour and retry serialization failures and deadlocks.</li>
+  <li>Keep transactions short and DDL safe: lock timeouts, online schema changes, no external calls inside transactions.</li>
+  <li>Pool connections and budget them across the whole fleet.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Leftmost-prefix rule</div><div>A composite B-tree serves filters on its leading columns. Order them equality first, then range or sort.</div></div>
+  <div class="fc"><div>Covering index</div><div>Holds every column a query needs (Postgres INCLUDE), so the database does an index-only scan and never touches the table.</div></div>
+  <div class="fc"><div>EXPLAIN vs EXPLAIN ANALYZE</div><div>EXPLAIN shows the plan; ANALYZE runs it and shows real rows and times. Compare estimated and actual rows.</div></div>
+  <div class="fc"><div>Lost update fixes</div><div>Atomic UPDATE, SELECT FOR UPDATE, optimistic version column, serializable with retries, unique constraints.</div></div>
+  <div class="fc"><div>Deadlock prevention</div><div>Lock rows in a consistent order, keep transactions short, and retry when the DB aborts one.</div></div>
+  <div class="fc"><div>Why long transactions hurt</div><div>They hold locks, block vacuum (bloat), grow InnoDB undo history, and cause replication lag.</div></div>
+  <div class="fc"><div>Random UUID PK in InnoDB</div><div>Clustered index means random inserts across the tree: page splits and poor locality. Use auto-increment, UUIDv7 or ULID.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>How does a B-tree index work, and why does column order matter in a composite index?</summary><div class="a">
+<p>A B+ tree is a balanced tree of sorted keys. Internal pages hold separator keys that route the search; leaf pages hold keys plus row pointers (Postgres) or the row itself (InnoDB clustered PK), and leaves are linked for range scans. Lookups, ranges and ordered reads cost O(log n) page reads, usually 3 or 4 levels even for huge tables.</p>
+<p>A composite index is sorted by the first column, then the second within it, and so on. So it can only seek on a <strong>leftmost prefix</strong>. Put equality filters first, then the range or sort column: for <code>WHERE tenant_id = ? AND status = ? ORDER BY created_at DESC</code>, use <code>(tenant_id, status, created_at)</code>, and the index both filters and returns rows already sorted. Putting the range column first would stop the seek at the range and force a filter and a sort.</p>
+</div></details>
+<details class="q"><summary>What is a covering index? When would you use a partial index?</summary><div class="a">
+<p>A <strong>covering index</strong> contains every column a query reads, so the database answers from the index alone (index-only scan) without visiting the heap or clustered row. In Postgres add payload columns with <code>INCLUDE (supplier_id, total)</code>; in MySQL add them to the key. Use it for very hot queries; the cost is a bigger index and slower writes.</p>
+<p>A <strong>partial index</strong> indexes only rows matching a predicate, e.g. <code>WHERE status = 'PENDING'</code> or <code>WHERE is_active</code>. Use it when queries target a small, selective subset of a large table: it is smaller, faster and cheaper to maintain, and it can enforce conditional uniqueness (unique email among non-deleted users).</p>
+</div></details>
+<details class="q"><summary>Walk through how you'd diagnose a slow query using EXPLAIN ANALYZE.</summary><div class="a">
+<ol>
+<li>Confirm it matters: find it in <code>pg_stat_statements</code> by total time and mean time.</li>
+<li>Run <code>EXPLAIN (ANALYZE, BUFFERS)</code> with realistic parameters, inside a rolled-back transaction if it writes.</li>
+<li>Read the plan bottom-up. Look for Seq Scans on big tables, large "Rows Removed by Filter", sorts spilling to disk, nested loops with a huge outer side, and high <code>shared read</code> counts.</li>
+<li>Compare estimated vs actual rows at each node. A big gap means stale or insufficient statistics or correlated columns: <code>ANALYZE</code>, raise the statistics target, or <code>CREATE STATISTICS</code>.</li>
+<li>Fix: an index shaped like the query (equality, then range/sort, covering), a rewritten predicate (no functions on indexed columns), or more <code>work_mem</code>.</li>
+<li>Build with <code>CONCURRENTLY</code>, re-run the plan, and confirm the p99 in production.</li>
+</ol>
+<p>In the worked example, an index on <code>tenant_id</code> alone read 410k rows and sorted them; a <code>(tenant_id, status, created_at DESC) INCLUDE (...)</code> index cut p99 from 2.4 s to about 3 ms.</p>
+</div></details>
+<details class="q"><summary>Explain the four isolation levels and the anomalies each prevents.</summary><div class="a">
+<ul>
+<li><strong>Read uncommitted:</strong> may see uncommitted data (dirty reads). Postgres treats it as read committed.</li>
+<li><strong>Read committed:</strong> no dirty reads; each statement sees the latest committed snapshot, so repeated reads can differ. Postgres default.</li>
+<li><strong>Repeatable read:</strong> one snapshot for the whole transaction, so no non-repeatable reads. Postgres also blocks phantoms and raises serialization errors on some write conflicts. InnoDB (its default) uses a snapshot for plain reads and gap/next-key locks for locking reads.</li>
+<li><strong>Serializable:</strong> results equal some serial order, so it also stops write skew. Postgres uses SSI and aborts a transaction; InnoDB turns reads into locking reads and blocks.</li>
+</ul>
+<p>Practical points: lost updates in read-modify-write code are not prevented by default at the common levels, serializable needs retry logic on <code>40001</code>, and you should test real behaviour, not rely on names.</p>
+</div></details>
+<details class="q"><summary>What is a lost update, and give three ways to prevent it.</summary><div class="a">
+<p>Two transactions read the same value, each computes a new value in the app, and each writes it back. The second write overwrites the first: two clerks both turn stock 10 into 9, when it should be 8.</p>
+<ol>
+<li><strong>Atomic update</strong> in SQL: <code>UPDATE stock SET qty = qty + :n WHERE sku = :s</code>. Best when the change can be expressed in SQL.</li>
+<li><strong>Pessimistic lock:</strong> <code>SELECT ... FOR UPDATE</code> then update in the same short transaction.</li>
+<li><strong>Optimistic lock:</strong> a version column checked in the WHERE clause; zero rows updated means conflict, so reload and retry or tell the user. JPA <code>@Version</code> does this.</li>
+</ol>
+<p>Also: serializable isolation with retries, and unique constraints for duplicate inserts.</p>
+</div></details>
+<details class="q"><summary>What causes deadlocks and how do you prevent them?</summary><div class="a">
+<p>A cycle of waits: T1 holds lock A and wants B, T2 holds B and wants A. The database detects the cycle and aborts one transaction (Postgres <code>deadlock detected</code>, SQLSTATE 40P01; MySQL error 1213). Typical source: parallel batch workers updating overlapping rows in different orders.</p>
+<p>Prevent by acquiring locks in a <strong>consistent order</strong> (sort IDs before updating), keeping transactions <strong>short and small</strong> (smaller batches), reducing overlap between workers (partition work by key), and avoiding lock upgrades. Since you can't remove them fully, make the code <strong>retry</strong> deadlock aborts with backoff, and monitor their rate.</p>
+</div></details>
+<details class="q"><summary>Why are long-running transactions harmful in PostgreSQL and MySQL?</summary><div class="a">
+<ul>
+<li><strong>Locks:</strong> they hold row and table locks, blocking writers and DDL, and a DDL waiting behind them makes everything else queue.</li>
+<li><strong>Postgres MVCC:</strong> they hold back the xmin horizon, so vacuum can't remove dead rows. Tables and indexes bloat and queries slow down; in the extreme, wraparound protection kicks in.</li>
+<li><strong>InnoDB:</strong> undo history grows (history list length), slowing reads that must walk version chains.</li>
+<li><strong>Replication:</strong> huge transactions apply as one unit on replicas, causing lag spikes; long queries on replicas conflict with replay.</li>
+</ul>
+<p>Mitigate with <code>idle_in_transaction_session_timeout</code>, <code>statement_timeout</code>, alerts on oldest transaction age, batching big changes, and never calling external services inside a transaction.</p>
+</div></details>
+<details class="q"><summary>Why does a random UUID primary key hurt InnoDB insert performance, and what can you use instead?</summary><div class="a">
+<p>InnoDB stores rows in the primary-key B-tree (clustered index). Random UUIDv4 keys land anywhere in the tree, so inserts touch random pages, which causes page splits, half-empty pages, poor buffer-pool locality and more disk I/O as the table outgrows memory. Every secondary index also stores the 16-byte (or 36-char string) PK, inflating them.</p>
+<p>Use keys that grow roughly in order: auto-increment <code>BIGINT</code>, <strong>UUIDv7</strong> or <strong>ULID</strong> (time-ordered, still globally unique), or Snowflake-style IDs. Store UUIDs as <code>BINARY(16)</code>, not strings. If you need unguessable public IDs, keep a sequential internal PK and a separate random external ID.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 19 · MongoDB, DynamoDB and Cassandra</div>
+<section id="nosql" data-toc="MongoDB, DynamoDB, Cassandra"><h2>MongoDB, DynamoDB and Cassandra</h2>
+
+<p>These three NoSQL databases trade some of the relational model's flexibility for easier horizontal scaling and different data shapes.</p>
+<ul>
+  <li><strong>MongoDB</strong> stores JSON-like documents, supports rich queries and secondary indexes, and shards across machines.</li>
+  <li><strong>DynamoDB</strong> is AWS's fully managed key-value and document store. You design tables around partition and sort keys, and it gives predictable low latency at almost any scale with no servers to run.</li>
+  <li><strong>Cassandra</strong> (and the compatible ScyllaDB) is a masterless wide-column store built for huge write volumes and multi-datacenter replication. You design one table per query.</li>
+</ul>
+<p>Each rewards modeling around access patterns and punishes being treated like a relational database.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Three warehouses. <strong>MongoDB</strong> is a warehouse of labelled boxes, each holding everything for one order in whatever arrangement fits; staff have catalogues (indexes) to find "boxes with a red sticker over 5 kg". <strong>DynamoDB</strong> is a giant robot locker system: every locker has a two-part code (building + shelf), and the robot fetches any locker in milliseconds however big it grows, but only if you know the code. "Find all lockers with blue items" means opening every locker. <strong>Cassandra</strong> is a chain of identical warehouses in several cities, all accepting deliveries and syncing with each other; to be fast, items are pre-sorted into aisles by the exact question you'll ask later.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart LR
+  subgraph Mongo["MongoDB sharded cluster"]
+    MR[mongos routers] --> S1["Shard 1: replica set P-S-S"]
+    MR --> S2["Shard 2: replica set P-S-S"]
+    CFG[Config servers] -.-> MR
+  end
+  subgraph Dynamo["DynamoDB"]
+    T["Table: partitions by hash of PK, sorted by SK"] --> GSI[Global secondary index]
+    T --> ST["Streams to Lambda"]
+  end
+  subgraph Cass["Cassandra ring, no leader"]
+    CA[Node A] --- CB[Node B] --- CC[Node C] --- CA
+  end
+</pre>
+
+<h3>MongoDB</h3>
+<p><strong>Data model.</strong> BSON documents in collections, with nested objects and arrays. Maximum document size is 16 MB.</p>
+<h4>Embed or reference?</h4>
+<div class="grid2">
+<div><h4>Embed</h4><p>When data is read together and owned by the parent: an order with its line items, an address inside a user. One read, and single-document updates are atomic.</p></div>
+<div><h4>Reference</h4><p>When data is shared, large, or grows without bound: a supplier referenced by many products, comments on a popular post.</p></div>
+</div>
+<p>Avoid <strong>unbounded arrays</strong> (pushing every event into one document): documents grow, updates slow down and you hit 16 MB. Useful patterns:</p>
+<ul>
+  <li><strong>Bucket:</strong> group time-series readings per sensor per hour.</li>
+  <li><strong>Computed:</strong> store running totals instead of recomputing.</li>
+  <li><strong>Subset:</strong> embed the latest 10 reviews, reference the rest.</li>
+  <li><strong>Extended reference:</strong> copy a few often-read fields of the referenced document.</li>
+</ul>
+<p><strong>Indexes:</strong> single-field, compound (same leftmost-prefix rules, summarised as <strong>ESR: Equality, Sort, Range</strong>), multikey (arrays), text, geospatial, wildcard, <strong>TTL</strong> (auto-delete old docs), partial and sparse.</p>
+<p><strong>Replica sets:</strong> a primary and secondaries with automatic election. Writes go to the primary.</p>
+<ul>
+  <li><strong>Write concern</strong> <code>w: "majority"</code> waits until a majority has the write. Needed to avoid losing writes on failover.</li>
+  <li><strong>Read concern</strong> (<code>"majority"</code>, <code>"linearizable"</code>, <code>"snapshot"</code>) controls what reads see.</li>
+  <li><strong>Read preference</strong> (<code>primary</code>, <code>secondaryPreferred</code>, <code>nearest</code>) controls where reads go.</li>
+</ul>
+<p><strong>Transactions:</strong> single-document operations are atomic. Multi-document ACID transactions exist (4.0 for replica sets, 4.2 for sharded clusters) but add overhead and limits (60 s default runtime). Design so most operations touch one document.</p>
+<p><strong>Sharding:</strong> data splits by a shard key into chunks across shards; <code>mongos</code> routes queries.</p>
+<ul>
+  <li><strong>Hashed</strong> keys spread writes evenly but scatter range queries to every shard.</li>
+  <li><strong>Ranged</strong> keys keep ranges together, but monotonically increasing keys (timestamps, ObjectIds) send every insert to one "hot shard".</li>
+  <li><strong>Compound</strong> keys such as <code>{tenantId: 1, orderId: 1}</code> often balance locality and spread.</li>
+  <li>Queries without the shard key are scatter-gather across all shards. Recent versions can refine and reshard, but choosing well up front still matters.</li>
+</ul>
+<p><strong>Aggregation pipeline:</strong> <code>$match</code>, <code>$group</code>, <code>$lookup</code> (joins), <code>$unwind</code> and more. Put <code>$match</code> early so indexes are used.</p>
+
+<div class="quiz" data-id="nosql-1">
+  <p class="qq">An order has 1 to 30 line items, always shown together, and never shared with other orders. How should you model it in MongoDB?</p>
+  <ol>
+    <li data-correct>Embed the line items in the order document</li>
+    <li>A separate <code>lines</code> collection referencing the order</li>
+    <li>Push every line item into one big <code>all_lines</code> document per tenant</li>
+  </ol>
+  <div class="why"><p>Read together, owned by the parent, and bounded: textbook embedding. One read, atomic updates. Referencing adds a second query for no gain. A per-tenant array is unbounded and will hit the 16 MB limit.</p></div>
+</div>
+
+<h3>DynamoDB</h3>
+<p><strong>Data model:</strong> tables of items, up to 400 KB each. Every item has a <strong>partition key (PK)</strong> and optionally a <strong>sort key (SK)</strong>. Items sharing a PK form an <em>item collection</em>, sorted by SK.</p>
+<div class="tbl"><table><thead><tr><th>Operation</th><th>What it does</th></tr></thead><tbody>
+<tr><td><code>GetItem</code></td><td>One item by full key</td></tr>
+<tr><td><code>Query</code></td><td>One PK, optional SK condition (<code>begins_with</code>, <code>between</code>)</td></tr>
+<tr><td><code>Scan</code></td><td>Reads everything. Keep it off hot paths</td></tr>
+<tr><td><code>PutItem</code> / <code>UpdateItem</code> / <code>DeleteItem</code></td><td>Writes; UpdateItem takes update expressions</td></tr>
+<tr><td><code>BatchGet</code> / <code>BatchWrite</code></td><td>Many items per call</td></tr>
+<tr><td><code>TransactGetItems</code> / <code>TransactWriteItems</code></td><td>ACID across up to 100 items</td></tr>
+</tbody></table></div>
+<div class="grid2">
+<div><h4>GSI (global secondary index)</h4><p>A different PK/SK over the same data. Eventually consistent, with its own capacity. Use it for alternative access patterns.</p></div>
+<div><h4>LSI (local secondary index)</h4><p>Same PK, different SK. Must be created with the table. Allows strongly consistent reads, but caps each item collection at 10 GB.</p></div>
+</div>
+<p><strong>Capacity:</strong> on-demand (pay per request, scales automatically) or provisioned (set read/write capacity units, optionally autoscaled; cheaper for steady load). Data is split into partitions, each with a throughput ceiling (AWS documents about 3,000 read units and 1,000 write units per second per partition). Adaptive capacity shifts throughput toward hot partitions, but a single hot key can still throttle.</p>
+<p><strong>Single-table design:</strong> popularised by Rick Houlihan and Alex DeBrie's <em>The DynamoDB Book</em>. Store several entity types in one table with generic <code>PK</code>/<code>SK</code> attributes and overloaded GSIs, so related items come back in one <code>Query</code>. Powerful, but harder to read and evolve. Multi-table designs are fine when access patterns are simple.</p>
+<p><strong>Consistency:</strong> reads are eventually consistent by default; strongly consistent reads are optional (same region, not on GSIs). <code>ConditionExpression</code> gives optimistic concurrency and uniqueness. Global tables replicate across regions asynchronously with last-writer-wins (AWS has also added a multi-region strong consistency option; check current availability).</p>
+<p><strong>Other features:</strong> TTL, Streams (a 24-hour change log to Lambda or Kinesis), point-in-time recovery, export to S3, and DAX (an in-memory cache).</p>
+
+<div class="quiz" data-id="nosql-2">
+  <p class="qq">A table's partition key is <code>product_id</code>. During a flash sale, one product's counter item is throttled while total table usage is 8%. Why?</p>
+  <ol>
+    <li>The table needs a larger LSI</li>
+    <li data-correct>All writes hit one partition key, and each partition has its own throughput ceiling</li>
+    <li>On-demand tables can't exceed 1,000 writes per second in total</li>
+  </ol>
+  <div class="why"><p>Capacity is spread across partitions, and one key lives in exactly one partition (about 1,000 WCU/s). Adaptive capacity helps but can't split a single item. Shard the counter (<code>PRODUCT#42#shard-0..9</code>, sum on read) and cache reads with DAX or Redis.</p></div>
+</div>
+
+<h3>Cassandra and ScyllaDB</h3>
+<p><strong>Architecture:</strong> a ring of equal nodes with no leader. The partition key is hashed into tokens (consistent hashing with virtual nodes). Each partition is replicated to <strong>RF</strong> nodes, often 3 per datacenter. Any node can coordinate any request.</p>
+<p><strong>Write path (LSM tree):</strong></p>
+<pre class="mermaid">
+flowchart LR
+  W[Write] --> CL["Commit log (durability)"]
+  W --> MT[Memtable in memory]
+  MT -->|flush| SS[Immutable SSTables on disk]
+  SS -->|background| CP[Compaction merges SSTables]
+  R[Read] --> MT
+  R -->|Bloom filters skip files| SS
+</pre>
+<p>Writes are sequential appends plus an in-memory insert, so they are very fast. Reads may have to check several SSTables; Bloom filters cut that down.</p>
+<p><strong>Consistency level per query:</strong> <code>ONE</code>, <code>QUORUM</code>, <code>LOCAL_QUORUM</code> (majority in the local DC, the usual production choice), <code>EACH_QUORUM</code>, <code>ALL</code>. With RF=3, <code>LOCAL_QUORUM</code> writes and reads give R + W &gt; N in the local DC, so every read overlaps the latest write.</p>
+
+<div class="widget" data-widget="quorum" data-title="Cassandra consistency levels as N/R/W"><p>Set N=3 (RF=3 in one DC). Try W=2, R=2 (LOCAL_QUORUM both ways), then W=1, R=1 (ONE). Watch when R + W stops exceeding N and stale reads become possible, and how many node failures each setting tolerates.</p></div>
+
+<p><strong>Data modeling is query-first:</strong></p>
+<ul>
+  <li>One table per query pattern. Duplicate data across tables (denormalise).</li>
+  <li>Primary key = <strong>partition key</strong> + <strong>clustering columns</strong>. The partition key decides placement; clustering columns decide sort order inside the partition.</li>
+  <li>Keep partitions bounded (guideline: well under ~100 MB and ~100,000 rows). Add a time bucket: <code>((sensor_id, day), ts)</code>.</li>
+  <li>No joins, and <code>WHERE</code> must use the partition key. <code>ALLOW FILTERING</code> is a red flag.</li>
+</ul>
+<p><strong>Deletes and tombstones:</strong> a delete writes a <em>tombstone</em> marker, removed only after <code>gc_grace_seconds</code> (default 10 days) and compaction. Many tombstones in a partition slow reads dramatically and can fail queries past thresholds. Don't use Cassandra as a queue (insert then delete).</p>
+<p><strong>Repairs:</strong> replicas drift, so anti-entropy repair (often automated with Cassandra Reaper) must run at least within <code>gc_grace_seconds</code>, or deleted data can come back ("zombie data").</p>
+<p><strong>Lightweight transactions (LWT):</strong> <code>INSERT ... IF NOT EXISTS</code> and <code>UPDATE ... IF col = x</code> use Paxos. Linearizable, but several times slower. Use sparingly.</p>
+<p><strong>ScyllaDB</strong> is a C++ reimplementation compatible with Cassandra's protocol and CQL, with a shard-per-core design for more throughput per node. Managed options: DataStax Astra, Amazon Keyspaces (serverless, Cassandra-compatible), Azure Managed Instance for Apache Cassandra, ScyllaDB Cloud.</p>
+
+<div class="quiz" data-id="nosql-3">
+  <p class="qq">A node was offline for 14 days. <code>gc_grace_seconds</code> is the default 10 days. You bring it straight back and run repair. What risk did you just create?</p>
+  <ol>
+    <li>Nothing; repair always reconciles correctly</li>
+    <li>The node's commit log will replay twice</li>
+    <li data-correct>Rows deleted while it was down may reappear, because the other replicas already purged the tombstones</li>
+  </ol>
+  <div class="why"><p>Other replicas dropped the tombstones after 10 days. The returning node still has the old live data and no tombstone, so repair treats its copy as newest and spreads it back: zombie data. A node down longer than <code>gc_grace_seconds</code> must be rebuilt, not rejoined.</p></div>
+</div>
+
+<h3>Side by side</h3>
+<div class="tbl"><table><thead><tr><th></th><th>MongoDB</th><th>DynamoDB</th><th>Cassandra</th></tr></thead><tbody>
+<tr><td>Model</td><td>Documents</td><td>Key-value/document with PK+SK</td><td>Wide-column: partition + clustering</td></tr>
+<tr><td>Query flexibility</td><td>High (secondary indexes, aggregation)</td><td>Low (keys + GSIs)</td><td>Low (by partition key)</td></tr>
+<tr><td>Scaling</td><td>Sharding by shard key</td><td>Automatic</td><td>Add nodes; linear</td></tr>
+<tr><td>Consistency</td><td>Tunable (write/read concern)</td><td>Eventual or strong reads (single region)</td><td>Tunable per query</td></tr>
+<tr><td>Transactions</td><td>Multi-document ACID</td><td>Up to 100 items ACID</td><td>LWT only (single partition)</td></tr>
+<tr><td>Multi-region</td><td>Global clusters / zone sharding (Atlas), cross-region replica sets</td><td>Global tables</td><td>Native multi-DC</td></tr>
+<tr><td>Ops</td><td>Self-hosted or Atlas</td><td>Fully managed, AWS only</td><td>Self-hosted (expert) or managed</td></tr>
+<tr><td>Sweet spot</td><td>General apps with varied documents</td><td>Serverless, high-scale, known access patterns</td><td>Massive writes, time series, multi-DC</td></tr>
+</tbody></table></div>
+
+<h3>Worked example: a messaging inbox in all three</h3>
+<p>Illustrative requirements: in-app messages between restaurants and suppliers. Queries: (1) list a user's conversations newest first; (2) list messages in a conversation newest first, paginated; (3) mark a message read. 50M messages/day, peak 3,000 writes/s.</p>
+<details class="try"><summary>Try it yourself first: sketch keys for each database, then reveal</summary>
+<p><strong>MongoDB:</strong></p>
+<pre><code>// messages sharded on conversationId (hashed) for even spread
+sh.shardCollection("chat.messages", { conversationId: "hashed" });
+db.messages.createIndex({ conversationId: 1, sentAt: -1 });
+db.conversations.createIndex({ participants: 1, lastMessageAt: -1 }); // multikey on array
+
+db.messages.insertOne({ conversationId: "c_77", sender: "u_1", body: "Paneer delivered?",
+  sentAt: new Date(), readBy: [] });
+db.conversations.updateOne({ _id: "c_77" },
+  { $set: { lastMessageAt: new Date(), lastSnippet: "Paneer delivered?" } });
+
+// keyset pagination
+db.messages.find({ conversationId: "c_77", sentAt: { $lt: cursorDate } })
+  .sort({ sentAt: -1 }).limit(50);</code></pre>
+<p><strong>DynamoDB (single table):</strong></p>
+<div class="tbl"><table><thead><tr><th>PK</th><th>SK</th><th>Attributes</th></tr></thead><tbody>
+<tr><td><code>CONV#c_77</code></td><td><code>MSG#2026-11-27T10:15:00Z#m_9</code></td><td>sender, body</td></tr>
+<tr><td><code>USER#u_1</code></td><td><code>CONV#2026-11-27T10:15:00Z#c_77</code></td><td>snippet (moved by writing a new item and deleting the old, or use a GSI on lastMessageAt)</td></tr>
+</tbody></table></div>
+<pre><code>import boto3
+from boto3.dynamodb.conditions import Key
+table = boto3.resource("dynamodb").Table("chat")
+
+table.put_item(Item={"PK": "CONV#c_77", "SK": "MSG#2026-11-27T10:15:00Z#m_9",
+                     "sender": "u_1", "body": "Paneer delivered?"})
+
+page = table.query(KeyConditionExpression=Key("PK").eq("CONV#c_77") &amp;
+                   Key("SK").begins_with("MSG#"),
+                   ScanIndexForward=False, Limit=50)   # newest first
+# page["LastEvaluatedKey"] is the cursor for the next page</code></pre>
+<p><strong>Cassandra (one table per query):</strong></p>
+<pre><code>CREATE TABLE messages_by_conversation (
+  conversation_id text,
+  bucket text,                 -- e.g. '2026-11' to bound partition size
+  sent_at timeuuid,
+  sender text,
+  body text,
+  PRIMARY KEY ((conversation_id, bucket), sent_at)
+) WITH CLUSTERING ORDER BY (sent_at DESC);
+
+CREATE TABLE conversations_by_user (
+  user_id text,
+  last_message_at timestamp,
+  conversation_id text,
+  snippet text,
+  PRIMARY KEY ((user_id), last_message_at, conversation_id)
+) WITH CLUSTERING ORDER BY (last_message_at DESC);
+-- Moving a conversation to the top = delete old row + insert new (tombstones!)</code></pre>
+<p><strong>What a senior engineer notices:</strong></p>
+<ul>
+  <li>All three handle the write volume when sized properly.</li>
+  <li>Query 2 is natural in all three with the right key.</li>
+  <li>Query 1, "move conversation to top", is awkward in Cassandra and DynamoDB (delete + insert, so tombstones or extra writes) but easy in MongoDB with a secondary index.</li>
+  <li>Searching message text needs a search engine in every case.</li>
+</ul>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Need</th><th>MongoDB</th><th>DynamoDB</th><th>Cassandra</th></tr></thead><tbody>
+<tr><td>Managed service</td><td>Atlas; DocumentDB and Cosmos DB offer compatible APIs (compatibility varies)</td><td>Native</td><td>Keyspaces, Astra DB, Azure Managed Instance, ScyllaDB Cloud</td></tr>
+<tr><td>CDC</td><td>Change streams</td><td>DynamoDB Streams / Kinesis</td><td>CDC tables / Debezium connector</td></tr>
+<tr><td>Backup</td><td>Atlas backups, mongodump (small), filesystem snapshots</td><td>PITR, on-demand backups, export to S3</td><td>Snapshots + incremental, Medusa</td></tr>
+<tr><td>Monitoring</td><td>Atlas metrics, <code>db.currentOp()</code>, profiler, mongotop/mongostat</td><td>CloudWatch (throttles, consumed capacity), Contributor Insights for hot keys</td><td><code>nodetool</code> tpstats, tablestats, compactionstats; JMX/Prometheus</td></tr>
+<tr><td>Local dev</td><td>Docker image</td><td>DynamoDB Local</td><td>Docker image, Testcontainers</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="nosql-tomb" data-title="Cassandra reads timing out">
+  <div class="step" data-step="start">
+    <p>Reads on <code>pending_jobs</code> time out at the p99. The Cassandra logs say <code>Read 12 live rows and 98,431 tombstone cells for query SELECT * FROM pending_jobs WHERE shard = 4</code>. The table is used as a work queue: producers insert a row, workers delete it when done. What now?</p>
+    <button data-go="gc">Set <code>gc_grace_seconds = 0</code> on the table so tombstones vanish immediately</button>
+    <button data-go="compact">Run compaction on the table and shrink read page size to stop the timeouts</button>
+    <button data-go="nodes">Add four more nodes to the ring</button>
+  </div>
+  <div class="step" data-step="gc" data-end="bad"><p>With no grace period, a replica that misses a delete never learns about it before the tombstone is purged elsewhere. Repair will resurrect deleted jobs, and workers will run them twice. You traded slow reads for zombie data.</p></div>
+  <div class="step" data-step="nodes" data-end="meh"><p>More nodes don't help: the tombstones are concentrated in a few hot partitions, and the same partition still lives on the same replicas. You pay for capacity without fixing the access pattern.</p></div>
+  <div class="step" data-step="compact">
+    <p>After compaction (tombstones older than <code>gc_grace_seconds</code> are dropped) and a smaller page size, p99 recovers. The pattern will come back next week. What's the lasting fix?</p>
+    <button data-go="queue">Move the job queue to a real queue (SQS, Kafka, Redis streams) and keep Cassandra for time series with TTL and TWCS</button>
+    <button data-go="cron">Schedule a nightly major compaction</button>
+    <button data-go="filter">Add <code>ALLOW FILTERING</code> so reads skip deleted rows</button>
+  </div>
+  <div class="step" data-step="queue" data-end="good"><p>Right. Insert-then-delete is the pattern Cassandra handles worst. A real queue fits the job. Where Cassandra stays, use TTLs with time-window compaction (TWCS) and bucketed partitions so whole SSTables expire together instead of leaving scattered tombstones.</p></div>
+  <div class="step" data-step="cron" data-end="meh"><p>It keeps the symptom down at the cost of heavy nightly I/O, and the tombstones pile up again during the day. The access pattern is still wrong.</p></div>
+  <div class="step" data-step="filter" data-end="bad"><p><code>ALLOW FILTERING</code> makes Cassandra scan more data, not less. Tombstones still have to be read to know a row is deleted.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>One MongoDB shard at 100% CPU with growing disk; others idle</td><td>Shard key <code>{createdAt: 1}</code>: every insert lands in the last chunk</td><td>Add capacity to that shard; throttle bulk imports</td><td>Reshard with a hashed or compound key (<code>{tenantId: 1, _id: "hashed"}</code>); test distribution before production</td></tr>
+<tr><td>DynamoDB throttling for one celebrity product during a sale; table capacity far from used</td><td>Every request hits one partition key (a counter item)</td><td>Cache reads (DAX/Redis); retry with backoff</td><td>Write-shard counters (<code>PRODUCT#42#shard-0..9</code>, sum on read); Contributor Insights for hot keys</td></tr>
+<tr><td>Cassandra reads time out; "Read N live rows and M tombstone cells"</td><td>Table used as a queue</td><td>Compact; smaller read pages</td><td>Not a queue; TTL + TWCS for time series; bucketed partitions</td></tr>
+<tr><td>Deleted Cassandra records reappear weeks later</td><td>Node down longer than <code>gc_grace_seconds</code>; tombstones purged elsewhere; repair spread the old data back</td><td>Delete again; repair</td><td>Automated repairs (Reaper) within <code>gc_grace_seconds</code>; rebuild nodes that were down longer</td></tr>
+<tr><td>Minutes of MongoDB writes missing after an election (in a rollback directory)</td><td>Old driver/config with <code>w: 1</code>; the old primary accepted unreplicated writes</td><td>Inspect rollback files and re-apply needed writes</td><td><code>w: "majority"</code> (modern default; check connection strings don't override); retryable writes</td></tr>
+<tr><td>Some MongoDB updates slow; one fails "document too large"</td><td>Every status change was <code>$push</code>ed into a history array</td><td>Move history to its own collection for affected docs</td><td>Bucket or reference patterns; review schemas for unbounded arrays</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><ul>
+  <li>Model around access patterns first, especially for DynamoDB and Cassandra. Write the query list before the schema.</li>
+  <li>Pick partition and shard keys with high cardinality and even load. Check for monotonic and celebrity keys.</li>
+  <li>Know the consistency defaults and set write/read concern or consistency level explicitly for important data.</li>
+  <li>Plan operations: Cassandra needs repair and compaction expertise; DynamoDB needs cost and hot-key monitoring; MongoDB needs shard-key and index care.</li>
+  <li>Know when relational is better: many-to-many relationships, ad-hoc queries and complex transactions.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>MongoDB in one line</div><div>Flexible documents with rich indexes. Embed what's read together, reference what's shared or unbounded, choose shard keys carefully.</div></div>
+  <div class="fc"><div>DynamoDB in one line</div><div>Design PK/SK and GSIs for known queries; avoid Scans and hot keys; AWS runs the scaling.</div></div>
+  <div class="fc"><div>Cassandra in one line</div><div>Masterless, write-optimised LSM storage. One table per query; beware tombstones; run repairs.</div></div>
+  <div class="fc"><div>ESR rule</div><div>MongoDB compound index order: Equality fields, then Sort fields, then Range fields.</div></div>
+  <div class="fc"><div>Tombstone</div><div>A delete marker kept for gc_grace_seconds (10 days default). Too many in a partition make reads crawl.</div></div>
+  <div class="fc"><div>Safe consistency settings</div><div>MongoDB w: "majority"; DynamoDB strongly consistent reads where needed; Cassandra LOCAL_QUORUM for reads and writes.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>When should you embed versus reference in MongoDB?</summary><div class="a">
+<p><strong>Embed</strong> when the child data is read with the parent, owned by it, and bounded in size: order line items, a shipping address, a few settings. You get one read and atomic single-document updates.</p>
+<p><strong>Reference</strong> when the data is shared by many parents (a supplier used by thousands of products), large, updated independently, or grows without bound (comments on a viral post, an event history).</p>
+<p>In between, use hybrid patterns: <em>subset</em> (embed the latest 10 reviews, reference the rest), <em>extended reference</em> (copy the supplier's name into the product), <em>bucket</em> (group readings per hour). Never let an array grow forever: you hit the 16 MB limit and updates slow down.</p>
+</div></details>
+<details class="q"><summary>What makes a good MongoDB shard key? What goes wrong with a timestamp key?</summary><div class="a">
+<p>A good shard key has <strong>high cardinality</strong>, spreads writes <strong>evenly</strong>, is <strong>not monotonic</strong>, and appears in most queries so they route to one shard instead of scattering. Compound keys like <code>{tenantId: 1, orderId: 1}</code> often give tenant locality plus spread; hashed keys give even spread at the cost of range queries.</p>
+<p>A ranged <strong>timestamp</strong> (or ObjectId) key always increases, so every new insert goes to the chunk holding the maximum value, on one shard. That shard runs hot at 100% CPU while others idle, and the balancer keeps migrating chunks behind it. Fix by resharding to a hashed or compound key, and test distribution with production-like data first.</p>
+</div></details>
+<details class="q"><summary>Explain DynamoDB partition keys, sort keys, GSIs and LSIs.</summary><div class="a">
+<ul>
+<li><strong>Partition key:</strong> hashed to choose the physical partition. Every Query must specify one PK value. It needs high cardinality and even traffic, because each partition has a throughput limit (about 3,000 RCU and 1,000 WCU per second).</li>
+<li><strong>Sort key:</strong> orders items within a PK (an item collection) and enables range conditions like <code>begins_with</code> and <code>between</code>, e.g. <code>ORDER#2026-11</code>.</li>
+<li><strong>GSI:</strong> a different PK/SK over the same items, for another access pattern. Can be added any time, has its own capacity, and is eventually consistent only.</li>
+<li><strong>LSI:</strong> same PK, alternative SK. Only at table creation; supports strongly consistent reads; limits each item collection to 10 GB.</li>
+</ul>
+</div></details>
+<details class="q"><summary>What is single-table design in DynamoDB, and what are its trade-offs?</summary><div class="a">
+<p>Putting several entity types (tenants, orders, order lines) in one table with generic <code>PK</code>/<code>SK</code> attributes whose values are prefixed (<code>ORDER#o99</code>, <code>LINE#001</code>), plus overloaded GSIs. Related items share a PK so one <code>Query</code> returns an order and its lines, which replaces joins.</p>
+<p><strong>Pros:</strong> fewer round trips, predictable performance, fewer tables and indexes to manage. <strong>Cons:</strong> harder to read and debug, new access patterns may need new GSIs and data backfills, analytics and exports are awkward, and onboarding is steeper. It shines when access patterns are well known and stable; simpler apps are fine with several tables.</p>
+</div></details>
+<details class="q"><summary>Describe Cassandra's write path and why writes are fast.</summary><div class="a">
+<p>The coordinator sends the write to the RF replicas for that token. Each replica appends it to the <strong>commit log</strong> (sequential I/O, for durability) and inserts it into the in-memory <strong>memtable</strong>, then acknowledges. When the memtable fills, it flushes to an immutable <strong>SSTable</strong>. Compaction later merges SSTables and drops overwritten data and expired tombstones.</p>
+<p>Writes are fast because there is no read-before-write, no in-place update and no random I/O: just an append and a memory insert. There's no leader to bottleneck on, and the consistency level lets you ack after one or a quorum of replicas. The cost moves to reads, which may consult several SSTables (Bloom filters and compaction strategy limit that).</p>
+</div></details>
+<details class="q"><summary>What are tombstones in Cassandra and why can they hurt performance?</summary><div class="a">
+<p>Because SSTables are immutable, a delete (or a TTL expiry, or writing a null) writes a <strong>tombstone</strong> marker. It must survive <code>gc_grace_seconds</code> (10 days by default) so every replica learns about the delete through repair; only then can compaction purge it.</p>
+<p>Reads must scan tombstones to know rows are deleted. A partition with tens of thousands of them makes reads slow, uses heap, and past <code>tombstone_failure_threshold</code> the query fails. Queue-like insert-then-delete patterns and frequently rewritten collections are the usual causes. Avoid them; use TTL with TWCS for time series; bucket partitions. And run repairs within the grace period, or deletes can be undone (zombie data).</p>
+</div></details>
+<details class="q"><summary>How would you model "messages in a conversation, newest first" in Cassandra?</summary><div class="a">
+<pre><code>CREATE TABLE messages_by_conversation (
+  conversation_id text,
+  bucket text,          -- e.g. '2026-11'
+  sent_at timeuuid,
+  sender text,
+  body text,
+  PRIMARY KEY ((conversation_id, bucket), sent_at)
+) WITH CLUSTERING ORDER BY (sent_at DESC);</code></pre>
+<p>The partition key <code>(conversation_id, bucket)</code> keeps one conversation's month together and bounds partition size, so a very busy conversation doesn't grow forever. <code>sent_at</code> as a <code>timeuuid</code> clustering column, ordered DESC, returns newest first and stays unique. Paginate with <code>sent_at &lt; :cursor LIMIT 50</code>, moving to the previous bucket when one runs out. A separate <code>conversations_by_user</code> table serves the inbox list.</p>
+</div></details>
+<details class="q"><summary>Compare consistency options in MongoDB, DynamoDB and Cassandra.</summary><div class="a">
+<ul>
+<li><strong>MongoDB:</strong> single primary per replica set. Write concern (<code>w: 1</code>, <code>w: "majority"</code>) decides durability across failover; read concern (<code>local</code>, <code>majority</code>, <code>linearizable</code>, <code>snapshot</code>) decides what reads see; read preference decides which node. Majority write plus majority read, or reading from the primary, gives strong behaviour; causal sessions give read-your-writes.</li>
+<li><strong>DynamoDB:</strong> eventually consistent reads by default, optional strongly consistent reads (same region, not GSIs), conditional writes for optimistic concurrency, transactions over up to 100 items. Global tables are asynchronous last-writer-wins (with a newer multi-region strong option).</li>
+<li><strong>Cassandra:</strong> tunable per query (<code>ONE</code>, <code>QUORUM</code>, <code>LOCAL_QUORUM</code>, <code>ALL</code>). R + W &gt; RF gives overlap; <code>LOCAL_QUORUM</code> both ways is the common choice. LWT with Paxos for compare-and-set.</li>
+</ul>
+<p>In all three, set these explicitly for important data instead of trusting defaults.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 20 · Replication and Failover</div>
+<section id="replication" data-toc="Replication and failover"><h2>Replication and failover</h2>
+
+<p><strong>Replication</strong> keeps copies of the same data on several machines. It buys three things: <strong>availability</strong> (one machine dies, another has the data), <strong>read scaling</strong> (spread reads over copies) and <strong>locality</strong> (copies near users).</p>
+<p><strong>Failover</strong> is switching to a copy when the main one fails. The details matter a lot:</p>
+<ul>
+  <li>Copies can be updated <strong>synchronously</strong> (safe, slower) or <strong>asynchronously</strong> (fast, can lose recent writes on failover).</li>
+  <li>There can be one leader, several leaders, or none.</li>
+  <li>Deciding that a leader has failed, and making sure the old one stops, is one of the hardest problems in distributed systems.</li>
+</ul>
+<p>Done badly, failover causes the very outages it was meant to prevent.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>The head chef (leader) takes every order and writes it in the master book. Sous-chefs (followers) copy the book as fast as they can. Customers can ask any sous-chef "what's on order?" (read replicas), but only the head chef takes new orders. If the head chef faints, a sous-chef takes over, and if their copy is a few lines behind, those orders are lost. If the head chef then wakes up and starts taking orders while the new head chef also does, the kitchen has two bosses: <strong>split-brain</strong>.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TD
+  App[Application] -->|writes| EP["Writer endpoint: DNS / proxy"]
+  EP --> P[Primary / leader]
+  App -->|reads| R1
+  HA["HA manager: Patroni / Orchestrator / managed"] -->|health checks + consensus store| P
+  HA -->|promote on failure, update endpoint| EP
+  P -->|"WAL / binlog stream"| R1[Replica 1, same region]
+  P -->|"WAL / binlog stream"| R2[Replica 2, other zone]
+  P -->|async| DR[DR replica, other region]
+</pre>
+
+<h3>Replication topologies</h3>
+<div class="tbl"><table><thead><tr><th>Topology</th><th>How</th><th>Used by</th><th>Good</th><th>Hard</th></tr></thead><tbody>
+<tr><td>Single-leader</td><td>All writes go to one leader; followers apply its change log</td><td>PostgreSQL, MySQL, MongoDB replica sets, Redis, Kafka (per partition), most managed DBs</td><td>Simple, consistent: one source of order</td><td>Leader caps write throughput and is the failover focus</td></tr>
+<tr><td>Multi-leader</td><td>Several nodes accept writes and replicate to each other</td><td>MySQL Group Replication multi-primary, BDR-style Postgres, CouchDB, some cloud services</td><td>Local, fast writes in every region</td><td>Conflicts when two leaders change the same data: last-write-wins, CRDTs, custom logic (ch 68)</td></tr>
+<tr><td>Leaderless</td><td>Clients write to several replicas and use quorums</td><td>Cassandra, ScyllaDB, Riak (Dynamo-style)</td><td>No failover needed</td><td>Quorums, read repair, anti-entropy; conflicts resolved by timestamps or versions</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="rep-1">
+  <p class="qq">Which topology needs no failover at all when a node dies?</p>
+  <ol>
+    <li>Single-leader with three replicas</li>
+    <li>Multi-leader across two regions</li>
+    <li data-correct>Leaderless with quorum reads and writes</li>
+  </ol>
+  <div class="why"><p>With no leader, any replica can serve; as long as enough nodes answer to meet R and W, requests succeed. Multi-leader still has to fail over a region's leader for that region's clients; single-leader must elect a new leader.</p></div>
+</div>
+
+<h3>Synchronous vs asynchronous</h3>
+<div class="tbl"><table><thead><tr><th>Mode</th><th>How</th><th>Pros</th><th>Cons</th></tr></thead><tbody>
+<tr><td>Asynchronous</td><td>Leader commits, then ships changes</td><td>Fast commits; replicas can be far away</td><td>Replicas lag; failover can lose recent commits</td></tr>
+<tr><td>Synchronous</td><td>Leader waits for at least one replica to confirm before acknowledging</td><td>No data loss on failover (to that replica)</td><td>Higher commit latency; if the sync replica is down, writes can stall</td></tr>
+<tr><td>Semi-synchronous (MySQL)</td><td>Leader waits for at least one replica to <em>receive</em> (not apply)</td><td>Middle ground</td><td>Falls back to async on timeout (configurable)</td></tr>
+<tr><td>Quorum / consensus (Raft, Paxos)</td><td>Commit once a majority has the log entry</td><td>No loss while a majority lives; automatic election</td><td>Needs 3+ nodes; latency of a majority round trip</td></tr>
+</tbody></table></div>
+<p>Examples: PostgreSQL <code>synchronous_standby_names = 'ANY 1 (r1, r2)'</code>; the MySQL semi-sync plugin or Group Replication (Paxos-based); MongoDB <code>w: "majority"</code>; Amazon Aurora writes to a quorum of 4 of 6 storage copies across three AZs (per AWS docs); Cloud SQL, AlloyDB and Azure offer HA with synchronous standbys.</p>
+
+<div class="widget" data-widget="quorum" data-title="Quorum replication: how many copies must agree?"><p>Set N=3 and W=2 to model "commit once a majority has it". Then knock nodes out and see when writes stop. Compare W=1 (async-like: fast, but a failover can lose the latest write) with W=3 (fully synchronous: one slow replica stalls every write).</p></div>
+
+<div class="quiz" data-id="rep-2">
+  <p class="qq">Your Postgres primary replicates asynchronously to one standby, which is 30 s behind. The primary's host dies and the standby is promoted. What happens to the last 30 s of commits?</p>
+  <ol>
+    <li>They are replayed automatically from the new primary's WAL</li>
+    <li data-correct>They are lost from the new primary; clients were told they committed</li>
+    <li>They block promotion until the old primary returns</li>
+  </ol>
+  <div class="why"><p>Async means the leader acknowledged before any replica had the data. Unless you can salvage the old primary's disk and replay its WAL, those commits are gone. Synchronous or quorum replication inside the region, plus a guard like Patroni's <code>maximum_lag_on_failover</code>, prevents this.</p></div>
+</div>
+
+<h3>Replication lag</h3>
+<p>Lag is how far a replica trails the leader, in bytes of log or in seconds.</p>
+<ul>
+  <li><strong>Causes:</strong> heavy write bursts, long queries on the replica that conflict with replay, slow replica disk or CPU, network limits, single-threaded apply (older MySQL: enable parallel replication), and very large transactions.</li>
+  <li><strong>Symptoms:</strong> stale reads ("my order disappeared", ch 7), data-loss risk on failover, replicas unusable for reads.</li>
+  <li><strong>Measure:</strong> Postgres <code>pg_stat_replication</code> (write/flush/replay lag) and <code>now() - pg_last_xact_replay_timestamp()</code> on the replica; MySQL <code>SHOW REPLICA STATUS</code> (<code>Seconds_Behind_Source</code> is imperfect; a heartbeat table such as <code>pt-heartbeat</code> is better); MongoDB <code>rs.printSecondaryReplicationInfo()</code>.</li>
+</ul>
+
+<h3>How replication works under the hood</h3>
+<div class="tbl"><table><thead><tr><th>Kind</th><th>What is shipped</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Physical (WAL shipping / streaming)</td><td>The storage engine's change log, byte for byte (Postgres streaming replication)</td><td>Exact copy; no subsets; same major version</td></tr>
+<tr><td>Logical (row-based)</td><td>Row changes (MySQL binlog ROW format, Postgres logical decoding)</td><td>Subsets, across versions, into other systems: the basis of CDC (ch 33)</td></tr>
+<tr><td>Statement-based</td><td>SQL statements (older MySQL mode)</td><td>Risky with non-deterministic functions like <code>NOW()</code> and <code>RAND()</code></td></tr>
+</tbody></table></div>
+
+<h3>Failover: the hard part</h3>
+<p>A failover has four steps, and each one can go wrong:</p>
+<ol>
+  <li><strong>Detect failure</strong>, usually by health-check timeouts. Too short gives false positives (a GC pause or network blip triggers failover). Too long lengthens the outage.</li>
+  <li><strong>Choose a new leader.</strong> Pick the most up-to-date replica to minimise loss. Consensus systems (Raft) elect safely.</li>
+  <li><strong>Reconfigure clients.</strong> Move the writer endpoint: DNS, a virtual IP, a proxy (HAProxy, ProxySQL, PgBouncer), or cluster-aware drivers.</li>
+  <li><strong>Fence the old leader</strong> so it can't accept writes if it comes back: STONITH ("shoot the other node in the head"), revoking its storage access, or fencing tokens. Without fencing you get <strong>split-brain</strong>: two leaders taking conflicting writes.</li>
+</ol>
+
+<div class="order" data-id="rep-failover" data-title="An automatic failover">
+  <p>Put a safe automatic failover in order.</p>
+  <ol>
+    <li>Health checks miss for longer than the TTL; the leader lock expires</li>
+    <li>The HA manager picks the most up-to-date eligible replica</li>
+    <li>The chosen replica is promoted and takes the leader lock</li>
+    <li>The old leader is fenced: it demotes itself or is cut off from storage</li>
+    <li>The proxy or DNS points writers at the new primary; old sessions are killed</li>
+    <li>Clients reconnect and retry idempotent writes</li>
+  </ol>
+  <div class="why"><p>Detection comes first, then election of the least-behind replica. Fencing must happen before traffic moves, or the old leader could still accept writes (split-brain). Rerouting and killing old sessions makes clients find the new primary, and idempotent retries cover writes that failed mid-switch.</p></div>
+</div>
+
+<p><strong>Manual vs automatic.</strong> Automatic failover cuts downtime but risks flapping and false positives. Many teams fail over automatically within a region (managed services, Patroni) and manually, with a human approving, across regions, because cross-region failovers have bigger consequences: data loss and latency changes.</p>
+<div class="callout warn"><span class="lbl">A real example</span><p>GitHub's write-up of its 21 October 2018 outage describes a 43-second network partition that led its MySQL topology manager (Orchestrator) to promote primaries in another data center. Writes landed on both sides, and restoring consistency took about 24 hours of degraded service. Automated cross-region failover needs careful guardrails and a plan for writes on the old side.</p></div>
+
+<h3>HA managers and managed services</h3>
+<div class="tbl"><table><thead><tr><th>Database</th><th>Common HA approach</th></tr></thead><tbody>
+<tr><td>PostgreSQL</td><td>Patroni (leader lock in etcd, Consul, ZooKeeper or Kubernetes), pg_auto_failover, repmgr, Stolon; operators (CloudNativePG, Zalando, Crunchy PGO); managed: RDS Multi-AZ, Aurora, Cloud SQL HA, AlloyDB, Azure Flexible Server HA</td></tr>
+<tr><td>MySQL</td><td>Orchestrator, InnoDB Cluster (Group Replication + MySQL Router), Galera / Percona XtraDB Cluster, Vitess; managed: RDS/Aurora, Cloud SQL, Azure</td></tr>
+<tr><td>MongoDB</td><td>Built-in replica set elections (Raft-like)</td></tr>
+<tr><td>Redis</td><td>Sentinel, Cluster, managed services</td></tr>
+<tr><td>Kafka</td><td>Built-in partition leader election (KRaft controllers)</td></tr>
+</tbody></table></div>
+
+<h3>Clients and failover</h3>
+<p>Failover is only fast if clients notice:</p>
+<ul>
+  <li><strong>DNS:</strong> keep TTLs low for DNS endpoints, and don't let clients cache forever (JVM <code>networkaddress.cache.ttl</code>).</li>
+  <li><strong>Connection pools</strong> hold connections to the dead primary. They must detect and replace them: validation queries, TCP keepalives, short connect and socket timeouts.</li>
+  <li><strong>Retries:</strong> in-flight writes may fail. Idempotent retries let clients recover.</li>
+  <li><strong>Read-only errors:</strong> after a switchover, writes to the old primary (now a replica) fail as read-only. Drivers should reconnect.</li>
+  <li><strong>Smart drivers:</strong> MongoDB drivers find the new primary; AWS ships JDBC/ODBC wrappers aware of Aurora failover; libpq takes several hosts with <code>target_session_attrs=read-write</code>.</li>
+</ul>
+<pre><code>postgresql://app@db1:5432,db2:5432,db3:5432/orders?target_session_attrs=read-write&amp;connect_timeout=3</code></pre>
+
+<h3>Read replicas for scaling</h3>
+<ul>
+  <li>Send read-only, lag-tolerant queries (lists, reports, search backfills) to replicas.</li>
+  <li>Keep reads that need fresh data (right after a write, stock checks) on the primary, or use read-your-writes techniques.</li>
+  <li>Pull unhealthy or lagging replicas out of the pool automatically (ProxySQL, HAProxy lag checks, pgpool, app routing).</li>
+  <li>Replicas do <strong>not</strong> scale writes.</li>
+</ul>
+
+<div class="quiz" data-id="rep-3">
+  <p class="qq">A user saves their address and the next page, read from a replica, shows the old one. Which fix is best?</p>
+  <ol>
+    <li>Add more replicas so each one has less to do</li>
+    <li data-correct>Route that user's reads to the primary for a short window after their write (read-your-writes)</li>
+    <li>Switch the replicas to statement-based replication</li>
+  </ol>
+  <div class="why"><p>The problem is lag, not load. Read-your-writes (primary for a few seconds after a write, or waiting until the replica has passed the write's log position) fixes the user-visible staleness. Statement-based replication is riskier and no faster.</p></div>
+</div>
+
+<h3>Worked example: HA for an orders database</h3>
+<p>Illustrative requirements: PostgreSQL, 1.5 TB, 800 writes/s peak, 6,000 reads/s. Recover from a primary failure within 60 s and lose zero committed transactions within the region. Survive losing the region with up to 5 minutes of data loss (RPO 5 min, ch 67).</p>
+<details class="try"><summary>Try it yourself first: design the topology, then reveal</summary>
+<ul>
+  <li>Primary in zone A; synchronous standby in zone B with <code>synchronous_standby_names = 'ANY 1 (standby_b, standby_c)'</code>; a second standby in zone C, also sync-eligible.</li>
+  <li>Patroni with a 3-node etcd spread across the zones holds the leader lock. HAProxy (or PgBouncer + Patroni REST checks) routes writers to the lock holder.</li>
+  <li>Two async read replicas for reporting, admitted to the read pool only while lag is under 10 s.</li>
+  <li>An async cross-region replica for DR, promoted manually from a runbook.</li>
+  <li><strong>Cost:</strong> sync commit to another zone adds about one zone round trip (1 to 2 ms) per commit. Fine at 800 writes/s.</li>
+</ul>
+<p>Patroni configuration excerpt:</p>
+<pre><code>scope: orders
+name: pg-a
+restapi: { listen: 0.0.0.0:8008, connect_address: pg-a:8008 }
+etcd3: { hosts: etcd-1:2379,etcd-2:2379,etcd-3:2379 }
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    maximum_lag_on_failover: 1048576   # don't promote a replica more than 1 MB behind
+    synchronous_mode: true              # Patroni manages synchronous_standby_names
+    postgresql:
+      parameters:
+        wal_level: replica
+        max_wal_senders: 10
+        hot_standby: "on"
+        wal_log_hints: "on"            # needed for pg_rewind of the old primary</code></pre>
+<p>HAProxy sends writes to whichever node Patroni's REST API says is primary:</p>
+<pre><code>backend pg_primary
+    option httpchk GET /primary
+    http-check expect status 200
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions
+    server pg-a pg-a:5432 check port 8008
+    server pg-b pg-b:5432 check port 8008
+    server pg-c pg-c:5432 check port 8008
+
+backend pg_replicas
+    option httpchk GET /replica?lag=10MB
+    balance leastconn
+    server pg-b pg-b:5432 check port 8008
+    server pg-c pg-c:5432 check port 8008</code></pre>
+<p><code>on-marked-down shutdown-sessions</code> kills existing connections to a demoted node so clients reconnect to the new primary quickly.</p>
+<p>Application-side retry for failover blips (Python):</p>
+<pre><code>import time, psycopg
+from psycopg import errors
+
+RETRYABLE = (psycopg.OperationalError, errors.ReadOnlySqlTransaction, errors.AdminShutdown)
+
+def run_write(fn, attempts=5):
+    for i in range(attempts):
+        try:
+            with psycopg.connect(WRITER_DSN, connect_timeout=3) as conn:
+                with conn.transaction():
+                    return fn(conn)      # fn must be idempotent (e.g. uses an idempotency key)
+        except RETRYABLE:
+            time.sleep(min(2 ** i * 0.2, 3))
+    raise RuntimeError("writer unavailable after retries")</code></pre>
+<p><strong>Drill target:</strong> kill the primary → Patroni's leader key expires within the TTL → the most up-to-date sync standby is promoted → HAProxy's check flips within seconds → apps reconnect. Measure it; don't assume it.</p>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Option</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Managed HA (RDS Multi-AZ, Aurora, Cloud SQL HA, AlloyDB, Azure Flexible Server)</td><td>Automatic failover, backups, patching</td><td>Less control; failover times vary</td><td>Default for most teams</td></tr>
+<tr><td>Patroni</td><td>Mature, consensus-backed, flexible</td><td>You run etcd/Consul and Patroni</td><td>Self-hosted Postgres</td></tr>
+<tr><td>CloudNativePG and other operators</td><td>Kubernetes-native Postgres HA</td><td>Needs Kubernetes storage expertise</td><td>Postgres on Kubernetes</td></tr>
+<tr><td>Orchestrator (MySQL)</td><td>Topology discovery, automated recovery</td><td>Cross-DC failover needs careful config</td><td>Self-hosted MySQL fleets</td></tr>
+<tr><td>InnoDB Cluster / Group Replication</td><td>Built-in consensus replication</td><td>Constraints (PKs required, transaction size limits)</td><td>Self-hosted MySQL needing auto HA</td></tr>
+<tr><td>Galera / Percona XtraDB Cluster</td><td>Synchronous multi-primary</td><td>Certification conflicts on hot rows; latency-sensitive</td><td>Small, read-heavy clusters</td></tr>
+<tr><td>Vitess</td><td>Sharding + HA for MySQL</td><td>Complex</td><td>Large MySQL deployments</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="rep-split" data-title="Two primaries">
+  <div class="step" data-step="start">
+    <p>03:10. A network partition isolates zone A for 50 seconds. Afterwards, both <code>pg-a</code> (old primary, zone A) and <code>pg-b</code> report <code>pg_is_in_recovery() = false</code>. The checkout service, which caches the DB IP, is still writing to <code>pg-a</code>; everything else writes to <code>pg-b</code>. What first?</p>
+    <button data-go="block">Block writes to <code>pg-a</code> at the proxy and firewall right now</button>
+    <button data-go="merge">Start comparing tables to merge the two sides</button>
+    <button data-go="restartb">Restart <code>pg-b</code> so <code>pg-a</code> is the only primary again</button>
+  </div>
+  <div class="step" data-step="merge" data-end="bad"><p>While you compare, both sides keep diverging: more orders, more conflicting stock updates. Stop the bleeding before you clean up.</p></div>
+  <div class="step" data-step="restartb" data-end="bad"><p>Most of the fleet is writing to <code>pg-b</code>. Killing it throws away more writes than it saves and causes a second outage. Choose the survivor by where the most valuable writes went, not by which node was primary first.</p></div>
+  <div class="step" data-step="block">
+    <p>Writes to <code>pg-a</code> stop; <code>pg-b</code> is the survivor. <code>pg-a</code> took 212 orders in the window. What next?</p>
+    <button data-go="reconcile">Extract those 212 orders from <code>pg-a</code>'s WAL, reconcile them with payments into <code>pg-b</code>, then <code>pg_rewind</code> <code>pg-a</code> as a replica</button>
+    <button data-go="discard">Rewind <code>pg-a</code> immediately; 212 orders is a small loss</button>
+  </div>
+  <div class="step" data-step="reconcile" data-end="good"><p>Right. Customers were charged for those orders, so they must be recovered and checked against the payment provider. Then fix for good: a consensus-based leader lock with fencing (Patroni demotes a primary that loses its lock), proxies that route only to the lock holder, and no long-lived DNS or IP caching in clients.</p></div>
+  <div class="step" data-step="discard" data-end="meh"><p>The cluster is healthy again, but 212 paid orders vanished. Support tickets, refunds and lost trust follow. Always reconcile diverged writes before you rewind.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Primary down; writes fail 15 minutes; replicas healthy</td><td>HA manager lost quorum: 2 of 3 etcd nodes were in the failed zone</td><td>Manually promote the best replica after confirming the old primary is fenced</td><td>Spread consensus nodes over 3 zones; monitor the HA manager; failover drills</td></tr>
+<tr><td>Leader changes 6 times in 10 minutes</td><td>Aggressive health-check timeouts; a slow disk caused stalls read as failures</td><td>Pause auto failover (<code>patronictl pause</code>); settle on one node</td><td>Tune TTLs and timeouts; fix the I/O; alert on leader changes</td></tr>
+<tr><td>Orders from the last 30 s missing after failover</td><td>Async replication; promoted replica was 30 s behind</td><td>Extract missing transactions from the old primary's WAL/binlog if available; reconcile with payments</td><td>Sync or quorum replication in-region; <code>maximum_lag_on_failover</code>-style guards; document RPO</td></tr>
+<tr><td>Two nodes say they're primary</td><td>Partition; old primary didn't step down; clients cached its address</td><td>Block writes to one side; pick the survivor; reconcile (ch 82)</td><td>Consensus leader lock with fencing; old primary demotes on losing the lock; proxies route only to the lock holder</td></tr>
+<tr><td>Lag hits 20 minutes every night; stale reads</td><td>A nightly job runs one 50M-row <code>UPDATE</code> in one transaction</td><td>Pause the job; pull lagging replicas from the read pool</td><td>Small batched transactions with pauses; parallel apply; schedule jobs; alert on lag</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><ul>
+  <li>Choose sync vs async per boundary: synchronous or quorum within a region (zero loss), asynchronous across regions (accept some RPO).</li>
+  <li>Failover is a system, not a setting: detection, election, client redirection, fencing. Drill all four.</li>
+  <li>Treat replication lag as a first-class SLI. It affects correctness, not just freshness.</li>
+  <li>Prefer managed HA unless you have strong reasons and the expertise.</li>
+  <li>Be conservative with automated cross-region failover: make it fast to trigger, but let a human decide.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Why replicate?</div><div>Availability, read scaling and locality. Topologies: single-leader, multi-leader, leaderless.</div></div>
+  <div class="fc"><div>Async vs sync</div><div>Async is fast but can lose recent writes on failover; sync or quorum loses nothing, at a latency cost.</div></div>
+  <div class="fc"><div>The four steps of failover</div><div>Detect, elect the most up-to-date replica, redirect clients, fence the old leader.</div></div>
+  <div class="fc"><div>Split-brain</div><div>Two nodes accept writes as leader. Prevented by a consensus-based leader lock plus fencing.</div></div>
+  <div class="fc"><div>Replication lag</div><div>How far a replica trails. Monitor it and remove lagging replicas from read pools automatically.</div></div>
+  <div class="fc"><div>Cross-region failover</div><div>Usually human-approved: bigger data loss and latency consequences, and partitions can fool automation.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Compare single-leader, multi-leader and leaderless replication.</summary><div class="a">
+<ul>
+<li><strong>Single-leader:</strong> one node takes all writes and streams its log to followers. Simple, one total order, easy to reason about. Write throughput is capped by the leader and failover is the critical path. Postgres, MySQL, MongoDB, Kafka partitions.</li>
+<li><strong>Multi-leader:</strong> several nodes (often one per region) accept writes and replicate to each other. Local low-latency writes and region independence, but concurrent edits to the same data conflict and need resolution (last-write-wins, CRDTs, app logic). Best when data is naturally partitioned by region or conflicts are rare.</li>
+<li><strong>Leaderless:</strong> clients (or a coordinator) write to N replicas and wait for W acks; reads ask R. No failover, high availability, tunable consistency, but needs read repair, anti-entropy and version or timestamp conflict handling. Cassandra, Riak.</li>
+</ul>
+</div></details>
+<details class="q"><summary>What's the difference between synchronous, semi-synchronous and asynchronous replication?</summary><div class="a">
+<ul>
+<li><strong>Asynchronous:</strong> the leader commits and acknowledges, then ships changes. Lowest latency, but a failover can lose whatever hadn't reached the replica.</li>
+<li><strong>Synchronous:</strong> the leader waits until at least one replica has durably written (or applied) the change. No loss on failover to that replica, but each commit pays a round trip, and if the sync replica is down writes can stall, so use "ANY 1 of several".</li>
+<li><strong>Semi-synchronous (MySQL):</strong> waits until a replica has <em>received</em> the event, not applied it, and falls back to async after a timeout. A compromise that can silently degrade to async.</li>
+</ul>
+<p>Consensus (Raft/Paxos, Group Replication, Aurora's 4-of-6) generalises this: commit once a majority has it. Typical design: sync or quorum within a region, async across regions.</p>
+</div></details>
+<details class="q"><summary>Walk through what happens during an automatic database failover. What can go wrong at each step?</summary><div class="a">
+<ol>
+<li><strong>Detect:</strong> health checks or a lease (Patroni's leader key with a TTL) expire. Wrong: timeouts too tight trigger on GC pauses or slow disks (flapping); too loose prolongs the outage; the HA manager itself lost quorum and can't act.</li>
+<li><strong>Elect:</strong> pick the most up-to-date eligible replica. Wrong: promoting a lagging async replica loses commits; no eligible replica within <code>maximum_lag_on_failover</code>.</li>
+<li><strong>Redirect clients:</strong> move DNS, VIP or proxy targets; kill old sessions. Wrong: high DNS TTLs, JVM DNS caching, pools holding dead connections, writes hitting a now-read-only node.</li>
+<li><strong>Fence the old leader:</strong> it must stop accepting writes. Wrong: without fencing, a returning old primary and the new one both take writes: split-brain.</li>
+</ol>
+<p>Then rejoin the old primary as a replica (<code>pg_rewind</code>) and reconcile anything lost. Drill the whole flow regularly and measure how long it takes.</p>
+</div></details>
+<details class="q"><summary>What is split-brain and how do you prevent it?</summary><div class="a">
+<p>Two nodes both believe they are the leader and accept writes, usually after a network partition where the old leader didn't step down and some clients can still reach it. Data diverges and must be reconciled by hand.</p>
+<p>Prevent it with: a <strong>consensus-based leader lock</strong> (etcd, Consul, ZooKeeper; Raft inside the DB) so only a majority side can elect; <strong>self-demotion</strong> when a leader can't renew its lease (Patroni does this); <strong>fencing</strong> (STONITH, revoking storage access, fencing tokens that storage checks); <strong>routing only to the lock holder</strong> at the proxy; and short-lived client DNS caching. Run consensus members in 3 zones so a majority survives one zone loss.</p>
+</div></details>
+<details class="q"><summary>What causes replication lag, and how do you monitor it?</summary><div class="a">
+<p><strong>Causes:</strong> write bursts beyond apply speed; huge single transactions (a 50M-row UPDATE); long queries on the replica conflicting with replay; slow replica disk or CPU; network bandwidth; single-threaded apply on older MySQL.</p>
+<p><strong>Monitoring:</strong> Postgres <code>pg_stat_replication</code> (write, flush, replay lag in bytes and time) on the primary and <code>now() - pg_last_xact_replay_timestamp()</code> on the replica; MySQL <code>SHOW REPLICA STATUS</code> plus a heartbeat table (<code>pt-heartbeat</code>), since <code>Seconds_Behind_Source</code> misleads; MongoDB <code>rs.printSecondaryReplicationInfo()</code>. Alert on lag, remove lagging replicas from read pools automatically, batch big jobs, and enable parallel apply.</p>
+</div></details>
+<details class="q"><summary>How should application connection pools behave during a failover?</summary><div class="a">
+<ul>
+<li>Detect dead connections fast: short connect and socket timeouts, TCP keepalives, validation on borrow or a max lifetime.</li>
+<li>Evict all connections on errors that signal a role change (connection reset, admin shutdown, <code>read-only transaction</code>) instead of retrying them one by one.</li>
+<li>Re-resolve DNS: low TTLs and no infinite caching (JVM <code>networkaddress.cache.ttl</code>).</li>
+<li>Use topology-aware connection strings or drivers: libpq multi-host with <code>target_session_attrs=read-write</code>, MongoDB drivers, AWS Aurora wrappers.</li>
+<li>Retry in-flight writes with backoff, and only when they are idempotent (idempotency keys).</li>
+<li>Don't stampede: cap pool size and add jitter so thousands of clients don't reconnect at once.</li>
+</ul>
+</div></details>
+<details class="q"><summary>Why might you choose manual failover across regions but automatic within a region?</summary><div class="a">
+<p>Within a region, replicas can be synchronous, so failover loses nothing; zones are close, so latency barely changes; and a consensus store across three zones can decide safely. Automation gives fast recovery with little risk.</p>
+<p>Across regions, replication is usually async, so failover means accepting data loss (RPO). Latency changes for every user and dependency. Partitions between regions are common and short, so automation can be fooled, as GitHub's 43-second partition in 2018 showed. The blast radius is huge and failing back is hard. So make cross-region failover a rehearsed, one-command runbook that a human triggers after confirming the region is really gone.</p>
+</div></details>
+<details class="q"><summary>How does Patroni decide which node is the leader?</summary><div class="a">
+<p>Patroni runs next to each Postgres node and uses a distributed configuration store (etcd, Consul, ZooKeeper or the Kubernetes API) as the source of truth. The leader holds a <strong>leader key with a TTL</strong> (e.g. <code>ttl: 30</code>) and renews it every <code>loop_wait</code> (e.g. 10 s).</p>
+<p>If the leader fails to renew, the key expires. Each healthy replica checks whether it is eligible: not lagging more than <code>maximum_lag_on_failover</code>, a sync standby when <code>synchronous_mode</code> is on, and the most advanced WAL position among peers. The winner atomically creates the leader key (compare-and-set in the DCS) and promotes itself. A primary that can't reach the DCS to renew its key <strong>demotes itself</strong>, which provides fencing. Proxies use Patroni's REST API (<code>GET /primary</code> returns 200 only on the leader) to route writes.</p>
+</div></details>
+</section>

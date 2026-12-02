@@ -1,0 +1,1906 @@
+<div class="callout key"><span class="lbl">In this phase</span><p>You will work the incidents that live in the data path between your services: caches that vanish or fill up, queues that back up or loop on a bad message, outboxes, sagas and CDC pipelines that silently drift, and the shared infrastructure (DNS, certificates, disks, zones, autoscaling) that takes everything down at once. Every chapter is a set of on-call drills. Make the calls, get them wrong, and read why.</p></div>
+
+<div class="part-label">Chapter 76 · Cache Incidents</div>
+<section id="cache-incidents" data-toc="Cache incidents"><h2>Cache incidents</h2>
+
+<p>A cache exists to make reads cheap. When it breaks, the reads don't stop: they fall through to whatever sits behind the cache, usually a database that was sized on the assumption that the cache absorbs 90% or more of the traffic. So most cache incidents first appear as <strong>database overload</strong>, not as a Redis alert.</p>
+<p>This chapter drills four incident types: Redis down or failing over, memory full with evictions, a cache stampede on a hot key, and big keys or hot keys stalling Redis. The commands are for Redis and Valkey (<code>INFO</code>, <code>SLOWLOG</code>, <code>--bigkeys</code>, <code>--hotkeys</code>, <code>MEMORY USAGE</code>, <code>LATENCY DOCTOR</code>), with notes for Memcached.</p>
+
+<div class="callout key"><span class="lbl">First principle</span><p>A cache incident is <strong>two incidents</strong>: the cache problem itself, and the load that has shifted onto the backend. Protect the backend first (rate limits, degraded modes, request coalescing), <em>then</em> fix the cache.</p></div>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>The cache is the stack of pre-printed menus at the restaurant door. When the stack runs out, every guest asks the chef to write a menu by hand. The chef (the database) stops cooking. Your first job is to stop the queue of guests reaching the chef, not to reprint the menus.</p></div>
+
+<pre class="mermaid">
+flowchart LR
+  U[Users] --> APP[App servers]
+  APP -->|"hit (97%)"| R[("Redis cache")]
+  APP -->|"miss"| DB[("Primary DB")]
+  R -.->|"down, evicting, or stampede"| X["Misses jump"]
+  X --> DB
+</pre>
+
+<h3>The signals to open first</h3>
+<div class="tbl"><table><thead><tr><th>Signal</th><th>Where</th><th>What it tells you</th></tr></thead><tbody>
+<tr><td>Hit ratio (<code>keyspace_hits / (hits + misses)</code>)</td><td><code>INFO stats</code></td><td>A sudden drop means the cache stopped absorbing load.</td></tr>
+<tr><td>DB QPS and CPU</td><td>DB dashboards</td><td>How much of the cache's load has landed on the backend.</td></tr>
+<tr><td><code>used_memory</code> vs <code>maxmemory</code>, <code>evicted_keys</code></td><td><code>INFO memory</code>, <code>INFO stats</code></td><td>Is the cache full and throwing data away?</td></tr>
+<tr><td>Redis latency, <code>SLOWLOG</code></td><td><code>--latency-history</code>, <code>LATENCY DOCTOR</code></td><td>Is one slow command blocking the single-threaded server?</td></tr>
+<tr><td><code>connected_clients</code>, failover events</td><td><code>INFO clients</code>, Sentinel logs</td><td>Did the topology change, and did clients follow?</td></tr>
+</tbody></table></div>
+
+<h3>Incident 1: Redis is down (or failing over) and the database melts</h3>
+<p><strong>The setup (example).</strong> At 7:45 p.m. the cloud provider replaces the Redis primary that holds product data <em>and</em> sessions. Sentinel promotes a replica in about 40 seconds, but some app instances keep connecting to the old IP. Every request misses the cache, DB CPU hits 100%, and logins fail because sessions lived in Redis. Severity: <strong>SEV1</strong> (logins failing, site slow for everyone).</p>
+
+<h4>What you see</h4>
+<ul>
+<li>App logs: <code>ECONNREFUSED 10.0.5.21:6379</code>, <code>READONLY You can't write against a read only replica</code>, <code>Connection timeout</code>.</li>
+<li>Hit ratio falls to 0%, DB QPS rises 10×, DB CPU at 100%, p99 up everywhere.</li>
+<li>Sentinel log: <code>+switch-master mymaster 10.0.5.21 6379 10.0.5.22 6379</code>.</li>
+</ul>
+<p>The <code>READONLY</code> error is the giveaway that a client is still talking to the <em>old</em> primary, which has been demoted to a replica.</p>
+
+<h4>First five minutes</h4>
+<ol>
+<li><strong>Declare SEV1 and check HA status.</strong>
+<pre><code>redis-cli -h sentinel-1 -p 26379 SENTINEL get-master-addr-by-name mymaster
+redis-cli -h 10.0.5.22 INFO replication | head
+# Managed services:
+aws elasticache describe-events --duration 60
+gcloud redis instances describe ...</code></pre></li>
+<li><strong>Protect the database.</strong> Turn on degraded mode (serve a static or stale catalog from the CDN, switch off expensive personalised widgets), tighten rate limits, enable request coalescing if you have it.</li>
+<li><strong>Make clients follow the new primary.</strong> Restart app pods <em>in waves</em> if they pinned a fixed IP or cached DNS. Confirm they use Sentinel- or Cluster-aware discovery, or the managed primary endpoint.</li>
+<li><strong>Sessions.</strong> If sessions were lost, users must sign in again. Say so on the status page, and make sure login itself doesn't depend on a warm cache.</li>
+</ol>
+
+<h4>Diagnose</h4>
+<ul>
+<li>Was the client configured with Sentinel or cluster discovery, or a static host? Did DNS TTL or client-side DNS caching delay pick-up of the new endpoint?</li>
+<li>Did the app <strong>fail fast</strong> on cache errors, or hang until a long timeout? A 5 s Redis timeout adds 5 s to every request during the outage.</li>
+<li>Was the database sized to survive a cold cache?</li>
+</ul>
+<pre><code>redis-cli -h &lt;new-primary&gt; INFO stats | grep -E "keyspace_hits|keyspace_misses|connected_clients"
+redis-cli -h &lt;new-primary&gt; CLIENT LIST | wc -l</code></pre>
+
+<div class="tbl"><table><thead><tr><th>Root cause (most likely first)</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Single Redis node, or failover not handled by clients</td><td>Replicated Redis with automatic failover; topology-aware clients with short connect timeouts</td></tr>
+<tr><td>Cache treated as mandatory: errors propagate to the user</td><td>Treat cache errors as misses, with a circuit breaker around the cache</td></tr>
+<tr><td>Long cache timeouts slow every request</td><td>Timeouts of about 50 to 100 ms for cache calls</td></tr>
+<tr><td>DB not provisioned for cold-cache load, no stampede protection</td><td>Capacity plan: backend survives at least a degraded mode with a cold cache; request coalescing</td></tr>
+<tr><td>Sessions stored only in a non-durable cache</td><td>Token-based sessions or a replicated session store when forced logouts are unacceptable</td></tr>
+</tbody></table></div>
+<p><strong>Fix now:</strong> repoint clients, degrade features, rate-limit, and once the cache is healthy warm the critical keys with a script (for example the top N products). <strong>Prevent:</strong> alert on Redis down or failover events, a hit-ratio drop of more than 30% in 5 minutes, and a drop in connected clients. Run a game day that kills the Redis primary.</p>
+
+<div class="quiz" data-id="c76-readonly">
+  <p class="qq">After a Redis failover, some pods log <code>READONLY You can't write against a read only replica</code>. What does that tell you?</p>
+  <ol>
+    <li>The new primary is misconfigured as read-only</li>
+    <li>Redis is out of memory and has gone read-only</li>
+    <li data-correct>Those pods are still connected to the old primary, which has been demoted to a replica</li>
+    <li>Sentinel failed to promote anyone</li>
+  </ol>
+  <div class="why"><p>A demoted primary rejoins as a replica and rejects writes with <code>READONLY</code>. The pods holding a fixed IP or cached DNS entry haven't followed the switch. Out-of-memory gives a different error (<code>OOM command not allowed</code>). The fix is to restart those pods in waves and move them to Sentinel-aware or managed-endpoint discovery.</p></div>
+</div>
+
+<details class="try"><summary>Lab: see why short cache timeouts matter (try it yourself first)</summary>
+<p>Run Redis and a tiny cache-aside app in Docker Compose. The app treats cache errors as misses and uses a 100 ms timeout.</p>
+<pre><code>services:
+  redis:
+    image: redis:7
+  app:
+    image: python:3.12-slim
+    command: ["sh", "-c", "pip install -q redis &amp;&amp; python /app/app.py"]
+    volumes: ["./app.py:/app/app.py:ro"]
+    depends_on: [redis]</code></pre>
+<pre><code># app.py: cache-aside, short timeout, cache errors become misses
+import time, redis
+r = redis.Redis(host="redis", socket_timeout=0.1, socket_connect_timeout=0.1)
+db_calls = 0
+def get(k):
+    global db_calls
+    try:
+        v = r.get(k)
+        if v: return v
+    except redis.RedisError:
+        pass                          # cache down: treat as a miss
+    db_calls += 1; time.sleep(0.01)   # pretend DB call
+    try: r.set(k, b"v", ex=60)
+    except redis.RedisError: pass
+    return b"v"
+while True:
+    t = time.time()
+    for i in range(200): get(f"p:{i % 50}")
+    print(f"200 reqs in {time.time()-t:.2f}s, db_calls total={db_calls}", flush=True)
+    time.sleep(1)</code></pre>
+<p>Steps: <code>docker compose up</code> and note how few DB calls there are. Then <code>docker compose stop redis</code>: DB calls jump but requests stay reasonably quick. Now set <code>socket_timeout=5</code> and repeat. Every request now waits on the dead cache, and the outage turns into a latency disaster.</p>
+</details>
+
+<div class="scenario" data-id="c76-failover" data-title="Redis failover, half the fleet left behind">
+  <div class="step" data-step="start">
+    <p><strong>19:47.</strong> Pager: <code>CheckoutLatencyHigh</code>, <code>LoginErrorRate &gt; 20%</code>. Dashboards: Redis hit ratio <strong>0%</strong>, Postgres QPS 4,100 → 41,000, DB CPU 100%. App logs show a mix of:</p>
+<pre><code>ERR  redis: dial tcp 10.0.5.21:6379: connect: connection refused
+ERR  redis: READONLY You can't write against a read only replica</code></pre>
+    <p>Sentinel logged <code>+switch-master mymaster 10.0.5.21 6379 10.0.5.22 6379</code> at 19:45. What do you do first?</p>
+    <button data-go="restartall">Restart every app pod at once so they all reconnect</button>
+    <button data-go="protect">Declare SEV1, put the catalog into degraded mode and tighten rate limits</button>
+    <button data-go="scaledb">Add two read replicas to Postgres to absorb the misses</button>
+  </div>
+  <div class="step" data-step="restartall" data-end="bad"><p>Forty pods restart together. Each comes up with a cold local state, opens new DB connections, and hammers the already-saturated database. Connection count hits <code>max_connections</code>, readiness probes fail, and the restart turns a slow site into a down site. Restarts are part of the fix, but in waves, and only after the database is protected.</p></div>
+  <div class="step" data-step="scaledb" data-end="bad"><p>A new read replica needs 20+ minutes to provision and catch up, and the overload is happening now. Meanwhile half the fleet keeps writing to a demoted node. You spent your first five minutes on the slowest possible lever and never addressed why the cache was missing.</p></div>
+  <div class="step" data-step="protect">
+    <p>Degraded mode serves the catalog from the CDN; DB CPU drops to 70%. Now the clients. You run:</p>
+<pre><code>$ redis-cli -h sentinel-1 -p 26379 SENTINEL get-master-addr-by-name mymaster
+1) "10.0.5.22"
+2) "6379"
+$ redis-cli -h 10.0.5.22 INFO clients | grep connected
+connected_clients:212</code></pre>
+    <p>Normally there are about 480 connections. Config shows the app's Redis host is <code>REDIS_HOST=10.0.5.21</code>. What next?</p>
+    <button data-go="waves">Point config at the Sentinel/managed endpoint and restart pods in waves of 20%</button>
+    <button data-go="flush">Run <code>FLUSHALL</code> on the new primary so everyone starts clean</button>
+    <button data-go="wait">Wait: the old node may come back on the same IP</button>
+  </div>
+  <div class="step" data-step="flush" data-end="bad"><p>The new primary was the only warm thing you had. Flushing it drops the hit ratio for the pods that <em>were</em> connected, doubling the miss load on the database. It also wipes the remaining sessions, so more users get signed out.</p></div>
+  <div class="step" data-step="wait" data-end="meh"><p>The provider replaced the node, so the old IP may never return, or it may return as a fresh empty node. Meanwhile 60% of your fleet is still failing. Waiting is not mitigation. You'd eventually restart, but you burned 20 minutes of SEV1.</p></div>
+  <div class="step" data-step="waves">
+    <p>Waves complete at 20:05. <code>connected_clients</code> back to 470, but the hit ratio is only 35% and climbing slowly. DB is still at 85%. Last call?</p>
+    <button data-go="warm">Run the warm-up script for the top 5,000 products, then lift degraded mode gradually</button>
+    <button data-go="lift">Lift degraded mode now, the cache will fill itself</button>
+  </div>
+  <div class="step" data-step="warm" data-end="good"><p>Warming the hottest keys takes the hit ratio to 90% in two minutes, and lifting degraded mode feature by feature keeps the DB below 70%. Your follow-ups: Sentinel-aware clients with 100 ms timeouts, a circuit breaker that treats cache errors as misses, sessions in a durable store, and an alert on hit-ratio drops above 30% in 5 minutes. This is the textbook order: protect backend, fix clients, warm, restore.</p></div>
+  <div class="step" data-step="lift" data-end="meh"><p>It works, but slowly: personalised widgets miss on every request and the DB rides at 95% for ten minutes, one bad query away from a second incident. A cold cache under full traffic is exactly the load the DB was never sized for. Warm first, then restore.</p></div>
+</div>
+
+<h3>Incident 2: Memory full, evictions, and queue jobs that vanish</h3>
+<p><strong>The setup (example).</strong> At 3:00 p.m. the hit ratio falls from 97% to 70%, and some background jobs never run. Redis <code>used_memory</code> equals <code>maxmemory</code>. The same instance holds cache keys <em>and</em> BullMQ job queues. A new feature just started caching full search results keyed by the query string. Severity: <strong>SEV2</strong> (lost jobs mean missing invoices and notifications; pages slower).</p>
+
+<h4>What you see</h4>
+<pre><code>redis-cli INFO memory | grep -E "used_memory_human|maxmemory_human|maxmemory_policy|mem_fragmentation_ratio"
+redis-cli INFO stats  | grep -E "evicted_keys|expired_keys|keyspace_misses"
+redis-cli INFO keyspace</code></pre>
+<ul>
+<li><code>evicted_keys</code> climbing fast, policy <code>allkeys-lru</code>. Under that policy Redis will happily evict a queue job to make room for a search result.</li>
+<li>If the policy is <code>noeviction</code> you see write errors instead: <code>OOM command not allowed when used memory &gt; 'maxmemory'</code>.</li>
+<li>Jobs missing from queues because their keys were evicted.</li>
+</ul>
+
+<h4>First five minutes</h4>
+<ol>
+<li><strong>Stop the growth:</strong> disable the new search-result caching with its feature flag.</li>
+<li><strong>Protect the queues:</strong> move queue workloads to a dedicated <code>noeviction</code> instance now, or temporarily raise <code>maxmemory</code> if the host has room.</li>
+<li><strong>Free memory safely</strong> with <code>SCAN</code> and <code>UNLINK</code>. Never <code>KEYS</code>, which blocks the server while it walks every key.
+<pre><code>redis-cli --scan --pattern 'search:*' --count 1000 | xargs -L 500 redis-cli UNLINK</code></pre></li>
+<li><strong>Re-enqueue lost jobs</strong> from the source of truth (for example invoices with no generated PDF).</li>
+</ol>
+
+<h4>Diagnose</h4>
+<pre><code>redis-cli --bigkeys                    # largest keys per type
+redis-cli --memkeys                    # by memory (redis-cli 7+)
+redis-cli MEMORY USAGE 'search:paneer tikka 1kg...'
+redis-cli --scan --pattern 'search:*' | wc -l
+redis-cli MEMORY DOCTOR</code></pre>
+<p>Finding in the example: 4 million <code>search:*</code> keys with no TTL, and job keys evicted under <code>allkeys-lru</code>.</p>
+<p><strong>Memcached:</strong> use <code>stats</code> (<code>evictions</code>, <code>curr_items</code>, <code>limit_maxbytes</code>) and <code>stats slabs</code>. Memcached allocates memory in size classes (slabs), so one class can be evicting while others have free space. That's slab imbalance.</p>
+
+<div class="tbl"><table><thead><tr><th>Root cause (most likely first)</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Unbounded key growth: no TTL, high-cardinality keys (full query strings, per-request keys)</td><td>Every cache key has a TTL; don't cache low-reuse, high-cardinality results, or hash and cap them</td></tr>
+<tr><td>Cache and durable data (queues, sessions) in one evicting instance</td><td>Separate instances by role: cache on <code>allkeys-lru</code>/<code>allkeys-lfu</code>, queues and sessions on <code>noeviction</code></td></tr>
+<tr><td>Large values (big JSON blobs), fragmentation</td><td>Compress large values or store them elsewhere</td></tr>
+<tr><td>Instance undersized after growth</td><td>Size estimate in design review: keys × size × TTL</td></tr>
+<tr><td>TTLs too long for low-reuse data</td><td>Shorter TTLs matched to reuse</td></tr>
+</tbody></table></div>
+<p><strong>Prevent:</strong> alert when memory passes 85% of <code>maxmemory</code>; <strong>page</strong> on any eviction on a queue instance; open a ticket for eviction spikes on cache instances. Build key-space dashboards by prefix from sampled <code>SCAN</code> jobs.</p>
+
+<div class="quiz" data-id="c76-policy">
+  <p class="qq">A Redis instance holds both cache keys and BullMQ queues. Which <code>maxmemory-policy</code> problem causes jobs to silently disappear?</p>
+  <ol>
+    <li><code>noeviction</code>, because writes fail</li>
+    <li data-correct><code>allkeys-lru</code>, because queue keys are eligible for eviction like any cache key</li>
+    <li><code>volatile-ttl</code>, because jobs always have a TTL</li>
+  </ol>
+  <div class="why"><p><code>allkeys-*</code> policies can evict any key, including a list of jobs, with no error. <code>noeviction</code> fails loudly with OOM errors, which is bad for the cache but protects durable data. The real fix is separation: queues on their own <code>noeviction</code> instance, cache on an evicting one.</p></div>
+</div>
+
+<details class="try"><summary>Lab: watch an eviction policy eat your queue</summary>
+<pre><code>services:
+  redis:
+    image: redis:7
+    command: ["redis-server", "--maxmemory", "50mb", "--maxmemory-policy", "allkeys-lru"]
+    ports: ["6379:6379"]</code></pre>
+<ol>
+<li>Add "queue jobs": <code>for i in $(seq 1 1000); do redis-cli LPUSH jobs job$i &gt;/dev/null; done</code></li>
+<li>Flood cache keys: <code>redis-cli eval "for i=1,200000 do redis.call('SET','search:'..i,string.rep('x',500)) end" 0</code></li>
+<li>Check <code>redis-cli LLEN jobs</code>: the list may be gone. <code>redis-cli INFO stats | grep evicted</code> confirms.</li>
+<li>Restart with <code>--maxmemory-policy noeviction</code> and repeat. The flood now fails with OOM errors but the jobs survive. That's why queues need their own instance.</li>
+</ol>
+</details>
+
+<div class="widget" data-widget="cache" data-title="Eviction under pressure"><p>Shrink the cache size and add a scan (a burst of one-off keys, like caching every search string). Watch LRU's hit ratio collapse while LFU holds on. This is what a high-cardinality cache feature does to the keys that matter.</p></div>
+
+<h3>Incident 3: Cache stampede on a hot key</h3>
+<p><strong>The setup (example).</strong> Every 5 minutes, exactly, the homepage p99 spikes to 8 s and DB CPU hits 100% for about 20 seconds. The "trending suppliers" aggregate is a 2-second query, cached with a fixed 300 s TTL and requested 3,000 times a second. When the key expires, every request in the next 2 seconds misses and runs the same query. That's a <strong>stampede</strong> (also called dogpile or thundering herd). Severity: <strong>SEV2</strong>.</p>
+
+<h4>What you see</h4>
+<ul>
+<li>Sawtooth graphs with spikes every 300 s, aligned with the key's expiry.</li>
+<li>Dozens of identical expensive queries running at the same moment in <code>pg_stat_activity</code>.</li>
+<li><code>keyspace_misses</code> spikes at the same time.</li>
+</ul>
+
+<h4>First five minutes</h4>
+<ol>
+<li>Extend the TTL on the hot key and refresh it manually to break the cycle: <code>redis-cli EXPIRE trending:suppliers 3600</code></li>
+<li>Kill duplicate in-flight copies of the expensive query so the DB can recover.</li>
+<li>If you have one, flip the flag that enables stale-while-revalidate or locking for that key.</li>
+</ol>
+
+<h4>Diagnose</h4>
+<pre><code>SELECT count(*), left(query, 60) FROM pg_stat_activity
+WHERE state='active' GROUP BY 2 ORDER BY 1 DESC LIMIT 5;
+
+redis-cli TTL trending:suppliers     # watch it count down to the spike
+redis-cli --hotkeys                  # needs an LFU maxmemory-policy</code></pre>
+<p>Then confirm in code: cache-aside with a fixed TTL and no single-flight or lock.</p>
+
+<div class="tbl"><table><thead><tr><th>Root cause</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Hot key with fixed TTL and no rebuild coordination</td><td><strong>Single-flight</strong> or a distributed lock so only one caller rebuilds; others wait briefly or get stale data</td></tr>
+<tr><td>Many keys set at once with the same TTL (synchronised expiry after a deploy or warm-up)</td><td><strong>TTL jitter</strong> (for example 300 s ± 10%)</td></tr>
+<tr><td>Cache flush or restart with no warm-up (cold-start stampede)</td><td>Warm-up scripts; stale-while-revalidate</td></tr>
+<tr><td>Rebuild is very expensive (the real problem)</td><td><strong>Precompute</strong>: materialized view, scheduled job, CQRS read model</td></tr>
+<tr><td>Ultra-hot key hammers Redis</td><td>Local in-process L1 cache with a TTL of seconds; <strong>refresh-ahead</strong> before expiry</td></tr>
+</tbody></table></div>
+<p><strong>Prevent:</strong> alerting on periodic spikes is hard. Better: dashboards of DB concurrency by query and per-key miss rate for known hot keys, plus a code-review checklist item: every hot cached computation has stampede protection.</p>
+
+<div class="quiz" data-id="c76-stampede">
+  <p class="qq">Spikes happen every 300 s on the dot, and <code>pg_stat_activity</code> shows 80 copies of the same query. Which fix stops the next spike <em>and</em> addresses the cause?</p>
+  <ol>
+    <li>Double the DB instance size</li>
+    <li>Lower the TTL to 60 s so the data is fresher</li>
+    <li data-correct>Extend the TTL now, then add a rebuild lock (single-flight) and refresh-ahead for that key</li>
+    <li>Add TTL jitter to the key</li>
+  </ol>
+  <div class="why"><p>One key with one expiry can't be jittered usefully; jitter fixes <em>many</em> keys expiring together. A shorter TTL makes stampedes five times as frequent. A bigger DB only raises the ceiling. Coordinating the rebuild means one query per expiry instead of 80, and refresh-ahead means the key never actually expires under load.</p></div>
+</div>
+
+<details class="try"><summary>Lab: count DB calls per expiry, with and without a lock</summary>
+<ol>
+<li>Run Redis (<code>redis:7</code>, port 6379). Write a script with 100 concurrent workers calling <code>get_trending()</code>, which on a miss sleeps 2 s (the "DB") and sets the key with <code>EX 5</code>. Count DB calls per expiry: expect about 100.</li>
+<li>Add a lock: <code>SET trending:lock 1 NX PX 3000</code>. Only the holder rebuilds; others wait 50 ms and retry the cache (or serve stale). Expect 1 DB call per cycle.</li>
+<li>Add refresh-ahead: store a soft expiry next to the value and refresh once 80% of the TTL has passed. Expect zero misses.</li>
+</ol>
+</details>
+
+<div class="scenario" data-id="c76-stampede-drill" data-title="The five-minute heartbeat">
+  <div class="step" data-step="start">
+    <p><strong>11:02.</strong> Homepage p99 graph looks like a comb: 180 ms baseline, 8 s spikes at :00, :05, :10. DB CPU flatlines at 100% for ~20 s each time. Nothing deployed today. Which do you check first?</p>
+    <button data-go="ttl">Look for a cache key whose TTL lines up with the 300 s period</button>
+    <button data-go="cron">Look for a cron job that runs every 5 minutes</button>
+    <button data-go="vacuum">Assume autovacuum and tune it</button>
+  </div>
+  <div class="step" data-step="vacuum" data-end="bad"><p>Autovacuum doesn't keep a five-minute wall-clock schedule, and tuning it in the middle of an incident is a slow guess. You touched the database configuration without evidence while the spikes kept coming.</p></div>
+  <div class="step" data-step="cron">
+    <p>Crontab has nothing on a 5-minute cadence. You lost a few minutes, but ruling it out is valid (the decision tree branches on TTL, cron schedule or deploy times). You switch to the cache:</p>
+<pre><code>$ redis-cli TTL trending:suppliers
+(integer) 41
+$ psql -c "SELECT count(*), left(query,40) FROM pg_stat_activity WHERE state='active' GROUP BY 2 ORDER BY 1 DESC LIMIT 1"
+ count |                 left
+-------+--------------------------------------
+    87 | SELECT s.id, s.name, count(o.id) AS ...</code></pre>
+    <button data-go="extend">Extend the TTL to an hour and refresh the key manually</button>
+    <button data-go="drop">Delete the key so it rebuilds with fresh data</button>
+  </div>
+  <div class="step" data-step="ttl">
+    <p>You find it fast:</p>
+<pre><code>$ redis-cli TTL trending:suppliers
+(integer) 41
+$ psql -c "SELECT count(*), left(query,40) FROM pg_stat_activity WHERE state='active' GROUP BY 2 ORDER BY 1 DESC LIMIT 1"
+ count |                 left
+-------+--------------------------------------
+    87 | SELECT s.id, s.name, count(o.id) AS ...</code></pre>
+    <p>The next spike is in 41 seconds. What now?</p>
+    <button data-go="extend">Extend the TTL to an hour and refresh the key manually</button>
+    <button data-go="drop">Delete the key so it rebuilds with fresh data</button>
+    <button data-go="index">Add an index to make the 2 s query faster</button>
+  </div>
+  <div class="step" data-step="drop" data-end="bad"><p>Deleting a hot key is triggering the stampede on demand. 3,000 requests a second miss at once and you get the spike immediately, plus the one at the next expiry.</p></div>
+  <div class="step" data-step="index" data-end="meh"><p>Maybe a good long-term change, but building an index takes time on a big table, and a 400 ms query run 87 times at once still hurts. The spike in 41 seconds arrives regardless. Break the cycle first.</p></div>
+  <div class="step" data-step="extend">
+    <p><code>EXPIRE trending:suppliers 3600</code> plus a manual refresh. The comb disappears. Next spike would be in an hour. What's the durable fix you ship today?</p>
+    <button data-go="lock">Single-flight lock plus refresh-ahead, and a ticket to precompute the aggregate on a schedule</button>
+    <button data-go="keep">Leave the TTL at an hour; trending data doesn't need to be fresh</button>
+    <button data-go="jitter">Add TTL jitter to all keys</button>
+  </div>
+  <div class="step" data-step="lock" data-end="good"><p>Exactly right. The lock collapses 87 rebuilds into one, refresh-ahead means users never see a miss, and precomputing removes the expensive rebuild from the request path altogether. Add per-key miss-rate panels for known hot keys and a review checklist item for stampede protection.</p></div>
+  <div class="step" data-step="keep" data-end="meh"><p>You've moved the stampede from every 5 minutes to every hour, and also after every Redis restart. It's quieter, not fixed. The next time the key expires at peak traffic, the same 8 s spike returns.</p></div>
+  <div class="step" data-step="jitter" data-end="meh"><p>Jitter prevents <em>many</em> keys expiring at the same moment. This is one key; jittering its TTL just moves its expiry around. The rebuild is still uncoordinated.</p></div>
+</div>
+
+<h3>Incident 4: Big keys and hot keys</h3>
+<p><strong>The setup (example).</strong> At noon, Redis latency spikes to 300 to 800 ms intermittently and every service sharing the cluster slows down. In Redis Cluster, one shard's CPU is at 100% while the others idle. Severity: <strong>SEV2</strong>, SEV1 if the stalls cascade into timeouts on critical paths.</p>
+<p>Redis executes commands on a single thread. One O(N) command on a huge collection blocks <em>everyone</em> until it finishes. A <strong>big key</strong> is a key with a huge value or millions of elements. A <strong>hot key</strong> is one key read so often that its shard becomes the bottleneck, because a key lives on exactly one shard.</p>
+
+<h4>What you see</h4>
+<pre><code>redis-cli SLOWLOG GET 10
+# 1) HGETALL tenant:812:catalog   (12 ms ... 400 ms)
+# 2) DEL feed:global              (650 ms)
+redis-cli LATENCY DOCTOR
+redis-cli --latency-history -i 5
+redis-cli -c -h &lt;shard&gt; INFO commandstats | sort -t= -k3 -nr | head</code></pre>
+<ul>
+<li>Big keys: a hash with 2 million fields (<code>tenant:812:catalog</code>), a list with 5 million entries (<code>feed:global</code>).</li>
+<li>Hot key: <code>config:flags</code> read 80,000 times a second, all on one shard.</li>
+</ul>
+
+<h4>First five minutes</h4>
+<ol>
+<li>Stop the offending callers: disable the feature doing <code>HGETALL</code> on the giant hash; stop the job deleting the big list, or switch it to <code>UNLINK</code> (which frees memory in a background thread).</li>
+<li>Hot key: turn on local in-process caching of <code>config:flags</code> with a TTL of a few seconds. That removes about 99% of the reads.</li>
+<li>If Redis is stalling the whole platform, temporarily fail open (treat the cache as missing) for non-critical callers.</li>
+</ol>
+
+<h4>Diagnose</h4>
+<pre><code>redis-cli --bigkeys -i 0.01               # scan with a small sleep to limit impact
+redis-cli MEMORY USAGE tenant:812:catalog SAMPLES 0
+redis-cli HLEN tenant:812:catalog
+redis-cli OBJECT FREQ config:flags        # needs an LFU policy
+redis-cli --hotkeys
+redis-cli CLUSTER KEYSLOT config:flags</code></pre>
+<p>Also check client-side traces for commands with very large replies: the Redis node's NIC can saturate on bandwidth even when CPU is fine.</p>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Likely cause</th><th>Check</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Latency spikes for everyone, SLOWLOG shows <code>HGETALL</code>/<code>SMEMBERS</code>/<code>LRANGE 0 -1</code>/<code>KEYS</code></td><td>O(N) command on a big collection</td><td><code>SLOWLOG GET</code>, <code>--bigkeys</code>, <code>HLEN</code></td><td>Stop caller; split into bounded keys (<code>catalog:812:{bucket}</code>); paginate with <code>HSCAN</code>/<code>SSCAN</code>/<code>ZRANGE</code> ranges</td></tr>
+<tr><td>Long stall on delete or expiry</td><td><code>DEL</code> of a huge key</td><td>SLOWLOG shows <code>DEL</code></td><td><code>UNLINK</code>; <code>lazyfree-lazy-user-del yes</code>, <code>lazyfree-lazy-expire yes</code></td></tr>
+<tr><td>One shard at 100% CPU, others idle</td><td>Hot key</td><td><code>--hotkeys</code>, <code>OBJECT FREQ</code>, <code>CLUSTER KEYSLOT</code></td><td>L1 cache; replicate the key as <code>config:flags:{0..9}</code> and read a random copy; read from replicas</td></tr>
+<tr><td>Spikes with periodic timing, no slow command</td><td>RDB/AOF fork latency</td><td><code>LATENCY DOCTOR</code>, <code>INFO persistence</code></td><td>Persist on a replica; disable transparent huge pages</td></tr>
+<tr><td>Normal CPU, slow replies, NIC near limit</td><td>Large values transferred often</td><td>NIC throughput, reply sizes</td><td>Compress, shrink, or move large blobs to object storage</td></tr>
+<tr><td>Stalls during a script</td><td>Long-running Lua</td><td>SLOWLOG shows <code>EVAL</code></td><td>Bound the script's work</td></tr>
+</tbody></table></div>
+<p><strong>Fix for good:</strong> model data into bounded keys, ban dangerous commands (<code>KEYS</code>, <code>FLUSHALL</code>) with ACLs, review code for O(N) usage, and cap the size of cached values. <strong>Prevent:</strong> alert on Redis p99 above 5 ms, SLOWLOG entries above N per minute, per-shard CPU imbalance and network throughput near limits; run periodic big-key scans in a quiet window and send the results to owning teams.</p>
+
+<div class="quiz" data-id="c76-unlink">
+  <p class="qq">A cleanup job runs <code>DEL feed:global</code> on a 5-million-element list and Redis stalls for 650 ms. What's the immediate fix?</p>
+  <ol>
+    <li>Run the <code>DEL</code> on a replica instead</li>
+    <li data-correct>Use <code>UNLINK</code>, which removes the key at once and frees memory in a background thread</li>
+    <li>Use <code>EXPIRE feed:global 1</code> so Redis deletes it later</li>
+  </ol>
+  <div class="why"><p>Deletes replicate, so running on a replica doesn't help (and replicas are read-only). Expiring it still frees it synchronously on the main thread unless <code>lazyfree-lazy-expire</code> is on. <code>UNLINK</code> is the direct answer; turning on the lazyfree settings makes the same behaviour the default.</p></div>
+</div>
+
+<div class="widget" data-widget="hashring" data-title="Losing a cache node"><p>When one node of a sharded cache dies, how many keys move? Compare mod-N against consistent hashing and add virtual nodes. With mod-N almost every key remaps, so the whole cache goes cold at once and you get Incident 1 again.</p></div>
+
+<div class="scenario" data-id="c76-bigkey" data-title="Shard 3 is on fire">
+  <div class="step" data-step="start">
+    <p><strong>12:04.</strong> Every service using the shared Redis Cluster reports timeouts. <code>redis-cli --latency-history</code> on shard 3 shows <code>min: 0, max: 812, avg: 94.3</code>. Shards 1, 2, 4 are fine. Shard 3 CPU: 100%.</p>
+<pre><code>$ redis-cli -h shard-3 SLOWLOG GET 3
+1) 1) (integer) 9912   3) (integer) 402113   4) 1) "HGETALL" 2) "tenant:812:catalog"
+2) 1) (integer) 9911   3) (integer) 398870   4) 1) "HGETALL" 2) "tenant:812:catalog"
+$ redis-cli -h shard-3 --hotkeys | head -3
+hot key found with counter: 255  keyname: config:flags</code></pre>
+    <p>Two problems on one shard. What do you hit first?</p>
+    <button data-go="callers">Disable the feature calling HGETALL, and turn on the local L1 cache flag for config:flags</button>
+    <button data-go="reshard">Reshard the cluster to spread the slots</button>
+    <button data-go="restart">Restart shard 3 to clear it</button>
+  </div>
+  <div class="step" data-step="reshard" data-end="bad"><p>Resharding moves slots, not keys within a slot. <code>tenant:812:catalog</code> and <code>config:flags</code> each live in one slot and stay on one shard wherever it goes. Migration adds even more load to a saturated shard.</p></div>
+  <div class="step" data-step="restart" data-end="bad"><p>Restarting triggers a failover to shard 3's replica, which receives exactly the same traffic and stalls the same way. Meanwhile clients reconnect, and the platform sees a burst of errors on top of the latency.</p></div>
+  <div class="step" data-step="callers">
+    <p>Latency on shard 3 drops to 1 ms. The catalog team says they need the data back by tomorrow. Someone proposes <code>DEL tenant:812:catalog</code> to rebuild it in buckets tonight. Your call?</p>
+    <button data-go="unlinkbucket">Rebuild as <code>catalog:812:{bucket}</code> keys read with HSCAN, then UNLINK the old key; add an ACL ban on KEYS</button>
+    <button data-go="del">Fine, DEL it at 2 a.m. when traffic is low</button>
+  </div>
+  <div class="step" data-step="unlinkbucket" data-end="good"><p>Bounded bucket keys mean no single command touches 2 million fields again, <code>UNLINK</code> frees memory without blocking, and ACLs stop the next <code>KEYS *</code>. Add alerts on Redis p99 above 5 ms and on per-shard CPU imbalance, and a periodic <code>--bigkeys</code> report.</p></div>
+  <div class="step" data-step="del" data-end="meh"><p>At 2 a.m. the stall hurts fewer users, but <code>DEL</code> of a 2M-field hash still blocks shard 3 for hundreds of ms, and batch jobs run at night too. <code>UNLINK</code> costs nothing extra and avoids the stall entirely.</p></div>
+</div>
+
+<h3>Putting the four together</h3>
+<div class="sort" data-id="c76-sort" data-title="Which cache incident is this?" data-bins="Down/failover|Memory full|Stampede|Big/hot key">
+  <p>Assign each observation to the incident it points to.</p>
+  <ul>
+    <li data-bin="Down/failover"><code>READONLY You can't write against a read only replica</code><span class="note">A client is still talking to the demoted old primary.</span></li>
+    <li data-bin="Memory full"><code>OOM command not allowed when used memory &gt; 'maxmemory'</code><span class="note">The noeviction policy is refusing writes because memory is full.</span></li>
+    <li data-bin="Memory full"><code>evicted_keys</code> rising and BullMQ jobs missing<span class="note">An allkeys policy is evicting durable queue data.</span></li>
+    <li data-bin="Stampede">Latency spikes exactly every 300 s<span class="note">Lines up with one hot key's fixed TTL.</span></li>
+    <li data-bin="Stampede">80 identical queries in <code>pg_stat_activity</code> at once<span class="note">Many callers rebuilding the same value with no coordination.</span></li>
+    <li data-bin="Big/hot key">SLOWLOG shows <code>HGETALL</code> taking 400 ms<span class="note">An O(N) command on a huge hash blocks the single thread.</span></li>
+    <li data-bin="Big/hot key">One cluster shard at 100% CPU, others idle<span class="note">A hot key lives on exactly one shard.</span></li>
+    <li data-bin="Down/failover">Hit ratio drops to 0% and DB QPS rises 10×<span class="note">The whole cache is unreachable, so everything misses.</span></li>
+  </ul>
+</div>
+
+<h3>What to tell people</h3>
+<p>Status page (failover example): <em>Some users may be signed out or see slow pages. We are restoring a backend component and service is recovering. If you were signed out, please sign in again.</em> Internal updates follow the same shape across all four incidents: severity, what broke and when, the blast radius in numbers, what you've done, and when the next update comes. For example: <em>SEV1, Redis primary replaced 19:45; failover OK but 40% of pods pinned to old IP; DB at 100%. Restarting pods in waves, catalog in degraded mode. Next update 20:15.</em></p>
+
+<div class="callout senior"><span class="lbl">The senior view</span><p>Caches should be <strong>optional</strong> by design: short timeouts, errors become misses, a breaker around the client, and a backend that survives a cold cache in degraded mode. Durable data (queues, sessions) never shares an evicting instance with cache data. Every hot computation gets stampede protection in code review, not after the incident. And every new cache feature comes with a size estimate (keys × size × TTL), because the cheapest memory incident is the one design review caught.</p></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Cache incident = ?</div><div>Two incidents: the cache problem and the load shifted to the backend. Protect the DB first.</div></div>
+  <div class="fc"><div>Cache client timeouts</div><div>About 50 to 100 ms, and treat errors as misses. Long timeouts make every request slow during an outage.</div></div>
+  <div class="fc"><div><code>READONLY</code> after failover</div><div>Clients still on the old primary. Restart in waves; use Sentinel-aware or managed endpoints.</div></div>
+  <div class="fc"><div>Queues and cache in one Redis</div><div>Never. An allkeys policy evicts jobs silently. Queues and sessions get a noeviction instance.</div></div>
+  <div class="fc"><div>Freeing a key pattern safely</div><div><code>--scan --pattern</code> piped to <code>UNLINK</code>. Never <code>KEYS</code>, never <code>DEL</code> on huge keys.</div></div>
+  <div class="fc"><div>Stampede fixes</div><div>Single-flight lock, stale-while-revalidate, refresh-ahead, TTL jitter for bulk keys, precompute expensive values.</div></div>
+  <div class="fc"><div>Hot key fixes</div><div>Local L1 cache with a seconds TTL, key copies (<code>key:{0..9}</code>), reads from replicas.</div></div>
+  <div class="fc"><div>Big key fixes</div><div>Bounded bucket keys, HSCAN/SSCAN pagination, UNLINK, lazyfree settings, ACL bans on O(N) commands.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Your Redis cache goes down and the database CPU hits 100%. Walk me through your response.</summary><div class="a">
+<p><strong>Frame it:</strong> this is two incidents, a cache outage and a backend overload, and the overload is what hurts users.</p>
+<p><strong>Act:</strong> declare a SEV, then protect the database: degraded mode (static or stale content from the CDN, switch off expensive features), tighter rate limits, request coalescing. Check HA: did Sentinel or the managed service promote a replica? If yes, make sure clients follow it; restart pods in waves if they pinned an IP or DNS. When the cache is healthy, warm the hottest keys, then restore features gradually.</p>
+<p><strong>Follow-ups:</strong> topology-aware clients, 50 to 100 ms cache timeouts with errors treated as misses and a circuit breaker, sessions in a durable store, a DB capacity plan that survives a cold cache in degraded mode, and an alert on hit-ratio drops. Trade-off: keeping the DB big enough for a fully cold cache is expensive, so most teams size for a degraded mode instead.</p>
+</div></details>
+<details class="q"><summary>What is a cache stampede and how do you prevent one?</summary><div class="a">
+<p>A hot key expires and every concurrent request misses at once, all rebuilding the same expensive value against the database. It shows up as periodic spikes aligned with the TTL and many identical queries running together.</p>
+<p>Immediate: extend the TTL and refresh manually, kill duplicate queries. Durable: single-flight or a distributed lock (<code>SET key:lock 1 NX PX 3000</code>) so one caller rebuilds; stale-while-revalidate so others get the old value; refresh-ahead at about 80% of TTL; TTL jitter when many keys are set together; and precompute the value if the rebuild is expensive. A local L1 cache for ultra-hot keys cuts Redis traffic too.</p>
+</div></details>
+<details class="q"><summary>Why should queues and caches not share a Redis instance?</summary><div class="a">
+<p>They need opposite eviction policies. A cache should evict under pressure (<code>allkeys-lru</code> or <code>allkeys-lfu</code>); a queue must never lose data (<code>noeviction</code>). Shared, one of them is wrong: either jobs silently disappear when the cache grows, or cache writes fail with OOM errors. Separate the instances by role, page on any eviction on a queue instance, and re-enqueue lost work from the source of truth if it happens.</p>
+</div></details>
+<details class="q"><summary>One shard in your Redis Cluster is at 100% CPU and the others are idle. What's happening and what do you do?</summary><div class="a">
+<p>Most likely a hot key (all reads for one key go to its one slot) or a big key hit by O(N) commands. Check <code>SLOWLOG GET</code>, <code>--hotkeys</code> (with an LFU policy), <code>OBJECT FREQ</code> and <code>CLUSTER KEYSLOT</code>. Resharding won't help because a key can't be split across slots. For a hot key: local L1 caching with a short TTL, several copies of the key read at random, or replica reads. For a big key: stop the caller, split into bounded bucket keys, paginate, and <code>UNLINK</code> the old one.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 77 · Queue and Streaming Incidents</div>
+<section id="queue-incidents" data-toc="Queue and stream incidents"><h2>Queue and streaming incidents</h2>
+
+<p>Queues are good at hiding problems. Work piles up quietly, nothing errors, and then customers notice that invoices, emails or syncs are hours late. By then the backlog is millions deep and draining it takes longer than building it.</p>
+<p>This chapter drills four incident types: Kafka consumer lag that turns into a rebalance storm, RabbitMQ memory and disk alarms that block publishers, poison messages and duplicate processing, and stuck or lost BullMQ and Celery jobs.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A queue is a sorting office's in-tray. Depth (how many letters) tells you less than you think. What matters is <strong>how old the oldest letter is</strong>, and whether letters leave faster than they arrive. A tray of 10,000 letters that empties in a minute is fine. A tray of 50 where the bottom letter is three hours old is an incident.</p></div>
+
+<h3>The metrics to open first</h3>
+<div class="tbl"><table><thead><tr><th>Metric</th><th>Why it matters</th></tr></thead><tbody>
+<tr><td>Backlog size (messages ready, consumer lag)</td><td>How much work is waiting.</td></tr>
+<tr><td><strong>Age of the oldest message</strong> (time lag)</td><td>The user impact. Alert on this, not depth.</td></tr>
+<tr><td>Consume rate vs produce rate</td><td>Whether the backlog is growing or draining, and your catch-up ETA.</td></tr>
+<tr><td>Consumer count and health</td><td>Zero consumers is the most common cause of a backlog.</td></tr>
+<tr><td>Error and redelivery rate</td><td>Poison messages and retry loops.</td></tr>
+<tr><td>DLQ size</td><td>Messages that failed permanently and need a human.</td></tr>
+</tbody></table></div>
+
+<div class="widget" data-widget="consumers" data-title="Partitions vs consumers"><p>Set 12 partitions and slide consumers from 6 to 20. Past 12, extra consumers sit idle, yet each one joining still forces a rebalance. Then lower the consume rate below the produce rate and watch lag grow without limit.</p></div>
+
+<h3>Incident 1: Kafka consumer lag grows, then a rebalance storm</h3>
+<p><strong>The setup (example).</strong> At 11:00 a.m. the <code>invoice-matching</code> consumer group's lag on <code>grn.events</code> climbs steadily from 0 to 1.5 million. Someone scales consumers from 6 to 12 to catch up. Instead throughput drops to near zero and the logs show continuous rebalancing. Severity: <strong>SEV2</strong>, SEV1 if payments or deadlines are blocked or lag on a critical flow passes hours.</p>
+
+<h4>What you see</h4>
+<ul>
+<li>Lag rising on all 12 partitions; time lag (oldest unprocessed) 45 minutes and growing.</li>
+<li>Consumer logs: <code>Member ... sending LeaveGroup request to coordinator due to consumer poll timeout has expired</code>, <code>Attempt to heartbeat failed since group is rebalancing</code>, <code>Revoking previously assigned partitions</code>.</li>
+<li>Processing time per batch rose because a downstream DB query got slow.</li>
+</ul>
+
+<h4>Why scaling made it worse</h4>
+<p>A Kafka consumer must call <code>poll()</code> again within <code>max.poll.interval.ms</code> or the coordinator assumes it is dead and kicks it out. With a slow downstream, a batch of 500 records takes longer than that interval. The consumer gets kicked, a rebalance starts, and with <strong>eager</strong> assignment every consumer stops and gives up its partitions. Each new consumer joining triggers another rebalance. Slow batches plus churn equals a <strong>rebalance storm</strong>, where the group spends its time reshuffling instead of working.</p>
+
+<pre class="mermaid">
+flowchart LR
+  S["Slow downstream DB"] --> B["Batch takes longer than max.poll.interval.ms"]
+  B --> K["Consumer kicked from group"]
+  K --> R["Rebalance: everyone stops"]
+  A["Scale-up adds consumers"] --> R
+  R --> L["No work done, lag grows"]
+  L --> A
+</pre>
+
+<h4>First five minutes</h4>
+<ol>
+<li><strong>Inspect the group.</strong>
+<pre><code>kafka-consumer-groups.sh --bootstrap-server $BOOTSTRAP --describe --group invoice-matching
+# PARTITION, CURRENT-OFFSET, LOG-END-OFFSET, LAG, CONSUMER-ID (blank = unassigned)
+kafka-consumer-groups.sh --bootstrap-server $BOOTSTRAP --describe --group invoice-matching --state
+# PreparingRebalance / CompletingRebalance over and over = storm</code></pre></li>
+<li><strong>Stop the storm.</strong> Scale consumers back to no more than the partition count (12 partitions means at most 12 active; extras sit idle but their joins still trigger rebalances). Pause the autoscaler.</li>
+<li><strong>Make polls fit the interval.</strong> Lower <code>max.poll.records</code> (for example 500 → 50) or raise <code>max.poll.interval.ms</code>, then restart in a controlled wave. Static membership helps here.</li>
+<li><strong>Fix or mitigate the slow downstream</strong>, which is the real cause of the slow batches.</li>
+</ol>
+
+<h4>Diagnose</h4>
+<ul>
+<li>Why did processing slow? Trace the consumer spans. In the example, DB query time per message jumped because an index went missing after a schema change.</li>
+<li>Broker side: <code>kafka-topics.sh --bootstrap-server $BOOTSTRAP --describe --topic grn.events</code> for partitions and ISR (in-sync replicas).</li>
+<li>Client metrics: <code>records-lag-max</code>, <code>rebalance-rate-per-hour</code>, <code>commit-latency</code>, <code>poll-idle-ratio</code>.</li>
+<li>Hot partition? If one partition's lag is much higher than the rest, the keys are skewed.</li>
+</ul>
+
+<div class="tbl"><table><thead><tr><th>Root cause (most likely first)</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Consumer slower than produce rate (slow downstream, inefficient per-message work)</td><td>Fix the downstream; batch DB writes</td><td>Bounded per-poll work, batched writes, load tests and per-message timing dashboards</td></tr>
+<tr><td>Per-poll work exceeds <code>max.poll.interval.ms</code></td><td>Smaller <code>max.poll.records</code></td><td>Async processing with careful offset commits</td></tr>
+<tr><td>Scaling past partition count, frequent deploys without static membership or cooperative assignment</td><td>Scale back to ≤ partitions</td><td>Cooperative sticky assignment, static membership (<code>group.instance.id</code>), the newer consumer group protocol where available</td></tr>
+<tr><td>Produce spike (backfill, replay, traffic surge)</td><td>Scale up to partition count, throttle the producer or backfill</td><td>Partition count planned for peak; autoscale on lag with max = partitions (the KEDA Kafka scaler respects this)</td></tr>
+<tr><td>Hot partition from skewed keys</td><td>Parallelism within a consumer per key (for example Confluent Parallel Consumer) if ordering allows</td><td>Change the key strategy</td></tr>
+<tr><td>Consumer stuck on a poison message</td><td>See Incident 3</td><td>DLQ and retry limits</td></tr>
+</tbody></table></div>
+<p><strong>Prevent:</strong> alert on time lag above 10 minutes (page for critical flows), on lag growth rate, and on rebalance rate above N per hour.</p>
+
+<div class="quiz" data-id="c77-scale">
+  <p class="qq">A topic has 12 partitions and lag is growing. You scale the consumer group from 12 to 24 pods. What happens?</p>
+  <ol>
+    <li>Throughput roughly doubles</li>
+    <li data-correct>12 pods sit idle, and each join triggers a rebalance that pauses the working pods</li>
+    <li>Kafka automatically splits each partition in two</li>
+    <li>The extra pods share partitions record by record</li>
+  </ol>
+  <div class="why"><p>Within a group, a partition is consumed by exactly one consumer. Beyond the partition count you add idle members, and every membership change is a rebalance. With eager assignment, everyone stops during it. Parallelism beyond the partition count needs either more partitions or per-key concurrency inside a consumer.</p></div>
+</div>
+
+<div class="quiz" data-id="c77-pollinterval">
+  <p class="qq">Logs show <code>consumer poll timeout has expired</code>. Which change most directly stops consumers being kicked out?</p>
+  <ol>
+    <li>Increase <code>session.timeout.ms</code></li>
+    <li>Add more partitions</li>
+    <li data-correct>Reduce <code>max.poll.records</code> so each batch finishes inside <code>max.poll.interval.ms</code></li>
+  </ol>
+  <div class="why"><p>The poll timeout is about time between <code>poll()</code> calls, which is the time to process one batch. Session timeout governs heartbeats, which run on a background thread and are not the problem here. More partitions doesn't make any one batch faster. Smaller batches (or a higher poll interval) make the work fit.</p></div>
+</div>
+
+<details class="try"><summary>Lab: cause and cure a rebalance storm</summary>
+<pre><code>services:
+  kafka:
+    image: apache/kafka:3.9.0
+    ports: ["9092:9092"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_NUM_PARTITIONS: 6</code></pre>
+<ol>
+<li>Produce: <code>docker compose exec kafka /opt/kafka/bin/kafka-producer-perf-test.sh --topic grn.events --num-records 500000 --record-size 200 --throughput -1 --producer-props bootstrap.servers=localhost:9092</code></li>
+<li>Write a consumer with <code>max.poll.interval.ms=10000</code>, <code>max.poll.records=500</code>, sleeping 50 ms per record (500 × 50 ms = 25 s, well past 10 s). Run 3 instances and watch rebalances with <code>kafka-consumer-groups.sh --describe --state</code>.</li>
+<li>Reduce <code>max.poll.records</code> to 20 (1 s per batch). Rebalances stop and lag drains steadily.</li>
+<li>Start 10 instances for 6 partitions and see 4 idle consumers.</li>
+</ol>
+</details>
+
+<div class="scenario" data-id="c77-storm" data-title="Lag 1.5M and climbing">
+  <div class="step" data-step="start">
+    <p><strong>11:40.</strong> <code>invoice-matching</code> lag on <code>grn.events</code> is 1.5M, oldest record 45 min old. A teammate scaled the deployment from 6 to 12 pods ten minutes ago, and the autoscaler just added 6 more. You run:</p>
+<pre><code>$ kafka-consumer-groups.sh --describe --group invoice-matching --state
+GROUP             COORDINATOR  STATE              #MEMBERS
+invoice-matching  broker-2     PreparingRebalance 18
+$ kubectl logs deploy/invoice-matcher | tail -2
+WARN Member consumer-7 sending LeaveGroup request to coordinator due to consumer poll timeout has expired
+INFO Revoking previously assigned partitions [grn.events-3, grn.events-9]</code></pre>
+    <p>Topic has 12 partitions. First move?</p>
+    <button data-go="more">Scale to 30 so the group has spare capacity</button>
+    <button data-go="stop">Pause the autoscaler and scale back to 12 or fewer</button>
+    <button data-go="reset">Reset offsets to latest to clear the lag</button>
+  </div>
+  <div class="step" data-step="more" data-end="bad"><p>Eighteen more joins, eighteen more rebalances. With 12 partitions, at most 12 consumers can ever work, so you added only churn. Throughput stays at zero and the oldest record ages past an hour.</p></div>
+  <div class="step" data-step="reset" data-end="bad"><p>Resetting to latest skips 1.5 million GRN events. Those invoices never get matched, and nobody will notice until suppliers chase payment. Never throw away work to make a graph look better without the data owner's explicit decision and a replay plan.</p></div>
+  <div class="step" data-step="stop">
+    <p>Back at 12 pods, autoscaler paused. Rebalances slow down but still happen every few minutes. Consumer spans show:</p>
+<pre><code>span: match_invoice  p50=48ms  p99=310ms   (yesterday p50=4ms)
+  └─ db.query SELECT ... FROM grn_lines WHERE po_number = $1   p50=45ms
+config: max.poll.records=500  max.poll.interval.ms=300000</code></pre>
+    <p>500 × ~48 ms is about 24 s on average, but p99 batches pass 300 s. What next?</p>
+    <button data-go="tune">Drop max.poll.records to 50 now, and ask the DB team about the slow grn_lines query</button>
+    <button data-go="interval">Raise max.poll.interval.ms to 30 minutes and leave it</button>
+    <button data-go="partitions">Increase the topic to 48 partitions</button>
+  </div>
+  <div class="step" data-step="interval" data-end="meh"><p>The storm stops, but a consumer that truly hangs now takes 30 minutes to be detected and its partitions sit frozen all that time. You also left the slow query in place, so lag drains far slower than it should.</p></div>
+  <div class="step" data-step="partitions" data-end="meh"><p>More partitions allow more consumers later, but it doesn't make any batch faster, it changes key-to-partition mapping for new records (breaking per-key ordering across the change), and it's irreversible. The cause is a slow query.</p></div>
+  <div class="step" data-step="tune">
+    <p>Rebalances stop. The DB team finds an index dropped by Monday's migration. Which action finishes this well?</p>
+    <button data-go="index">Recreate the index concurrently, give an ETA, then add cooperative-sticky assignment, static membership and a time-lag alert</button>
+    <button data-go="scaleup">Now that it's stable, scale to 24 pods to catch up faster</button>
+  </div>
+  <div class="step" data-step="index" data-end="good"><p>Per-message time returns to 4 ms, the group drains 1.5M records in about 40 minutes, and you post: "invoice matching delayed ~45 min; catch-up ETA 40 min; invoices update automatically." The follow-ups (cooperative sticky, <code>group.instance.id</code>, autoscaling capped at partition count, alerts on time lag and rebalance rate) stop the storm from recurring.</p></div>
+  <div class="step" data-step="scaleup" data-end="bad"><p>You've recreated the storm. Twelve partitions cannot feed 24 consumers, and every join triggers a rebalance. The lesson of the first five minutes was that the ceiling is the partition count.</p></div>
+</div>
+
+<h3>Incident 2: RabbitMQ memory or disk alarm blocks publishers</h3>
+<p><strong>The setup (example).</strong> At 9:30 p.m., API requests that publish messages hang and then time out. The RabbitMQ management UI shows a red memory alarm, and queue <code>reports.generate</code> holds 9 million ready messages. The report consumers crashed after a deploy two hours earlier. Severity: <strong>SEV1</strong> if publishing is on a critical request path (checkout publishes order events), otherwise SEV2.</p>
+<p>When a node passes its memory high watermark or its disk free limit, RabbitMQ raises an <strong>alarm</strong> and <strong>blocks every publishing connection</strong> on the cluster until it clears. A backlog in a non-critical queue can therefore stop checkout.</p>
+
+<h4>What you see</h4>
+<pre><code>rabbitmq-diagnostics alarms               # memory or disk alarm on node X
+rabbitmq-diagnostics memory_breakdown     # queue_procs / binaries dominating
+rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers memory --formatter pretty_table
+rabbitmqctl list_connections name state | grep blocked</code></pre>
+<ul>
+<li>Producer connections in <code>blocked</code>/<code>blocking</code> state; app logs show publish timeouts or "connection blocked".</li>
+<li>Disk-alarm variant: <code>disk_free_limit</code> reached because messages were paged to disk.</li>
+</ul>
+
+<h4>First five minutes</h4>
+<ol>
+<li><strong>Restore consumers</strong> for the backlog queue (roll back the bad consumer deploy). That's the real fix.</li>
+<li>If the backlog is non-critical and threatening critical flows, <strong>shed it</strong>: shovel it to a holding queue on another vhost or cluster (a dynamic shovel via the management API), or purge it after export if it can be regenerated:
+<pre><code>rabbitmqctl purge_queue reports.generate -p /   # only if reports can be regenerated from source</code></pre></li>
+<li>Temporarily raise the watermark <strong>only</strong> if the node has real headroom: <code>rabbitmqctl set_vm_memory_high_watermark 0.6</code></li>
+<li>Make critical producers <strong>fail fast</strong> with a publish timeout instead of hanging request threads.</li>
+</ol>
+
+<h4>Diagnose</h4>
+<ul>
+<li>Which queue grew, since when, and why did consumers stop (consumer logs, <code>consumers = 0</code>)?</li>
+<li>Are unacked messages piling up on a stuck consumer because prefetch is too high?</li>
+<li>Disk: <code>rabbitmq-diagnostics status</code> for disk free and message store size.</li>
+</ul>
+
+<div class="tbl"><table><thead><tr><th>Root cause</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Consumers down or too slow (bad deploy, dependency outage)</td><td>Alert on consumers = 0 for 5 minutes and on oldest message age</td></tr>
+<tr><td>Unbounded queues with no max-length or TTL for non-critical work</td><td>Max-length policy with dead-lettering or <code>reject-publish</code> overflow; message TTLs</td></tr>
+<tr><td>Large messages</td><td>Claim check: store the payload elsewhere, send a reference</td></tr>
+<tr><td>Unlimited prefetch: messages held in consumer memory and unacked on the broker</td><td>Bounded prefetch</td></tr>
+<tr><td>One shared cluster or vhost for critical and bulk traffic</td><td>Separate vhosts or clusters; quorum queues; capacity planning for realistic backlogs</td></tr>
+<tr><td>Publishing on the request path</td><td>Publisher confirms with timeouts; the outbox pattern so publishing isn't in the request</td></tr>
+</tbody></table></div>
+<pre><code>rabbitmqctl set_policy bulk-limits "^reports\." \
+  '{"max-length":500000,"overflow":"reject-publish-dlx","dead-letter-exchange":"dlx"}' --apply-to queues</code></pre>
+<p><strong>Alerts:</strong> memory above 70% of the watermark, any alarm (page), queue consumers = 0 for 5 minutes, oldest message age.</p>
+
+<div class="quiz" data-id="c77-alarm">
+  <p class="qq">A non-critical reports queue fills up and RabbitMQ raises a memory alarm. Why does checkout break?</p>
+  <ol>
+    <li>Checkout consumers share the reports queue</li>
+    <li data-correct>An alarm blocks all publishing connections on the node, including checkout's order events</li>
+    <li>RabbitMQ deletes the oldest messages from every queue</li>
+  </ol>
+  <div class="why"><p>Alarms are a broker-wide back-pressure mechanism: publishers are blocked until memory or disk recovers. That's why bulk and critical traffic belong on separate vhosts or clusters, bulk queues need max-length policies, and critical publishing should go through an outbox with fail-fast timeouts.</p></div>
+</div>
+
+<details class="try"><summary>Lab: trigger and clear a memory alarm</summary>
+<pre><code>services:
+  rabbitmq:
+    image: rabbitmq:4-management
+    ports: ["5672:5672", "15672:15672"]
+    environment:
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "-rabbit vm_memory_high_watermark {absolute,\"200MiB\"}"</code></pre>
+<ol>
+<li>Open <code>http://localhost:15672</code> (guest/guest).</li>
+<li>Publish many 100 KB messages to a queue with no consumers (a Python pika loop).</li>
+<li>Watch the alarm trigger and your publisher block.</li>
+<li>Start a consumer (or purge) and watch the alarm clear and the publisher resume.</li>
+<li>Add a max-length policy and repeat: excess messages are rejected or dead-lettered instead of exhausting memory.</li>
+</ol>
+</details>
+
+<div class="scenario" data-id="c77-rabbit" data-title="Checkout hangs on publish">
+  <div class="step" data-step="start">
+    <p><strong>21:31.</strong> Checkout error rate 38%. App logs: <code>PublishTimeout: channel blocked by broker (resource-alarm)</code>.</p>
+<pre><code>$ rabbitmq-diagnostics alarms
+Node rabbit@mq-2 is reporting memory alarm
+$ rabbitmqctl list_queues name messages_ready consumers --formatter pretty_table
+reports.generate   9,012,447   0
+orders.created          1,204   6</code></pre>
+    <p>The report consumer deploy went out at 19:30. What first?</p>
+    <button data-go="watermark">Raise the watermark to 0.9 to unblock publishers right now</button>
+    <button data-go="rollback">Roll back the report consumer deploy</button>
+    <button data-go="restartmq">Restart mq-2</button>
+  </div>
+  <div class="step" data-step="watermark" data-end="bad"><p>0.9 leaves the Erlang VM almost no room. The backlog keeps growing, the OS kills the node with an out-of-memory error, and now you have a broker failover and possibly lost non-durable messages. Raise the watermark only a little, and only with real headroom.</p></div>
+  <div class="step" data-step="restartmq" data-end="bad"><p>The 9M messages are durable, so they reload after the restart and the alarm returns. During the restart every connection drops, checkout publishing fails completely, and quorum queues have to re-elect leaders.</p></div>
+  <div class="step" data-step="rollback">
+    <p>Consumers are back: 8 consumers draining at 3,000 msg/s. 9M messages means about 50 minutes of drain, and the alarm is still on. Checkout still failing. What now?</p>
+    <button data-go="shovel">Shovel the reports backlog to a holding vhost (reports can be regenerated), confirm checkout recovers</button>
+    <button data-go="waitdrain">Wait for the drain; the alarm will clear by itself</button>
+    <button data-go="purgeall">Purge every queue on the node</button>
+  </div>
+  <div class="step" data-step="waitdrain" data-end="meh"><p>It does clear eventually, but you accepted roughly 50 more minutes of failing checkouts to protect report jobs that could have been moved. When a non-critical backlog is blocking a critical flow, move or shed it.</p></div>
+  <div class="step" data-step="purgeall" data-end="bad"><p><code>orders.created</code> held 1,204 real order events. Purging it loses them. Shedding is for non-critical work that can be regenerated, never a blanket action.</p></div>
+  <div class="step" data-step="shovel">
+    <p>Memory falls below the watermark at 21:41; checkout recovers. Post-incident, which change matters most?</p>
+    <button data-go="policy">Max-length policy with reject-publish-dlx on reports, separate vhost for bulk, consumers=0 alert, outbox for order events</button>
+    <button data-go="biggerbox">Give the RabbitMQ nodes twice the memory</button>
+  </div>
+  <div class="step" data-step="policy" data-end="good"><p>Each change cuts a link in the chain: bounded bulk queues can't exhaust memory, separation means bulk alarms can't block checkout, a consumers=0 alert would have fired at 19:35 instead of 21:28, and the outbox takes publishing out of the request path entirely. Status page: "Some customers saw errors placing orders between 21:28 and 21:41. Service has recovered."</p></div>
+  <div class="step" data-step="biggerbox" data-end="meh"><p>Twice the memory means a dead consumer takes four hours to block checkout instead of two. The queue is still unbounded and still shares a cluster with critical traffic. You've bought time, not safety.</p></div>
+</div>
+
+<h3>Incident 3: Poison messages and duplicate processing</h3>
+<p><strong>The setup (example).</strong> At 1:15 a.m. billing lag grows on <em>one</em> Kafka partition only, and the consumer logs the same exception every second. Separately, customers are receiving duplicate invoice emails from an SQS-based notification service. Severity: <strong>SEV2</strong>; SEV1 if duplicates move money (double charges).</p>
+<p>A <strong>poison message</strong> is one the consumer can never process. Without a retry limit, the consumer retries it forever and every message behind it on that partition waits. <strong>Duplicates</strong> are normal under at-least-once delivery; they only cause harm when the consumer isn't idempotent.</p>
+
+<h4>What you see</h4>
+<ul>
+<li>Kafka: partition 7 lag growing, others at 0. Error: <code>JsonParseException: Unexpected character ('&lt;' (code 60))</code> at offset 9,182,334, retried forever. The <code>&lt;</code> suggests an HTML page got published as a message.</li>
+<li>SQS: <code>ApproximateReceiveCount</code> of 2 to 3 on many messages. Email sends take about 45 s (slow provider) while the visibility timeout is 30 s, so the message reappears and a second worker sends it again.</li>
+</ul>
+
+<h4>First five minutes: poison message</h4>
+<ol>
+<li>Capture the bad record for analysis:
+<pre><code>kafka-console-consumer.sh --bootstrap-server $BOOTSTRAP --topic orders.events \
+  --partition 7 --offset 9182334 --max-messages 1 &gt; poison.txt</code></pre></li>
+<li>Send it to a DLQ topic and skip it by committing past it (stop the group first; offsets can only be reset on an inactive group):
+<pre><code>kafka-consumer-groups.sh --bootstrap-server $BOOTSTRAP --group billing \
+  --topic orders.events:7 --reset-offsets --to-offset 9182335 --execute</code></pre></li>
+<li>Restart consumers and confirm the lag drains.</li>
+</ol>
+<h4>First five minutes: duplicates</h4>
+<ol>
+<li>Raise the visibility timeout above worst-case processing time:
+<pre><code>aws sqs set-queue-attributes --queue-url $Q --attributes VisibilityTimeout=180</code></pre></li>
+<li>Pause the duplicate path if it's harmful.</li>
+</ol>
+
+<h4>Diagnose</h4>
+<ul>
+<li><strong>Poison:</strong> what produced a non-JSON payload? (A misconfigured producer publishing an HTML error page, a schema change, a truncated message.) Was there a DLQ path? Why did the consumer retry forever?</li>
+<li><strong>Duplicates:</strong> no dedupe by event ID; visibility timeout shorter than processing; crashes after the side effect but before the delete. At-least-once is normal; the missing piece was idempotency.</li>
+<li><strong>RabbitMQ variant:</strong> <code>nack(requeue=true)</code> loops (check redelivered counts); quorum queue <code>x-delivery-limit</code> not set.</li>
+<li><strong>SQS variant:</strong> check the DLQ redrive policy (<code>maxReceiveCount</code>).</li>
+</ul>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Likely cause</th><th>Check</th><th>Fix</th></tr></thead><tbody>
+<tr><td>One partition stuck, same error at the same offset</td><td>Poison message, no retry limit</td><td>Consumer logs, <code>--describe</code> lag per partition</td><td>Save, DLQ, skip; DLQs with max attempts everywhere; classify errors as permanent or transient</td></tr>
+<tr><td>Unparseable payloads</td><td>Producer bug or schema change</td><td>Inspect the saved record</td><td>Schema registry with compatibility checks; producer-side validation; contract tests</td></tr>
+<tr><td>Duplicate side effects, receive count &gt; 1</td><td>Visibility or lease shorter than processing</td><td><code>ApproximateReceiveCount</code>, processing time</td><td>Raise timeout; extend the lease during long work (<code>ChangeMessageVisibility</code>)</td></tr>
+<tr><td>Duplicates without timeouts</td><td>Non-idempotent consumer plus normal redelivery, or crash before ack</td><td>Dedupe by event ID in logs</td><td>Idempotent consumer: inbox table keyed by event ID; provider idempotency keys</td></tr>
+<tr><td>Same message redelivered endlessly (RabbitMQ)</td><td><code>nack(requeue=true)</code> loop</td><td>Redelivered counts</td><td>Set <code>x-delivery-limit</code> on quorum queues; dead-letter</td></tr>
+</tbody></table></div>
+<p><strong>Fix now</strong> also includes suppressing duplicate emails using a sent log. <strong>Alerts:</strong> DLQ depth &gt; 0, per-partition lag skew, redelivery rate, consumer error rate.</p>
+
+<div class="quiz" data-id="c77-visibility">
+  <p class="qq">SQS visibility timeout is 30 s and the email provider takes 45 s. What happens?</p>
+  <ol>
+    <li>SQS fails the message after 30 s and sends it to the DLQ</li>
+    <li data-correct>The message becomes visible again at 30 s, a second worker picks it up, and the email goes out twice</li>
+    <li>The worker's delete call extends the timeout automatically</li>
+  </ol>
+  <div class="why"><p>Visibility timeout is a lease. When it expires, SQS assumes the worker died and hands the message out again. It only goes to the DLQ after <code>maxReceiveCount</code> receives. Fix: timeout above worst-case processing time, heartbeat with <code>ChangeMessageVisibility</code> during long work, and make the consumer idempotent anyway.</p></div>
+</div>
+
+<details class="try"><summary>Lab: duplicates, idempotency and a DLQ in LocalStack</summary>
+<pre><code>services:
+  localstack:
+    image: localstack/localstack:3
+    ports: ["4566:4566"]
+    environment: { SERVICES: sqs }</code></pre>
+<ol>
+<li>Create <code>emails</code> and <code>emails-dlq</code> with <code>aws --endpoint-url http://localhost:4566 sqs create-queue --queue-name ...</code>; set a redrive policy with <code>maxReceiveCount=3</code>.</li>
+<li>Run a consumer that sleeps 10 s per message with <code>VisibilityTimeout=5</code> and counts how often each message is processed: duplicates.</li>
+<li>Add an idempotency set (in memory or SQLite) keyed by the <code>eventId</code> attribute: duplicates are skipped.</li>
+<li>Send a malformed message that makes the consumer throw: it moves to the DLQ after 3 receives.</li>
+</ol>
+</details>
+
+<div class="scenario" data-id="c77-poison" data-title="Partition 7 won't move">
+  <div class="step" data-step="start">
+    <p><strong>01:22.</strong> Billing lag alert. Per-partition view:</p>
+<pre><code>PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG
+6          8,991,002       8,991,002       0
+7          9,182,334       9,214,871       32,537
+8          9,004,118       9,004,118       0
+$ kubectl logs billing-consumer-3 | tail -2
+ERROR JsonParseException: Unexpected character ('&lt;' (code 60)) at offset 9182334 -- retrying
+ERROR JsonParseException: Unexpected character ('&lt;' (code 60)) at offset 9182334 -- retrying</code></pre>
+    <p>What do you do?</p>
+    <button data-go="scale">Add consumers to the group to work through partition 7 faster</button>
+    <button data-go="capture">Save the record at 9182334 to a file first</button>
+    <button data-go="skipnow">Reset the offset to 9182335 right away</button>
+  </div>
+  <div class="step" data-step="scale" data-end="bad"><p>Partition 7 is owned by exactly one consumer and blocked on one message. More consumers change nothing except triggering a rebalance. The poison message stays exactly where it is.</p></div>
+  <div class="step" data-step="skipnow">
+    <p>It works: lag starts draining. But nobody knows what the record was or who produced it, and you can't replay it after fixing the cause. Also, how did you reset offsets?</p>
+    <button data-go="liveReset">I ran reset-offsets while consumers were running</button>
+    <button data-go="stopped">I scaled the group to 0 first, then reset, then restarted</button>
+  </div>
+  <div class="step" data-step="liveReset" data-end="bad"><p>Kafka refuses to reset offsets for an active group, so either the command failed and you didn't notice, or you forced it in a way that the running consumer's next commit overwrote. Either way partition 7 is still stuck, and the record is unsaved.</p></div>
+  <div class="step" data-step="stopped" data-end="meh"><p>Mechanically correct and billing recovers, but the evidence is gone. Without the payload you can't prove it was an HTML error page from the misconfigured producer, and you can't reprocess it if it was a real billing event. Always capture before you skip.</p></div>
+  <div class="step" data-step="capture">
+    <p><code>poison.txt</code> starts with <code>&lt;!DOCTYPE html&gt;&lt;title&gt;502 Bad Gateway</code>. A producer published an error page. Next?</p>
+    <button data-go="proper">Publish it to billing.dlq, stop the group, reset partition 7 to 9182335, restart, and chase the producer</button>
+    <button data-go="patch">Hotfix the consumer to catch JsonParseException and log-and-continue</button>
+  </div>
+  <div class="step" data-step="patch" data-end="meh"><p>It unblocks the partition, but "log and continue" means the next bad record vanishes silently. Error handling should route permanent failures to a DLQ with an alert, not swallow them. You also spent 30 minutes on a deploy that an offset reset would have done in two.</p></div>
+  <div class="step" data-step="proper" data-end="good"><p>Evidence preserved, partition drains, and the producer fix (it was proxying an upstream error page) is now tracked. Long-term: max retry attempts with a DLQ on every consumer, permanent-vs-transient error classification, a schema registry with producer validation, and alerts on DLQ depth &gt; 0 and per-partition lag skew.</p></div>
+</div>
+
+<h3>Incident 4: Stuck BullMQ and Celery jobs, and "lost" messages</h3>
+<p><strong>The setup (example).</strong> At 6:00 a.m. the overnight supplier catalog sync shows 1,800 BullMQ jobs "active" for hours, and the Celery report generator has 400 tasks that were received but never completed after a worker node was replaced. Some tasks appear to be gone entirely. Severity: <strong>SEV2</strong> (SEV3 if no customer-facing deadlines).</p>
+
+<h4>What you see</h4>
+<ul>
+<li><strong>BullMQ:</strong> many jobs in <code>active</code> with an old <code>processedOn</code>; logs say <code>job stalled more than allowable limit</code>; workers at 100% CPU because heavy synchronous parsing blocks the Node.js event loop.</li>
+<li><strong>Celery:</strong> Flower shows workers offline and tasks missing. <code>task_acks_late</code> is <code>False</code> (the default), so tasks were acknowledged on receipt and lost when the node died.</li>
+<li>The brokers themselves (Redis for BullMQ, RabbitMQ for Celery) are healthy.</li>
+</ul>
+
+<h4>First five minutes</h4>
+<p><strong>BullMQ:</strong> check queue state, preferably through Bull Board or the API (raw key structures vary by version):</p>
+<pre><code>redis-cli LLEN bull:catalog-sync:wait
+redis-cli ZCARD bull:catalog-sync:active
+
+const counts = await queue.getJobCounts("waiting", "active", "delayed", "failed", "completed");
+const active = await queue.getJobs(["active"], 0, 20);</code></pre>
+<p>Restart blocked workers and reduce concurrency. BullMQ's stalled checker moves stalled jobs back to <code>wait</code> once their locks expire.</p>
+<p><strong>Celery:</strong> restart or scale workers, inspect, then re-enqueue lost tasks from the source of truth:</p>
+<pre><code>celery -A app inspect active
+celery -A app inspect reserved
+celery -A app inspect stats
+
+for r in Report.objects.filter(status="REQUESTED", created_at__lt=now() - timedelta(minutes=30)):
+    generate_report.delay(r.id)</code></pre>
+<p>Before re-running anything, make sure the jobs are idempotent.</p>
+
+<h4>Diagnose</h4>
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Likely cause</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>BullMQ jobs stalled, workers at 100% CPU</td><td>Event loop blocked by CPU-heavy synchronous code, so lock renewal fails</td><td>Sandboxed processors or worker threads for CPU-heavy work</td></tr>
+<tr><td>Stalls on long jobs, duplicates after stalls</td><td><code>lockDuration</code> too short for the job; Redis latency</td><td>Appropriate <code>lockDuration</code>; graceful <code>worker.close()</code> on SIGTERM</td></tr>
+<tr><td>Celery tasks vanish when a node dies</td><td>Early ack (<code>acks_late=False</code>); prefetch multiplier hoarding tasks; ETA/countdown tasks held in worker memory</td><td><code>task_acks_late=True</code>, <code>task_reject_on_worker_lost=True</code>, <code>worker_prefetch_multiplier=1</code> for long tasks; use a scheduler instead of long ETAs</td></tr>
+<tr><td>Celery duplicates on Redis broker</td><td><code>visibility_timeout</code> shorter than task duration</td><td>Match visibility timeout to task length</td></tr>
+<tr><td>Messages "lost" in general</td><td>Auto-ack consumers, non-durable queues or messages, no publisher confirms, Redis evicting queue keys, fire-and-forget producers during broker failover</td><td>Durable queues, persistent messages, publisher confirms, dedicated <code>noeviction</code> Redis, outbox</td></tr>
+<tr><td>Work silently never finishes</td><td>Any of the above</td><td>Sweeper job that re-enqueues business records stuck in <code>PROCESSING</code> longer than X, idempotently</td></tr>
+</tbody></table></div>
+<p><strong>Alerts:</strong> stalled job count, active jobs older than expected duration, workers offline, tasks received vs completed mismatch. Add a business-level dead man's switch: "catalog sync not finished by 6 a.m."</p>
+
+<div class="quiz" data-id="c77-acks">
+  <p class="qq">A Celery worker node is replaced mid-run and 400 tasks vanish. The broker is healthy. What's the most likely reason?</p>
+  <ol>
+    <li>The broker evicted them</li>
+    <li data-correct>Tasks were acknowledged on receipt (<code>acks_late=False</code>), so the broker considered them done before the worker died</li>
+    <li>Celery tasks are always at-most-once and can't be fixed</li>
+  </ol>
+  <div class="why"><p>Celery's default acks early. Set <code>task_acks_late=True</code> and <code>task_reject_on_worker_lost=True</code> so unfinished tasks return to the queue, and <code>worker_prefetch_multiplier=1</code> so one worker doesn't hoard many tasks. Late ack means at-least-once, so tasks must be idempotent.</p></div>
+</div>
+
+<details class="try"><summary>Lab: block the event loop and watch BullMQ stall</summary>
+<pre><code>// worker.js: a CPU-blocking job causes stalls
+const { Queue, Worker } = require("bullmq");
+const connection = { host: "redis", port: 6379 };
+const q = new Queue("sync", { connection });
+(async () =&gt; { for (let i = 0; i &lt; 20; i++) await q.add("job", { i }); })();
+new Worker("sync", async (job) =&gt; {
+  const end = Date.now() + 40_000; while (Date.now() &lt; end) {}   // blocks the event loop for 40 s
+  return "done";
+}, { connection, concurrency: 2, lockDuration: 30_000, stalledInterval: 15_000 });</code></pre>
+<p>Run it with <code>redis:7 --maxmemory-policy noeviction</code> and <code>node:22-alpine</code> installing <code>bullmq@5</code>. Jobs stall and retry because the lock can't renew while the loop is blocked. Replace the busy loop with <code>await new Promise(r =&gt; setTimeout(r, 40000))</code>: no stalls. For truly CPU-heavy work, use a sandboxed processor: <code>new Worker("sync", "./processor.js", ...)</code>.</p>
+</details>
+
+<div class="order" data-id="c77-order" data-title="Recovering lost Celery tasks safely">
+  <p>Put the recovery steps in a safe order.</p>
+  <ol>
+    <li>Restart or scale workers so new tasks are processed</li>
+    <li>Inspect with <code>celery inspect active/reserved/stats</code> to see what's in flight</li>
+    <li>Confirm the task is idempotent before re-running it</li>
+    <li>Query the source of truth for records stuck in REQUESTED for over 30 minutes</li>
+    <li>Re-enqueue those records</li>
+    <li>Ship <code>task_acks_late</code>, <code>reject_on_worker_lost</code> and prefetch 1, plus a sweeper job</li>
+  </ol>
+  <div class="why"><p>Get processing running first, then understand what's in flight so you don't double-enqueue work that's still active. Idempotency comes before the re-enqueue, because the re-enqueue will inevitably overlap with something. The source of truth (the database), not the broker, tells you what's missing. Config fixes and a sweeper stop it happening again.</p></div>
+</div>
+
+<div class="widget" data-widget="backoff" data-title="Retrying a poison message"><p>A consumer that retries a failing message immediately and forever is a retry storm in miniature. Compare immediate retries against exponential backoff with jitter, then imagine a retry cap that sends the message to a DLQ.</p></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><p>Alert on <strong>age</strong>, not depth. Assume at-least-once delivery everywhere and make every consumer idempotent with event IDs. Give every queue a retry limit and a DLQ with an alert, and every bulk queue a size limit. Keep the source of truth outside the broker so you can always re-enqueue from it. And remember the partition count is the ceiling on consumer parallelism: autoscalers must know it.</p></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Most important queue metric</div><div>Age of the oldest message (time lag). It's the user impact; depth alone misleads.</div></div>
+  <div class="fc"><div>Rebalance storm</div><div>Slow batches exceed <code>max.poll.interval.ms</code> and churn adds joins. Cut <code>max.poll.records</code>, stop over-scaling, use static membership and cooperative sticky.</div></div>
+  <div class="fc"><div>Consumers vs partitions</div><div>At most one consumer per partition in a group. Extras are idle and cause rebalances.</div></div>
+  <div class="fc"><div>RabbitMQ alarm</div><div>Blocks all publishers on the node. Restore consumers, shed bulk backlog, cap bulk queues, separate vhosts.</div></div>
+  <div class="fc"><div>Poison message drill</div><div>Save it, DLQ it, stop the group, reset offset past it, restart, fix the producer.</div></div>
+  <div class="fc"><div>Duplicate sends</div><div>Lease or visibility timeout shorter than processing, or non-idempotent consumer. Raise timeout, extend lease, dedupe by event ID.</div></div>
+  <div class="fc"><div>Celery lost tasks</div><div>Early ack. Use <code>task_acks_late</code>, <code>task_reject_on_worker_lost</code>, prefetch 1.</div></div>
+  <div class="fc"><div>BullMQ stalls</div><div>Blocked event loop can't renew locks. Sandbox CPU work, tune <code>lockDuration</code>, close gracefully.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Kafka consumer lag is growing. How do you work out why and fix it?</summary><div class="a">
+<p>First check user impact via time lag, then the group state with <code>kafka-consumer-groups.sh --describe --state</code>. Branch: if the group keeps rebalancing, stop scaling, keep consumers at or below partition count, shrink <code>max.poll.records</code>, and use static membership. If consumers aren't processing at all and one partition is stuck, look for a poison message. If they're processing but slowly, trace per-message time and fix the downstream (often a DB query), batching writes. If produce rate spiked (backfill), scale up to partition count and throttle the producer. If one partition is far worse, it's a hot key. Long-term: plan partitions for peak, autoscale on lag capped at partitions, alert on time lag and rebalance rate.</p>
+</div></details>
+<details class="q"><summary>How do you design consumers so duplicates and poison messages are harmless?</summary><div class="a">
+<p>Assume at-least-once. Every event carries an ID; consumers record processed IDs in an inbox table in the same transaction as the side effect, or rely on a unique business key, or pass an idempotency key to the provider. Leases (visibility timeouts) exceed worst-case processing and are extended during long work. Every consumer has a retry limit with backoff, classifies errors as transient or permanent, and sends permanent failures to a DLQ with an alert and a replay tool. Producers validate against a schema registry, and contract tests run between producers and consumers.</p>
+</div></details>
+<details class="q"><summary>A RabbitMQ memory alarm is blocking publishers. What do you do, and how do you prevent it?</summary><div class="a">
+<p>Find the growing queue and its consumers. Restore them (usually roll back). If critical flows are still blocked, shovel or purge the non-critical backlog after confirming it can be regenerated; raise the watermark slightly only with real headroom. Make critical publishers fail fast. Prevention: max-length policies with dead-lettering or reject-publish on bulk queues, separate vhosts or clusters for critical and bulk, consumers=0 and message-age alerts, bounded prefetch, claim check for large payloads, and an outbox so publishing isn't on the request path.</p>
+</div></details>
+<details class="q"><summary>What causes "lost" messages, and how do you recover from them?</summary><div class="a">
+<p>Causes: early or auto ack (work lost if the consumer dies), non-durable queues or transient messages, publishing without confirms, Redis evicting queue keys, fire-and-forget producers during broker failover. Recovery always comes from the source of truth: find business records stuck in a pending state and re-enqueue them idempotently. Prevention: late ack, durable queues and persistent messages, publisher confirms, noeviction Redis for queues, an outbox for producers, and a sweeper plus a dead man's switch on business deadlines.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 78 · Pattern Incidents: Outbox, Saga, CDC and CQRS</div>
+<section id="pattern-incidents" data-toc="Outbox, saga, CDC, CQRS"><h2>Pattern incidents: outbox, saga, CDC and CQRS</h2>
+
+<p>The distributed-data patterns solve real problems, but each one adds moving parts with their own failure modes. An outbox can stop draining. A saga can get stuck halfway with the customer charged. A CDC connector can die on a Saturday with nobody noticing. A read model can quietly drift away from the truth.</p>
+<p>The common thread: these failures are <strong>quiet</strong>. Nothing throws a 500. Data just goes stale or wrong, and you find out from a customer. This chapter turns four such failures into runbooks.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A post office sorting room. Letters (events) go into an outbox tray, a clerk (the relay) carries them to the trucks, and receivers update their own ledgers (projections). Incidents happen when the clerk goes home, letters arrive twice or out of order, or a receiver's ledger stops matching the sender's.</p></div>
+
+<pre class="mermaid">
+flowchart LR
+  W["Order service write"] --> T[("orders + outbox in one transaction")]
+  T --> REL["Outbox relay or Debezium CDC"]
+  REL --> K["Kafka topics"]
+  K --> P1["Loyalty consumer"]
+  K --> P2["Search projection"]
+  K --> SG["Saga orchestrator"]
+</pre>
+
+<h3>The metrics to open first</h3>
+<div class="tbl"><table><thead><tr><th>Pattern</th><th>Metric</th></tr></thead><tbody>
+<tr><td>Outbox</td><td>Unpublished row count, <strong>oldest unpublished age</strong>, relay publish rate and errors</td></tr>
+<tr><td>Saga</td><td>Instances by state, and age of the oldest in each non-terminal state</td></tr>
+<tr><td>CDC</td><td>Connector and task status, source lag (replication slot or binlog position), retained WAL</td></tr>
+<tr><td>CQRS projection</td><td>Projection lag (last processed event time vs now), reconciliation mismatch counts</td></tr>
+</tbody></table></div>
+
+<h3>Incident 1: Outbox table growing, relay lagging</h3>
+<p><strong>The setup (example).</strong> At 3:40 p.m. the warehouse team says stock levels in the mobile app are 25 minutes stale. The order service's outbox has 2.1 million unpublished rows and grows by about 1,500 a minute. The relay is running but publishes only about 400 rows a minute. Severity: <strong>SEV2</strong>; SEV1 if downstream decisions (payments, stock reservations) depend on fresh events.</p>
+
+<h4>What you see</h4>
+<pre><code>-- PostgreSQL
+SELECT count(*) AS pending, now() - min(created_at) AS oldest_age
+FROM outbox WHERE published_at IS NULL;
+
+SELECT pid, state, wait_event_type, wait_event, now() - query_start AS running_for, left(query, 80)
+FROM pg_stat_activity WHERE application_name = 'outbox-relay';</code></pre>
+<ul>
+<li>The relay's polling query takes 9 s per batch: a sequential scan of a 40M-row table, because published rows are never deleted.</li>
+<li>Relay logs: 100 rows per batch, one Kafka send <em>and flush</em> per row.</li>
+</ul>
+
+<h4>First five minutes</h4>
+<ol>
+<li>Confirm the relay is alive and not erroring (logs, error rate, broker reachability).</li>
+<li>Check the polling query plan:
+<pre><code>EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, payload FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT 100;</code></pre></li>
+<li>Quick win: a <strong>partial index</strong>, built concurrently so it doesn't lock writes. It only contains unpublished rows, so it stays tiny:
+<pre><code>CREATE INDEX CONCURRENTLY IF NOT EXISTS outbox_unpublished_idx
+  ON outbox (id) WHERE published_at IS NULL;</code></pre></li>
+<li>Increase batch size and send asynchronously, flushing once per batch (config change and relay restart).</li>
+<li>Tell downstream owners their data is stale and give an ETA.</li>
+</ol>
+
+<h4>Diagnose</h4>
+<ul>
+<li><strong>Query cost:</strong> missing partial index; bloat from never deleting rows (<code>pg_stat_user_tables.n_dead_tup</code>).</li>
+<li><strong>Publish cost:</strong> per-row synchronous flush; broker latency (<code>request-latency-avg</code>); <code>acks=all</code> across regions.</li>
+<li><strong>Concurrency:</strong> a single relay by design (to keep ordering). Could it be sharded by aggregate key?</li>
+<li><strong>Write spike:</strong> did a bulk job write 1M rows to the outbox?
+<pre><code>SELECT date_trunc('minute', created_at) m, count(*) FROM outbox
+WHERE created_at &gt; now() - interval '2 hours' GROUP BY 1 ORDER BY 1;</code></pre></li>
+<li>MySQL: <code>SHOW PROCESSLIST</code>, <code>EXPLAIN</code> the polling query, <code>information_schema.TABLES</code> for size. MongoDB: <code>db.outbox.find({published:false}).sort({_id:1}).limit(100).explain("executionStats")</code> and look for <code>COLLSCAN</code>.</li>
+</ul>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Likely cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Polling query takes seconds, seq scan</td><td>No suitable index; table never cleaned</td><td>Partial index concurrently</td><td>Delete or archive published rows on a schedule, or partition by day and drop old partitions</td></tr>
+<tr><td>Relay fast to query, slow to publish</td><td>One message at a time with synchronous flushes</td><td>Larger async batches, one flush per batch</td><td>Batch publishing with idempotent producers</td></tr>
+<tr><td>Sudden pending jump at one minute</td><td>Bulk job or backfill writing to the outbox</td><td>Throttle the job; temporary second relay sharded by <code>aggregate_id % 2</code> if per-aggregate ordering is enough</td><td>Bulk jobs use a separate rate-limited stream</td></tr>
+<tr><td>Relay retrying in a tight loop</td><td>Broker slow or partly unavailable</td><td>Fix broker connectivity or capacity</td><td>Backoff in the relay</td></tr>
+<tr><td>Relay stuck on one row</td><td>Poison payload the broker rejects (for example too large)</td><td>Skip and park it in an <code>outbox_failed</code> table</td><td>Size validation; at high volume switch to log-based CDC (Debezium outbox event router)</td></tr>
+</tbody></table></div>
+<p><strong>Prevent:</strong> alert when the oldest unpublished row is older than 2 minutes (warn) or 10 minutes (page), and on pending-count growth rate. Capacity rule: relay throughput must exceed <strong>2× peak write rate</strong>. Give the cleanup job its own heartbeat alert, since a dead cleanup job is what causes the bloat.</p>
+
+<div class="quiz" data-id="c78-partial">
+  <p class="qq">Why is a <em>partial</em> index (<code>WHERE published_at IS NULL</code>) the right quick fix for a slow outbox poll?</p>
+  <ol>
+    <li>Partial indexes are always faster than full indexes</li>
+    <li data-correct>It only contains the few unpublished rows, so it stays tiny however large the table grows</li>
+    <li>It deletes published rows automatically</li>
+    <li>It lets Postgres skip the <code>ORDER BY</code></li>
+  </ol>
+  <div class="why"><p>The relay only ever wants unpublished rows. Rows leave the index as soon as they're marked published, so the index holds thousands of entries, not 40 million. It doesn't clean the table (you still need a cleanup job for bloat), and <code>CONCURRENTLY</code> avoids blocking order writes while it builds.</p></div>
+</div>
+
+<details class="try"><summary>Lab: time the outbox poll before and after the index</summary>
+<pre><code>CREATE TABLE outbox (id bigserial PRIMARY KEY, aggregate_id text, payload jsonb,
+  created_at timestamptz DEFAULT now(), published_at timestamptz);
+INSERT INTO outbox (aggregate_id, payload, published_at)
+  SELECT 'o'||g, '{}'::jsonb, now() FROM generate_series(1,2000000) g;
+INSERT INTO outbox (aggregate_id, payload)
+  SELECT 'o'||g, '{}'::jsonb FROM generate_series(1,50000) g;</code></pre>
+<ol>
+<li>Time the poll with <code>EXPLAIN ANALYZE ... WHERE published_at IS NULL ORDER BY id LIMIT 100</code>: it scans.</li>
+<li>Add the partial index and time it again.</li>
+<li>Write a small relay that marks rows published in batches of 500 with <code>UPDATE ... WHERE id = ANY($1)</code>, and compare its rate with a one-row-at-a-time loop.</li>
+</ol>
+</details>
+
+<div class="scenario" data-id="c78-outbox" data-title="Stock levels 25 minutes stale">
+  <div class="step" data-step="start">
+    <p><strong>15:42.</strong> Warehouse reports stale stock. You check:</p>
+<pre><code> pending | oldest_age
+---------+-----------
+ 2104332 | 00:25:41
+relay log: batch=100 fetched in 9.1s, published 100 (sync flush each)
+relay rate ~400/min, outbox write rate ~1,500/min</code></pre>
+    <p>The relay is alive and not erroring. What do you look at?</p>
+    <button data-go="explain">EXPLAIN ANALYZE the polling query</button>
+    <button data-go="restart">Restart the relay</button>
+    <button data-go="tworelays">Start four more relay instances</button>
+  </div>
+  <div class="step" data-step="restart" data-end="bad"><p>The relay wasn't stuck, it was slow. After restart it runs the same 9 s sequential scan. You lost a minute and learned nothing.</p></div>
+  <div class="step" data-step="tworelays" data-end="bad"><p>Five relays polling the same "oldest unpublished" rows race each other, publish duplicates, and break per-aggregate ordering. They also each run the 9 s scan, adding load to the order database. Sharding the relay is possible, but only by aggregate key and only after fixing the query.</p></div>
+  <div class="step" data-step="explain">
+    <p><code>Seq Scan on outbox (rows=40,118,220) ... Execution Time: 9104 ms</code>. Published rows have never been deleted. Which fix first?</p>
+    <button data-go="index">CREATE INDEX CONCURRENTLY on (id) WHERE published_at IS NULL</button>
+    <button data-go="delete">DELETE FROM outbox WHERE published_at IS NOT NULL</button>
+    <button data-go="plainindex">CREATE INDEX on outbox(published_at), without CONCURRENTLY, it's faster</button>
+  </div>
+  <div class="step" data-step="delete" data-end="bad"><p>Deleting 38 million rows in one statement takes a long time, generates a mountain of WAL, holds locks, and leaves 38 million dead tuples for vacuum. The order service slows down while the backlog keeps growing. Cleanup is the long-term fix, done in small batches or by dropping partitions.</p></div>
+  <div class="step" data-step="plainindex" data-end="bad"><p>A plain <code>CREATE INDEX</code> takes a lock that blocks writes to <code>outbox</code>, and every order transaction writes to it. Checkout stalls until the index finishes on 40M rows.</p></div>
+  <div class="step" data-step="index">
+    <p>Poll time drops to 3 ms. Rate now ~3,000/min: catching up, but slowly. The per-row flush is the next bottleneck. Last move?</p>
+    <button data-go="batch">Batch 1,000 with async sends and one flush per batch; tell downstream the ETA; schedule batched cleanup and age alerts</button>
+    <button data-go="leave">It's draining now; close the incident</button>
+  </div>
+  <div class="step" data-step="batch" data-end="good"><p>The relay climbs to about 12,000/min, clears the backlog in roughly 15 minutes, and you post: "order events delayed ~25 min; relay throughput below write rate due to a full table scan; partial index and batching added; backlog ETA 15 min." Follow-ups: scheduled cleanup or daily partitions, oldest-age alerts at 2 and 10 minutes, and a capacity test proving relay throughput above 2× peak writes.</p></div>
+  <div class="step" data-step="leave" data-end="meh"><p>At 3,000/min against 1,500/min of writes, the 2.1M backlog takes over 20 more minutes to clear, and the next write spike puts you back underwater. The table is also still growing without cleanup. Finish the mitigation and file the follow-ups before closing.</p></div>
+</div>
+
+<h3>Incident 2: Duplicate and out-of-order events</h3>
+<p><strong>The setup (example).</strong> At 10:05 a.m., after a Kafka broker restart, the customer-profile read model shows some customers with an old email address, and the loyalty service has awarded points twice for 3,200 orders. Severity: <strong>SEV2</strong>; SEV1 if money is involved (double refunds or payouts).</p>
+
+<h4>What you see</h4>
+<ul>
+<li>Loyalty ledger: two <code>points_awarded</code> rows with the same <code>order_id</code> and different <code>created_at</code>.</li>
+<li>Profile projection: <code>EmailChanged(v5)</code> applied, then <code>EmailChanged(v4)</code> applied later, overwriting the newer value.</li>
+<li>Producer logs around the restart: <code>NotLeaderOrFollowerException</code>, retries. The producer had <code>enable.idempotence=false</code> and <code>max.in.flight.requests.per.connection=5</code>.</li>
+<li>Consumer logs: a rebalance during processing; some instances committed offsets before processing finished, others after.</li>
+</ul>
+
+<h4>First five minutes</h4>
+<ol>
+<li><strong>Stop the harm.</strong> If the loyalty consumer is still creating duplicates, scale it to 0. No offset reset needed.</li>
+<li><strong>Measure the blast radius:</strong>
+<pre><code>SELECT order_id, count(*) FROM loyalty_ledger
+WHERE created_at &gt; now() - interval '6 hours'
+GROUP BY order_id HAVING count(*) &gt; 1;</code></pre></li>
+<li><strong>Snapshot affected rows</strong> into a table before repairing anything.</li>
+<li>For the projection, find entities whose stored version is lower than the latest event version.</li>
+</ol>
+
+<h4>Diagnose</h4>
+<ul>
+<li><strong>Duplicates on produce:</strong> retries without an idempotent producer write the same record twice.</li>
+<li><strong>Duplicates on consume:</strong> at-least-once redelivery after a rebalance, with non-idempotent side effects.</li>
+<li><strong>Out of order:</strong> retries with more than one in-flight request and idempotence off can reorder; events for the same entity keyed differently land on different partitions; or two producers (old and new deploy) emit for the same entity.</li>
+</ul>
+<pre><code># Inspect events for one key across partitions
+kcat -b $BOOTSTRAP -C -t customer.events -o beginning -e -q \
+  -f '%p %o %k %s\n' | grep 'cust_8812'</code></pre>
+<p>Check whether each event carries a monotonically increasing version or sequence per aggregate.</p>
+
+<h4>Repair: compensate, don't delete</h4>
+<p>Keep the earliest row per <code>order_id</code> and reverse the rest with compensating entries. Never silently delete rows from a financial ledger: the audit trail must show what happened and how it was fixed. Re-project affected profiles from the source of truth.</p>
+<pre><code>-- Compensate duplicates (illustrative)
+INSERT INTO loyalty_ledger (order_id, customer_id, points, reason)
+SELECT order_id, customer_id, -points, 'duplicate_reversal'
+FROM (
+  SELECT *, row_number() OVER (PARTITION BY order_id ORDER BY created_at) rn
+  FROM loyalty_ledger WHERE reason = 'order_award'
+) t WHERE rn &gt; 1;</code></pre>
+
+<h4>Fix for good</h4>
+<ul>
+<li>A unique constraint on the business key, <code>UNIQUE(order_id, reason)</code>, so duplicates fail at write time (<code>INSERT ... ON CONFLICT DO NOTHING</code>).</li>
+<li>An <strong>inbox table</strong> keyed by <code>event_id</code>, written in the same transaction as the side effect.</li>
+<li>Projections store <code>last_version</code> per entity and ignore events with <code>version &lt;= last_version</code>:
+<pre><code>// Version-guarded projection update (TypeScript + Postgres)
+await db.query(
+  `UPDATE customer_view SET email = $1, version = $2
+   WHERE customer_id = $3 AND version &lt; $2`,
+  [evt.email, evt.version, evt.customerId]
+);</code></pre></li>
+<li><code>enable.idempotence=true</code> (the default in modern Kafka clients) and consistent keys by aggregate ID.</li>
+</ul>
+<p><strong>Prevent:</strong> chaos-test a broker restart under load in staging and count duplicates; a daily reconciliation job that counts duplicate business keys and alerts if above zero; an event contract where every event includes <code>event_id</code>, <code>aggregate_id</code>, <code>version</code> and <code>occurred_at</code>.</p>
+
+<div class="quiz" data-id="c78-version">
+  <p class="qq">A projection receives <code>EmailChanged(v4)</code> after it already applied <code>v5</code>. What should a correctly built projection do?</p>
+  <ol>
+    <li>Apply it, since the latest message received wins</li>
+    <li data-correct>Ignore it, because its version is not greater than the stored <code>last_version</code></li>
+    <li>Throw an error and stop the consumer</li>
+  </ol>
+  <div class="why"><p>Arrival order is not event order. A version guard (<code>WHERE version &lt; $new</code>) makes the update a no-op for stale events, so reordering and redelivery become harmless. Stopping the consumer turns a routine occurrence into an outage.</p></div>
+</div>
+
+<div class="sort" data-id="c78-dupsort" data-title="Producer-side or consumer-side?" data-bins="Producer side|Consumer side">
+  <p>For each cause or fix, decide which side of the topic it belongs to.</p>
+  <ul>
+    <li data-bin="Producer side"><code>enable.idempotence=false</code> with 5 in-flight requests<span class="note">Producer retries can write the same record twice or reorder records.</span></li>
+    <li data-bin="Producer side">Same customer keyed by email in one service and by ID in another<span class="note">Inconsistent keys put one entity's events on different partitions, so there's no ordering.</span></li>
+    <li data-bin="Consumer side">Offsets committed after a rebalance, side effect repeated<span class="note">At-least-once redelivery; the consumer must be idempotent.</span></li>
+    <li data-bin="Consumer side">Inbox table keyed by <code>event_id</code><span class="note">Dedupes in the same transaction as the side effect.</span></li>
+    <li data-bin="Consumer side">Version guard in the projection<span class="note">Ignores events older than the stored version.</span></li>
+    <li data-bin="Producer side">Old and new deploys both emitting events for one aggregate<span class="note">Two writers for one aggregate break per-aggregate ordering.</span></li>
+  </ul>
+</div>
+
+<h3>Incident 3: Saga stuck halfway, compensation failed</h3>
+<p><strong>The setup (example).</strong> At 7:20 p.m. support reports orders stuck in "Processing" for over an hour. The order saga reserves stock, charges payment, then books shipping. 640 sagas sit in <code>PAYMENT_CHARGED</code> waiting for <code>ShippingBooked</code>; the shipping partner's API has returned 500s since 6:10 p.m. For 37 orders the saga timed out and tried to refund, but the refund also failed with <code>idempotency key reused with different parameters</code>. Severity: <strong>SEV1</strong>: customers are charged with no shipment, and some refunds failed.</p>
+
+<div class="widget" data-widget="saga" data-title="The order saga" data-steps="Reserve stock|Charge payment|Book shipping" data-comp="Release stock|Refund payment|Cancel shipment"><p>Fail at "Book shipping" and watch the compensations run in reverse. Now imagine the refund compensation itself failing: that's this incident.</p></div>
+
+<h4>What you see</h4>
+<pre><code>SELECT state, count(*), max(now() - updated_at) AS oldest
+FROM saga_instance WHERE type = 'order_fulfilment'
+GROUP BY state ORDER BY 2 DESC;</code></pre>
+<p>On Temporal, Camunda or Step Functions: workflows <code>Running</code> with a failing activity, and history showing repeated <code>ActivityTaskFailed</code> for <code>BookShipment</code>.</p>
+<pre><code>temporal workflow list --query 'WorkflowType="OrderSaga" AND ExecutionStatus="Running"' | head
+temporal workflow show --workflow-id order-88123
+aws stepfunctions list-executions --state-machine-arn $ARN --status-filter RUNNING --max-items 20</code></pre>
+<p>The refund failures: the payment provider rejected the reused idempotency key because the refund amount was <strong>recomputed differently on retry</strong> (a currency rounding change). Same key, different body, so the provider refuses it.</p>
+
+<h4>First five minutes</h4>
+<ol>
+<li><strong>Stop new damage.</strong> Pause new order intake to the saga, or switch shipping to "book later" mode (queue the booking and mark the order <code>AWAITING_SHIPMENT</code>), so payment isn't taken without a path forward.</li>
+<li><strong>Count each bucket:</strong> waiting on shipping, compensation failed, compensation succeeded.</li>
+<li><strong>Page the payments owner</strong> for the failed refunds. Money is involved.</li>
+<li><strong>Do not bulk-retry compensations</strong> until you know why they failed.</li>
+</ol>
+
+<h4>Diagnose</h4>
+<ul>
+<li>Is the step failing (partner down), or is the saga not receiving the reply (lost event, consumer stopped)? Check the partner's status page and your outbound call logs.</li>
+<li>Why did the compensation fail? Trace one end to end: request payload, idempotency key, provider response.</li>
+<li>Does each step have a timeout and a maximum retry window after which the saga compensates or escalates?</li>
+<li>Is the state machine missing a transition, for example no handling for <code>ShippingFailedPermanent</code>?</li>
+</ul>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Likely cause</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Many sagas waiting in one state, step calls failing</td><td>Downstream unavailable, no timeout or escalation path</td><td>Defer the step; after recovery retry with a rate limit (don't stampede a partner that just recovered)</td></tr>
+<tr><td>Step succeeded at the partner, saga still waiting</td><td>Reply event lost or reply consumer stopped</td><td>Check reply topic and consumer; replay replies</td></tr>
+<tr><td>Compensation rejected: "idempotency key reused with different parameters"</td><td>Compensation not deterministic (amount, key or currency recomputed)</td><td>Compute the refund from the stored charge record; issue with a new deterministic key such as <code>refund:{order_id}:v2</code>; record it</td></tr>
+<tr><td>Sagas stuck in an unexpected state</td><td>Missing state or transition for a rare outcome</td><td>Hotfix the state machine; resolve edge cases via an admin tool with audit logs</td></tr>
+<tr><td>Everything slow, all saga types</td><td>Orchestrator overloaded or its workers down</td><td>Scale or restore workers</td></tr>
+</tbody></table></div>
+
+<h4>Fix for good</h4>
+<ul>
+<li>Every step has a timeout, a retry policy and a defined "give up" transition: compensate, or park for manual review.</li>
+<li>Compensations read their inputs from <strong>stored facts</strong> (the charge record) and never recompute them.</li>
+<li>Idempotency keys come from stable business IDs plus the step name.</li>
+<li>A "parked sagas" queue with an operator UI and alerting.</li>
+<li>Consider reordering around the <strong>pivot step</strong>: authorise payment first and capture only after shipping is booked, when the business allows.</li>
+</ul>
+<p><strong>Prevent:</strong> alert on sagas in any non-terminal state older than the SLA; page on compensation failure count above zero. Game day: make the shipping stub return 500s for 30 minutes in staging and watch what the saga does.</p>
+
+<div class="quiz" data-id="c78-comp">
+  <p class="qq">A refund compensation fails with "idempotency key reused with different parameters." What's the right way to reissue it?</p>
+  <ol>
+    <li>Retry with the same key until the provider accepts it</li>
+    <li>Generate a random UUID as the key and recompute the amount</li>
+    <li data-correct>Take the amount from the stored charge record and use a new deterministic key such as <code>refund:{order_id}:v2</code></li>
+    <li>Skip the refund and email the customer</li>
+  </ol>
+  <div class="why"><p>The provider is protecting you: same key, different body means something changed. Retrying the same key fails forever. A random key with a recomputed amount risks double refunds and wrong amounts. Stored facts plus a new deterministic, recorded key gives one correct refund that is itself safe to retry.</p></div>
+</div>
+
+<div class="scenario" data-id="c78-saga" data-title="640 orders charged, nothing shipped">
+  <div class="step" data-step="start">
+    <p><strong>19:24.</strong></p>
+<pre><code>      state          | count |  oldest
+---------------------+-------+----------
+ PAYMENT_CHARGED     |   640 | 01:14:02
+ COMPENSATION_FAILED |    37 | 00:41:10
+ COMPLETED           | 18211 |
+temporal workflow show --workflow-id order-88123
+  ActivityTaskFailed BookShipment: HTTP 500 from api.shipco.example (x 112)</code></pre>
+    <p>New orders are still flowing into the saga at 9 per minute. First action?</p>
+    <button data-go="retryall">Bulk-retry the 37 failed refunds right now</button>
+    <button data-go="defer">Switch shipping to book-later mode (AWAITING_SHIPMENT), page payments</button>
+    <button data-go="cancelall">Cancel and refund all 640 waiting orders</button>
+  </div>
+  <div class="step" data-step="retryall" data-end="bad"><p>Same keys, same recomputed amounts: all 37 fail again with the same error. Worse, if anyone "fixes" it by changing keys blindly, some customers get refunded twice. Never bulk-retry compensations before you know why they failed. Meanwhile 9 new orders a minute are still being charged with no way to ship.</p></div>
+  <div class="step" data-step="cancelall" data-end="bad"><p>The partner outage is probably temporary. Cancelling 640 paid orders costs real revenue and customer trust, triggers 640 refunds through a refund path you already know is broken, and doesn't stop new orders entering the same trap.</p></div>
+  <div class="step" data-step="defer">
+    <p>New orders now queue their shipping booking; nobody else gets stuck. Payments is on the bridge. ShipCo's status page says "recovering." Investigating one failed refund:</p>
+<pre><code>attempt 1: key=refund:ord_77120  amount=1299.50 INR
+attempt 2: key=refund:ord_77120  amount=1299.49 INR   (rounding change in v3.8)
+provider:  409 idempotency key reused with different parameters</code></pre>
+    <p>ShipCo is fully back at 19:45. What now?</p>
+    <button data-go="ratelimit">Retry BookShipment for the 640 at a rate limit (20/s); reissue the 37 refunds from stored charge amounts with key refund:{order_id}:v2</button>
+    <button data-go="burst">Retry all 640 bookings at once to clear the backlog fast</button>
+  </div>
+  <div class="step" data-step="burst" data-end="meh"><p>A partner that just recovered gets hit by 640 simultaneous bookings plus its normal load and starts returning 500s again. Some bookings succeed, many go back into the retry loop. Recovered dependencies need a gentle ramp. The refunds are still unresolved too.</p></div>
+  <div class="step" data-step="ratelimit">
+    <p>Bookings complete over about a minute; refunds succeed and payments verifies each. What goes in the postmortem actions?</p>
+    <button data-go="good">Per-step timeouts with give-up transitions, compensations from stored facts, parked-saga queue with alerts, authorise-then-capture</button>
+    <button data-go="bigger">Increase the BookShipment retry count from 5 to 50</button>
+  </div>
+  <div class="step" data-step="good" data-end="good"><p>These close each gap: sagas can no longer wait forever, compensations can't drift from what was actually charged, stuck instances surface to a human, and with authorise-then-capture nobody is charged until shipping is booked. Customer email to the 37: "Your order could not be shipped and your refund was delayed. The refund has now been issued and should appear in 5 to 7 working days."</p></div>
+  <div class="step" data-step="bigger" data-end="meh"><p>More retries make sagas wait longer before anyone notices, which is the opposite of what you need. The problem was no timeout, no give-up path and non-deterministic compensations. Retry count wasn't the bottleneck.</p></div>
+</div>
+
+<h3>Incident 4: CDC connector stopped, CQRS projections out of sync</h3>
+<p><strong>The setup (example).</strong> At 8:30 a.m. on Monday, buyers complain that search shows products marked "discontinued" on Friday. The Elasticsearch/OpenSearch read model is fed by Debezium from PostgreSQL. The connector task has been <code>FAILED</code> since Saturday 2:14 a.m. And the Postgres disk is at <strong>91%</strong>, because the replication slot is holding WAL. Severity: <strong>SEV2</strong> for stale search; escalate to SEV1 if the primary's disk is about to fill.</p>
+<p>A Postgres <strong>replication slot</strong> makes the server keep every WAL segment the consumer hasn't confirmed. If the consumer stops, WAL accumulates without limit. A dead CDC connector can therefore fill the primary's disk and stop all writes.</p>
+
+<h4>What you see</h4>
+<pre><code>curl -s http://connect:8083/connectors/catalog-cdc/status | jq
+# "tasks":[{"state":"FAILED","trace":"... io.debezium ... Error while processing event ..."}]
+
+SELECT slot_name, active,
+       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained_wal
+FROM pg_replication_slots;
+-- catalog_slot | f | 148 GB</code></pre>
+<ul>
+<li>MySQL variant: <code>The connector is trying to read binlog starting at ... but this is no longer available on the server</code> (binlog purged).</li>
+<li>MongoDB variant: <code>Resume token not found in oplog</code> (oplog rolled over).</li>
+</ul>
+
+<h4>First five minutes</h4>
+<ol>
+<li><strong>Protect the primary first.</strong> Options, in order:
+  <ol>
+  <li>Restart the connector so it consumes the slot (if the failure was transient).</li>
+  <li>Add disk space.</li>
+  <li>Last resort: drop the slot with <code>SELECT pg_drop_replication_slot('catalog_slot');</code>. This loses the CDC position and forces a re-snapshot. Decide with the data owner.</li>
+  </ol></li>
+<li>Read the failure trace: schema change? Message too large? Expired auth? Broker unavailable?</li>
+<li>Tell product and support that search is stale, with an ETA.</li>
+</ol>
+
+<h4>Diagnose</h4>
+<pre><code>curl -s http://connect:8083/connectors/catalog-cdc/config | jq
+curl -s -X POST http://connect:8083/connectors/catalog-cdc/tasks/0/restart
+docker logs connect 2&gt;&amp;1 | grep -iE 'error|exception' | tail -50</code></pre>
+<p>Common trace causes: a DDL change the converter couldn't handle, a message over <code>max.request.size</code>, rotated source credentials, a deleted Kafka topic, a schema registry incompatibility. Check the sink too (Elasticsearch/OpenSearch sink connector or a custom consumer) via its consumer group lag. Then compare source and read model:</p>
+<pre><code>SELECT count(*) FROM products WHERE status = 'discontinued' AND updated_at &gt; '2026-11-27';
+
+curl -s 'http://search:9200/products/_count' -H 'Content-Type: application/json' \
+  -d '{"query":{"term":{"status":"discontinued"}}}'</code></pre>
+
+<div class="tbl"><table><thead><tr><th>Root cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Connector failed on a schema change or one bad record; no alert on task state</td><td>Fix converter or config, restart task, watch slot lag shrink</td><td>Alerts on task state != RUNNING; schema change process includes CDC consumers; registry compatibility checks</td></tr>
+<tr><td>Credentials or permissions rotated without updating the connector</td><td>Update credentials, restart</td><td>Rotation runbook covers connectors</td></tr>
+<tr><td>Source log retention too short (binlog or oplog purged) during downtime</td><td>Fresh snapshot into a new index, then alias swap</td><td>Retention sized for realistic downtime</td></tr>
+<tr><td>Sink failures (mapping conflict, bulk rejections)</td><td>Fix mapping, replay</td><td>Dead letter topic for records the sink can't apply, with a depth alert</td></tr>
+<tr><td>Projection consumer bug (exception swallowed, offsets advanced without writes)</td><td>Rebuild into a new index, alias swap</td><td>Nightly reconciliation (counts and checksums by bucket)</td></tr>
+</tbody></table></div>
+
+<p>If the position is lost, run a fresh snapshot (Debezium <code>snapshot.mode=initial</code> with a new slot, or an incremental snapshot via a signal table) into a <strong>new index</strong>, then switch the alias atomically:</p>
+<pre><code>curl -X POST http://search:9200/_aliases -H 'Content-Type: application/json' -d '{
+  "actions":[{"remove":{"index":"products_v7","alias":"products"}},
+             {"add":{"index":"products_v8","alias":"products"}}]}'</code></pre>
+
+<h4>Fix for good</h4>
+<ul>
+<li>Alerts on connector or task state, on retained WAL per slot, and on <strong>end-to-end freshness</strong>: a heartbeat row updated every minute at the source and checked in the read model.</li>
+<li>PostgreSQL 13+: <code>max_slot_wal_keep_size</code> caps retained WAL. The trade-off: the slot can be invalidated and you must re-snapshot, which is far better than a full primary disk.</li>
+<li>Rebuildable projections: a documented blue/green index rebuild with alias swap.</li>
+<li>A freshness SLO for every projection, for example "search reflects writes within 60 s, 99% of the time."</li>
+</ul>
+
+<div class="quiz" data-id="c78-slot">
+  <p class="qq">Your CDC connector has been down for two days and the primary's disk is at 91%. Why, and what's the first priority?</p>
+  <ol>
+    <li>Search indexes are stored on the primary; delete old indexes</li>
+    <li data-correct>The inactive replication slot is retaining WAL; protect the primary (restart connector, add disk, last resort drop the slot)</li>
+    <li>Kafka is writing back to Postgres; stop Kafka</li>
+  </ol>
+  <div class="why"><p>A slot pins WAL until its consumer confirms it. With the connector dead, WAL grows forever. Stale search is annoying; a full primary disk stops every write in the business. So the order is: get the connector consuming, buy disk, and only as a last resort drop the slot and accept a re-snapshot.</p></div>
+</div>
+
+<div class="scenario" data-id="c78-cdc" data-title="Monday morning, search is stale">
+  <div class="step" data-step="start">
+    <p><strong>08:34 Monday.</strong> Support ticket: discontinued products still in search. You check:</p>
+<pre><code>$ curl -s connect:8083/connectors/catalog-cdc/status | jq '.tasks[0].state'
+"FAILED"
+$ psql -c "SELECT slot_name, active, pg_size_pretty(...) FROM pg_replication_slots"
+ catalog_slot | f | 148 GB
+$ df -h /var/lib/postgresql
+/dev/nvme1n1  200G  182G  18G  91%</code></pre>
+    <p>WAL grows about 3 GB an hour on weekdays. What first?</p>
+    <button data-go="reindex">Start a full reindex of search from the products table</button>
+    <button data-go="trace">Read the task trace, try a task restart, and request more disk in parallel</button>
+    <button data-go="drop">Drop the replication slot immediately</button>
+  </div>
+  <div class="step" data-step="reindex" data-end="bad"><p>Search may get fixed, but the slot is still pinning 148 GB of WAL and growing. In about six hours the primary disk fills and every write stops. Protect the primary first.</p></div>
+  <div class="step" data-step="drop" data-end="meh"><p>The disk is safe, but you've thrown away the CDC position without asking the data owner, so now a full re-snapshot is mandatory. With 18 GB free and hours of runway, a restart or more disk were the cheaper first options. Dropping the slot is the last resort, not the first move.</p></div>
+  <div class="step" data-step="trace">
+<pre><code>"trace": "org.apache.kafka.connect.errors.DataException: ... column 'lifecycle_state'
+  of type 'product_state' (enum) is not supported ..."
+git log: Fri 18:02  ALTER TABLE products ADD COLUMN lifecycle_state product_state</code></pre>
+    <p>Restarting fails again on the same event. The disk team is adding 200 GB (20 minutes). What's the fix?</p>
+    <button data-go="converter">Update the connector config to map the enum type (for example as a string), restart the task, watch slot lag shrink</button>
+    <button data-go="revert">Drop the new column from products to unblock CDC</button>
+  </div>
+  <div class="step" data-step="revert" data-end="bad"><p>Dropping a production column destroys Friday's data and breaks whatever code writes it. You'd be changing the source of truth to suit a pipeline. Fix the pipeline.</p></div>
+  <div class="step" data-step="converter">
+    <p>Task is <code>RUNNING</code> at 08:52; retained WAL falling. Search count of discontinued products still differs from Postgres by 1,140 while it catches up. How do you close?</p>
+    <button data-go="close">Watch the count gap converge, then add alerts on task state, slot size and a heartbeat freshness check, plus max_slot_wal_keep_size</button>
+    <button data-go="closeNow">Task is running, close the incident</button>
+  </div>
+  <div class="step" data-step="close" data-end="good"><p>The gap reaches 0 by 09:25. The follow-ups turn a two-day silent failure into a five-minute page: task-state alerts, slot retained-WAL alerts, a heartbeat row proving end-to-end freshness, a WAL cap that sacrifices the slot before the disk, and a schema change process that includes CDC consumers.</p></div>
+  <div class="step" data-step="closeNow" data-end="meh"><p>"Running" doesn't prove the read model is correct. The sink could be rejecting the backlog, or the gap might never converge. Verify with counts first, and without alerts the next failure will again go unnoticed all weekend.</p></div>
+</div>
+
+<div class="order" data-id="c78-cdcorder" data-title="CDC lost position: rebuild the read model">
+  <p>The binlog was purged while the connector was down, so the position is lost. Put the recovery in order.</p>
+  <ol>
+    <li>Confirm the primary's disk and the source are safe</li>
+    <li>Fix the cause of the connector failure (config, credentials, converter)</li>
+    <li>Start a fresh snapshot into a new index (products_v8)</li>
+    <li>Let CDC stream live changes into products_v8 until it catches up</li>
+    <li>Reconcile counts between source and products_v8</li>
+    <li>Swap the products alias from v7 to v8 atomically</li>
+  </ol>
+  <div class="why"><p>Protect the source first, then remove the cause so the new snapshot doesn't fail the same way. Building into a new index keeps the old one serving (stale but available). You verify before switching, and the alias swap is atomic, so users never see a half-built index. Keep v7 until you're confident.</p></div>
+</div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><p>These patterns fail <strong>silently</strong>, so build loud signals in from day one: oldest-age alerts on outboxes, state-age alerts on sagas, task-state and slot-size alerts on CDC, and a heartbeat-based freshness SLO on every read model. Treat duplicates and reordering as normal: unique business keys, inbox tables and version guards make them harmless. Make every compensation deterministic, built from stored facts. And make every projection rebuildable with a rehearsed alias swap, because one day you'll need it.</p></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Slow outbox: usual cause</div><div>Polling query without a partial index on a never-cleaned table, plus one-at-a-time publishing. Index, batch, clean up.</div></div>
+  <div class="fc"><div>Outbox capacity rule</div><div>Relay throughput above 2× peak write rate; alert on oldest unpublished age at 2 and 10 minutes.</div></div>
+  <div class="fc"><div>Ledger duplicates</div><div>Compensating reversal entries, never silent deletes. Then <code>UNIQUE(order_id, reason)</code>.</div></div>
+  <div class="fc"><div>Version guard</div><div><code>UPDATE ... WHERE version &lt; $new</code>. Stale or repeated events become no-ops.</div></div>
+  <div class="fc"><div>Every saga step needs</div><div>A timeout, a retry policy and a give-up transition: compensate or park for a human.</div></div>
+  <div class="fc"><div>Deterministic compensation</div><div>Inputs from stored facts; idempotency key from business ID plus step name.</div></div>
+  <div class="fc"><div>Dead CDC connector risk</div><div>Replication slot retains WAL and can fill the primary's disk. Protect the primary first.</div></div>
+  <div class="fc"><div>Rebuild a read model</div><div>Snapshot into a new index, reconcile, atomic alias swap.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Your transactional outbox is growing faster than the relay drains it. How do you debug and fix it?</summary><div class="a">
+<p>Check the relay is alive and not erroring, then measure pending count and oldest age. Split the relay's time between finding rows and publishing them. Finding: <code>EXPLAIN ANALYZE</code> the poll; the usual problem is a seq scan on a table that never gets cleaned, fixed with a partial index built concurrently. Publishing: per-row synchronous flushes; fix with async batches and one flush per batch. Look for write spikes from bulk jobs. If you need more parallelism, shard relays by aggregate key to keep per-aggregate ordering. Long-term: scheduled cleanup or daily partitions, CDC (Debezium outbox router) at high volume, oldest-age alerts, and relay capacity above 2× peak writes.</p>
+</div></details>
+<details class="q"><summary>A saga is stuck halfway and its compensation failed. How do you handle it?</summary><div class="a">
+<p>Stop new damage first: pause intake or defer the failing step so no more customers end up charged with no path forward. Count instances by state, page the money owner, and don't bulk-retry compensations until you know why they failed. Find out whether the step is failing or its reply is lost. For failed compensations, inspect one end to end; a common cause is recomputing the amount so the idempotency key no longer matches the body. Reissue from stored facts with a new deterministic key, rate-limit retries to a recovering partner, and handle edge cases via an audited admin tool. Durable fixes: per-step timeouts and give-up transitions, deterministic compensations, a parked-saga queue with alerts, and authorise-then-capture so the pivot step comes last.</p>
+</div></details>
+<details class="q"><summary>How do you make event consumers and projections robust to duplicates and out-of-order delivery?</summary><div class="a">
+<p>Every event carries <code>event_id</code>, <code>aggregate_id</code>, <code>version</code> and <code>occurred_at</code>. Producers use idempotence and key by aggregate ID so one entity's events stay ordered on one partition, with a single writer per aggregate. Consumers with side effects use an inbox table or a unique business key in the same transaction. Projections store the last version per entity and ignore anything not newer. Verify with chaos tests (broker restarts under load) and a daily reconciliation that counts duplicate business keys.</p>
+</div></details>
+<details class="q"><summary>A Debezium connector failed over the weekend. What are the risks and how do you recover?</summary><div class="a">
+<p>Two risks: a stale read model, and, more dangerous, the replication slot retaining WAL until the primary's disk fills. Protect the primary first (restart, add disk, drop the slot only as a last resort with the data owner). Read the task trace: DDL changes, oversize messages, rotated credentials, deleted topics and registry incompatibilities are typical. Fix and restart; if the position is lost (binlog or oplog purged, slot dropped), re-snapshot into a new index and alias-swap after reconciling. Prevent with task-state and slot-size alerts, <code>max_slot_wal_keep_size</code>, a heartbeat freshness SLO, DLQs on the sink and nightly reconciliation.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 79 · Infrastructure and Network Incidents</div>
+<section id="infra-incidents" data-toc="Infrastructure and network"><h2>Infrastructure and network incidents</h2>
+
+<p>Application code quietly assumes that names resolve, certificates are valid, disks have space, the network works and the cloud provider is healthy. When one of those assumptions breaks, everything built on it fails at once, often with error messages that point everywhere except the real cause.</p>
+<p>This chapter drills five incident types: DNS failure, an expired TLS certificate, full disks, a network partition combined with a load balancer mistake and a zone outage, and autoscaling that doesn't scale.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Your services are shops in a mall. DNS is the mall directory, TLS certificates are the shop licences, disks are storerooms, the network is the corridors, the load balancer is the person at the entrance pointing customers to open tills, and a zone is one wing of the building. If any of these fails, many shops close at once, even though the shops themselves are fine.</p></div>
+
+<div class="callout key"><span class="lbl">The tell</span><p>When <strong>many unrelated services fail at the same moment</strong> and nobody deployed them, suspect shared infrastructure: DNS, certificates, network, disks, the provider.</p></div>
+
+<h3>The signals to check first</h3>
+<div class="tbl"><table><thead><tr><th>Layer</th><th>Signal</th></tr></thead><tbody>
+<tr><td>DNS</td><td>Resolution success rate and latency from <em>inside</em> the cluster; SERVFAIL rate</td></tr>
+<tr><td>TLS</td><td>Certificate expiry dates (earliest in the chain)</td></tr>
+<tr><td>Disk</td><td>Node disk and inode usage; DiskPressure conditions</td></tr>
+<tr><td>Network</td><td>Cross-zone packet loss and latency</td></tr>
+<tr><td>Load balancer</td><td>Target health; 5xx split by origin (LB-generated vs backend)</td></tr>
+<tr><td>Provider</td><td>Status pages; autoscaler and scaling-activity events</td></tr>
+</tbody></table></div>
+
+<h3>Incident 1: DNS failure</h3>
+<p><strong>The setup (example).</strong> At 2:10 p.m. error rates jump across many services at once. Nothing was deployed in your services, but a platform engineer changed the CoreDNS ConfigMap 15 minutes earlier. Severity: <strong>SEV1</strong>, because DNS failure breaks most service-to-service calls.</p>
+
+<h4>What you see</h4>
+<ul>
+<li>Logs: <code>getaddrinfo EAI_AGAIN orders-db.internal</code>, <code>UnknownHostException</code>, <code>dial tcp: lookup payments.svc.cluster.local: i/o timeout</code>.</li>
+<li>CoreDNS pods restarting or CPU-throttled; <code>coredns_dns_responses_total{rcode="SERVFAIL"}</code> spiking.</li>
+<li>Intermittent failures (some lookups work) when only some CoreDNS replicas are broken.</li>
+</ul>
+
+<h4>First five minutes</h4>
+<ol>
+<li><strong>Test from inside a pod</strong>, because that's where the failing resolution happens:
+<pre><code>kubectl run -it --rm dnsdebug --image=nicolaka/netshoot --restart=Never -- bash
+dig orders-db.internal
+dig payments.default.svc.cluster.local
+dig @10.96.0.10 payments.default.svc.cluster.local   # cluster DNS service IP
+cat /etc/resolv.conf</code></pre></li>
+<li><strong>Check CoreDNS:</strong>
+<pre><code>kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide
+kubectl -n kube-system logs -l k8s-app=kube-dns --tail=100
+kubectl -n kube-system get configmap coredns -o yaml</code></pre></li>
+<li><strong>Roll back the recent DNS change</strong> (ConfigMap, Route 53 or Cloud DNS record, resolver rule).</li>
+<li><strong>Scale CoreDNS</strong> if it is overloaded: <code>kubectl -n kube-system scale deploy coredns --replicas=6</code>.</li>
+</ol>
+
+<h4>Diagnose</h4>
+<ul>
+<li><strong>Config error:</strong> a Corefile typo (for example a <code>forward</code> block pointing at a wrong upstream) gives SERVFAIL for external names while internal ones still work.</li>
+<li><strong>Overload from ndots:</strong> Kubernetes pods default to <code>ndots:5</code>, so a name with fewer than 5 dots is first tried with every search domain (<code>api.stripe.com.default.svc.cluster.local</code>, and so on). One external lookup becomes several queries.</li>
+<li><strong>conntrack/UDP races:</strong> a known Linux kernel issue with parallel A and AAAA lookups can drop DNS packets. NodeLocal DNSCache reduces it.</li>
+<li><strong>External DNS:</strong> record deleted, a long TTL cached elsewhere after a change, or a provider outage.</li>
+</ul>
+<pre><code>dig +trace api.example.com
+dig api.example.com @8.8.8.8
+dig api.example.com @1.1.1.1
+aws route53 list-resource-record-sets --hosted-zone-id $ZONE | jq '.ResourceRecordSets[] | select(.Name=="api.example.com.")'
+gcloud dns record-sets list --zone=$ZONE --name=api.example.com.
+az network dns record-set a show -g $RG -z example.com -n api
+# Windows hosts
+Resolve-DnsName api.example.com ; ipconfig /displaydns</code></pre>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Likely cause</th><th>Check</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Everything fails right after a DNS change</td><td>Corefile, record or resolver rule change</td><td>Recent changes; <code>get configmap coredns</code></td><td>Roll back; review and stage DNS changes like code; validate the Corefile in CI or staging</td></tr>
+<tr><td>Intermittent timeouts under load, CoreDNS CPU high</td><td>Too few replicas, ndots amplification, no node cache</td><td>CoreDNS CPU, query rates</td><td>Scale CoreDNS (cluster-proportional autoscaler); NodeLocal DNSCache; <code>dnsConfig.options ndots: 2</code> where safe; trailing-dot FQDNs (<code>api.stripe.com.</code>) in hot paths</td></tr>
+<tr><td>Internal works, external names fail</td><td>Upstream forwarder wrong, or record/provider issue</td><td><code>dig @8.8.8.8</code>, <code>dig +trace</code></td><td>Fix forwarder; fix record; check provider status</td></tr>
+<tr><td>Old IP still returned after a change</td><td>Long TTL cached elsewhere</td><td>TTL on the record</td><td>Lower TTLs before planned migrations; moderate TTLs otherwise</td></tr>
+<tr><td>All lookups from some pods time out</td><td>Network policy or security group blocking UDP/TCP 53</td><td>Policies on the namespace</td><td>Allow DNS egress</td></tr>
+</tbody></table></div>
+<p><strong>Prevent:</strong> alerts on SERVFAIL rate, DNS p99 latency and CoreDNS restarts; synthetic DNS probes from inside each cluster and region; clients that cache resolutions sensibly and retry with jitter.</p>
+
+<div class="quiz" data-id="c79-ndots">
+  <p class="qq">Why does a pod looking up <code>api.stripe.com</code> generate several DNS queries by default in Kubernetes?</p>
+  <ol>
+    <li>Kubernetes queries every CoreDNS replica in parallel</li>
+    <li data-correct><code>ndots:5</code> makes the resolver try each search domain first, because the name has fewer than 5 dots</li>
+    <li>Stripe returns a CNAME chain that must be followed</li>
+  </ol>
+  <div class="why"><p>With <code>ndots:5</code>, a name with fewer dots is treated as relative and tried with each search suffix (<code>.default.svc.cluster.local</code>, <code>.svc.cluster.local</code>, ...) before the bare name, each with A and AAAA. Writing the name with a trailing dot, or lowering ndots, skips that. It's a common cause of CoreDNS overload.</p></div>
+</div>
+
+<details class="try"><summary>Lab: break the forwarder and watch only external names fail</summary>
+<pre><code>services:
+  dns:
+    image: coredns/coredns:1.11.3
+    command: ["-conf", "/Corefile"]
+    volumes: ["./Corefile:/Corefile:ro"]
+    ports: ["1053:53/udp"]
+  client:
+    image: nicolaka/netshoot
+    command: ["sleep", "infinity"]</code></pre>
+<pre><code>.:53 {
+    hosts {
+        10.0.0.5 orders-db.internal
+        fallthrough
+    }
+    forward . 1.1.1.1
+    log
+    errors
+}</code></pre>
+<ol>
+<li><code>docker compose exec client dig @dns orders-db.internal</code> and <code>dig @dns example.com</code>: both work.</li>
+<li>Change the forward line to <code>forward . 10.255.255.1</code>, restart <code>dns</code>: external lookups time out, internal hosts still resolve.</li>
+<li>Read the log output for the failing queries, then restore the config.</li>
+</ol>
+</details>
+
+<div class="scenario" data-id="c79-dns" data-title="Everything is failing and nobody deployed">
+  <div class="step" data-step="start">
+    <p><strong>14:12.</strong> Eleven services page at once. Error samples:</p>
+<pre><code>orders-api    getaddrinfo EAI_AGAIN orders-db.internal
+billing       java.net.UnknownHostException: payments.default.svc.cluster.local
+checkout      dial tcp: lookup api.stripe.com: i/o timeout</code></pre>
+    <p>Deploy log for app services: nothing since 11:30. What first?</p>
+    <button data-go="rollapps">Roll back the last deploy of each failing service</button>
+    <button data-go="dnstest">Run dig from a netshoot pod and check recent infra changes</button>
+    <button data-go="restartnodes">Drain and restart the worker nodes</button>
+  </div>
+  <div class="step" data-step="rollapps" data-end="bad"><p>Eleven unrelated rollbacks of code that didn't change, with no effect. All three errors are name resolution, which is a single shared dependency. When many services fail together with the same kind of error, look at what they share.</p></div>
+  <div class="step" data-step="restartnodes" data-end="bad"><p>Draining nodes reschedules every pod, including CoreDNS, during an outage. You add a capacity hit and a restart storm, and if the ConfigMap is broken, CoreDNS comes back broken.</p></div>
+  <div class="step" data-step="dnstest">
+<pre><code>$ dig payments.default.svc.cluster.local     ;; status: SERVFAIL
+$ dig @10.96.0.10 orders-db.internal          ;; status: SERVFAIL
+$ kubectl -n kube-system logs -l k8s-app=kube-dns --tail=3
+[ERROR] plugin/errors: 2 api.stripe.com. A: plugin/forward: no healthy proxies
+change log: 13:55 platform: CoreDNS ConfigMap - "tidy forward block"</code></pre>
+    <p>What now?</p>
+    <button data-go="rollbackcm">Roll back the ConfigMap change and restart CoreDNS</button>
+    <button data-go="hotfix">Edit the Corefile live to fix whatever looks wrong</button>
+    <button data-go="hardcode">Put the critical IPs into /etc/hosts on the app pods</button>
+  </div>
+  <div class="step" data-step="hotfix" data-end="meh"><p>It may work, but you're debugging a config by trial and error in production during a SEV1. A known-good previous version exists. Roll back first, then understand the diff calmly.</p></div>
+  <div class="step" data-step="hardcode" data-end="bad"><p>Pod IPs change on every reschedule and external IPs change without notice. You'd create dozens of stale hard-coded entries that break later in harder-to-diagnose ways, while DNS stays broken for everything you didn't patch.</p></div>
+  <div class="step" data-step="rollbackcm">
+    <p>Errors drop at 14:19, but checkout still sees occasional <code>i/o timeout</code> on external names. CoreDNS CPU is at 90%. Final move?</p>
+    <button data-go="scale">Scale CoreDNS to 6, plan NodeLocal DNSCache and ndots tuning, and add Corefile validation in CI</button>
+    <button data-go="done">Errors are mostly gone; close it</button>
+  </div>
+  <div class="step" data-step="scale" data-end="good"><p>Errors are at baseline by 14:23. The status page notes failures between 14:10 and 14:23. The follow-ups target both causes: config changes get reviewed and validated before rollout, and resolution capacity no longer depends on a handful of busy pods (NodeLocal DNSCache, ndots 2 where safe, autoscaled CoreDNS, SERVFAIL alerts).</p></div>
+  <div class="step" data-step="done" data-end="meh"><p>The rollback fixed the trigger, but CoreDNS at 90% CPU is the next incident waiting to happen. The residual timeouts are ndots amplification hitting an undersized deployment.</p></div>
+</div>
+
+<h3>Incident 2: Expired TLS certificate</h3>
+<p><strong>The setup (example).</strong> At 12:00 a.m. UTC on a Sunday, mobile apps fail with "Cannot connect securely". Browsers show <code>NET::ERR_CERT_DATE_INVALID</code> for <code>api.example.com</code>. Internal calls to <code>ledger.internal</code> fail with <code>x509: certificate has expired or is not yet valid</code>. Severity: <strong>SEV1</strong>: the public API is unreachable for every client that validates certificates.</p>
+
+<h4>What you see</h4>
+<pre><code>echo | openssl s_client -connect api.example.com:443 -servername api.example.com 2&gt;/dev/null \
+  | openssl x509 -noout -subject -issuer -dates
+# notAfter=Nov 29 00:00:00 2026 GMT
+curl -vI https://api.example.com 2&gt;&amp;1 | grep -iE 'expire|SSL'
+
+kubectl get certificate -A
+kubectl describe certificate api-tls -n prod
+kubectl get challenges -A</code></pre>
+<ul>
+<li>cert-manager: Certificate not Ready; the CertificateRequest failing with ACME challenge errors.</li>
+<li>Managed certs: AWS ACM shows <code>PENDING_VALIDATION</code> or renewal failed because the DNS validation CNAME was deleted.</li>
+</ul>
+
+<h4>First five minutes</h4>
+<ol>
+<li>Confirm <strong>which</strong> certificate expired and <strong>where</strong> it's served (LB, ingress, CDN, app).</li>
+<li>Take the fastest safe renewal path:
+  <ul>
+  <li>cert-manager: fix the challenge issue, then <code>cmctl renew api-tls -n prod</code>.</li>
+  <li>ACME directly: <code>certbot renew --force-renewal</code> (or acme.sh) and reload the server.</li>
+  <li>Managed: restore the validation record (ACM, Google-managed) or upload a manually issued cert.</li>
+  </ul></li>
+<li>Reload whatever holds the cert: <code>nginx -s reload</code>; ingress controllers pick up the Secret automatically; Java apps may need a restart.</li>
+<li>For internal mTLS, check the internal CA or issuer and the service mesh (Istio, Linkerd) identity certificates.</li>
+</ol>
+
+<h4>Diagnose</h4>
+<ul>
+<li>Why didn't renewal happen? An HTTP-01 challenge blocked by a new redirect or WAF rule; expired DNS-01 credentials; CA rate limits; a renewal cron disabled in a migration; a cert on an old LB nobody owned.</li>
+<li>Is the <strong>full chain</strong> served? A missing intermediate makes some clients fail even with a valid leaf:
+<pre><code>openssl s_client -connect api.example.com:443 -servername api.example.com -showcerts &lt;/dev/null</code></pre></li>
+<li>Mobile apps that <strong>pin</strong> a leaf or intermediate can turn a routine rotation into an outage.</li>
+<li>"Not yet valid" errors point to <strong>clock skew</strong>: check <code>chronyc tracking</code>, <code>timedatectl</code>.</li>
+</ul>
+
+<div class="tbl"><table><thead><tr><th>Root cause</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Automated renewal silently failing for weeks, no expiry alert</td><td>Renewal-failure alerts (<code>certmanager_certificate_ready_status</code>) plus expiry alerts from an external prober</td></tr>
+<tr><td>Manually managed cert tracked in someone's calendar</td><td>Automate everything (cert-manager, ACM, Google-managed certs, Caddy) and keep an inventory of all certs, internal included</td></tr>
+<tr><td>Validation DNS record deleted during cleanup</td><td>Tag validation records; include them in the inventory</td></tr>
+<tr><td>Intermediate or root changes, or pinning, breaking clients</td><td>Avoid leaf pinning; if you must pin, pin several keys with a rotation plan</td></tr>
+<tr><td>Clock skew making valid certs look invalid</td><td>Fix NTP; alert on clock offset</td></tr>
+</tbody></table></div>
+<pre><code># Prometheus alert (Blackbox exporter)
+- alert: TLSCertExpiringSoon
+  expr: probe_ssl_earliest_cert_expiry - time() &lt; 14 * 24 * 3600
+  for: 1h
+  labels: { severity: warning }</code></pre>
+<p>Alert at 30, 14 and 7 days. Certificate lifetimes are shrinking: CA/Browser Forum ballot SC-081 steps the maximum validity of public TLS certificates down to 47 days by 2029, so manual renewal won't scale.</p>
+
+<div class="quiz" data-id="c79-chain">
+  <p class="qq">Your leaf certificate is valid until next year, but some Android clients fail TLS while browsers work. Most likely?</p>
+  <ol>
+    <li>The certificate has expired on Android only</li>
+    <li data-correct>The server isn't sending the intermediate certificate, and those clients can't build the chain</li>
+    <li>DNS is returning a different IP to Android</li>
+  </ol>
+  <div class="why"><p>Desktop browsers often fill in a missing intermediate from cache or by fetching it; many other clients don't. <code>openssl s_client -showcerts</code> shows exactly what's served. Fix by serving the full chain.</p></div>
+</div>
+
+<details class="try"><summary>Lab: an expiring cert, checked and alerted</summary>
+<ol>
+<li>Create a one-day self-signed cert: <code>openssl req -x509 -newkey rsa:2048 -nodes -keyout certs/key.pem -out certs/cert.pem -days 1 -subj "/CN=localhost"</code></li>
+<li>Run <code>nginx:1.27</code> on 8443 with <code>ssl_certificate /etc/nginx/certs/cert.pem;</code></li>
+<li>Check expiry: <code>openssl s_client -connect localhost:8443 | openssl x509 -noout -dates</code></li>
+<li>Simulate expiry with <code>faketime '+2 days' curl -vk https://localhost:8443</code> or <code>openssl verify -attime</code>.</li>
+<li>Point the Blackbox exporter at it and write the expiry alert.</li>
+</ol>
+</details>
+
+<div class="scenario" data-id="c79-tls" data-title="Midnight Sunday: Cannot connect securely">
+  <div class="step" data-step="start">
+    <p><strong>00:04 UTC.</strong> Mobile error rate 100%. Your check:</p>
+<pre><code>$ echo | openssl s_client -connect api.example.com:443 -servername api.example.com 2&gt;/dev/null | openssl x509 -noout -dates
+notBefore=Aug 31 00:00:00 2026 GMT
+notAfter=Nov 29 00:00:00 2026 GMT
+$ aws acm describe-certificate --certificate-arn $ARN --query 'Certificate.RenewalSummary'
+{ "RenewalStatus": "FAILED", "DomainValidationOptions": [ { "ValidationStatus": "PENDING_VALIDATION" } ] }</code></pre>
+    <p>What do you do?</p>
+    <button data-go="newcert">Request a brand-new ACM certificate and wait for it</button>
+    <button data-go="cname">Find the missing validation CNAME in DNS, restore it, and post a status page update</button>
+    <button data-go="clock">Check the server clocks; it might be skew</button>
+  </div>
+  <div class="step" data-step="clock" data-end="meh"><p>Skew produces "not yet valid" or random failures across hosts. Here <code>notAfter</code> is clearly in the past and ACM says renewal failed. You spent minutes on a hypothesis the evidence already ruled out.</p></div>
+  <div class="step" data-step="newcert">
+    <p>The new certificate also needs DNS validation, so it sits in <code>PENDING_VALIDATION</code> for exactly the same reason. Fifteen minutes lost. Now what?</p>
+    <button data-go="cname">Restore the validation CNAME</button>
+  </div>
+  <div class="step" data-step="cname">
+    <p>DNS history: the <code>_a1b2c3.api.example.com</code> CNAME was removed in an October "stale records cleanup". You re-add it; ACM issues the renewal at 00:18. Clients are still failing at 00:19. Why might that be, and what do you do?</p>
+    <button data-go="attach">Confirm the LB listener uses the renewed cert, verify with openssl, then add expiry alerts and a cert inventory</button>
+    <button data-go="waitprop">Wait an hour for things to propagate</button>
+  </div>
+  <div class="step" data-step="waitprop" data-end="meh"><p>ACM renewals of an in-use cert apply automatically to attached load balancers, but caches, CDNs or a separate cert on another listener may still serve the old one. Waiting without checking can mean an extra hour of SEV1. Verify what's actually served.</p></div>
+  <div class="step" data-step="attach" data-end="good"><p><code>openssl</code> shows the new <code>notAfter</code> at 00:21, and clients recover. Postmortem actions: an external Blackbox probe alerting at 30/14/7 days, a renewal-failure alert (ACM renewal events), tagging validation records so cleanups skip them, and an inventory covering internal certs too. Renewal had been failing since October; any of those alerts would have fired weeks early.</p></div>
+</div>
+
+<h3>Incident 3: Disk full on servers and nodes</h3>
+<p><strong>The setup (example).</strong> At 4:45 a.m. the API error rate rises to 30%. Several Kubernetes nodes show <code>DiskPressure</code> and pods are being evicted. On one VM-based service, writes fail with <code>ENOSPC: no space left on device</code>. A debug log level was switched on yesterday and never switched off. Severity: <strong>SEV1</strong> if user-facing services fail, SEV2 if limited to non-critical nodes.</p>
+
+<h4>What you see</h4>
+<pre><code>df -h            # 100% on /var
+df -i            # inodes can run out too
+du -xh /var --max-depth=2 2&gt;/dev/null | sort -h | tail -20
+kubectl describe node ip-10-0-3-17 | grep -A5 Conditions
+kubectl get pods -A --field-selector=status.phase=Failed | grep Evicted | head
+lsof +L1 | sort -k7 -n | tail        # deleted but still-open files holding space
+# Windows: Get-PSDrive C ; TreeSize ; Get-ChildItem -Recurse | Sort Length</code></pre>
+
+<h4>First five minutes</h4>
+<ol>
+<li><strong>Free space safely:</strong>
+  <ul>
+  <li>Turn debug logging off. That stops the growth.</li>
+  <li><strong>Truncate, don't delete</strong>, huge active logs: <code>truncate -s 0 /var/log/app/app.log</code>. A deleted file that a process still holds open keeps using space until the handle closes.</li>
+  <li>Restart processes holding deleted files.</li>
+  <li>Clean container images: <code>crictl rmi --prune</code>, or <code>docker system prune -af</code> on non-critical hosts.</li>
+  <li>Clear known caches and temp directories.</li>
+  </ul></li>
+<li><strong>Cordon</strong> the worst nodes and let pods reschedule: <code>kubectl cordon &lt;node&gt;</code>.</li>
+<li><strong>Databases:</strong> never delete data files by hand. Add space.</li>
+</ol>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Likely cause</th><th>Check</th><th>Fix</th></tr></thead><tbody>
+<tr><td><code>df</code> full, inodes fine, logs largest in <code>du</code></td><td>Log spike (debug level, error loop), weak rotation</td><td><code>du -xh /var</code></td><td>Lower log level, truncate; container log limits (<code>containerLogMaxSize</code>, Docker <code>max-size</code>/<code>max-file</code>); ship logs off-node; debug only via auto-expiring flags</td></tr>
+<tr><td><code>du</code> total much smaller than <code>df</code> used</td><td>Deleted but open files</td><td><code>lsof +L1</code></td><td>Restart the holder; <code>copytruncate</code> in logrotate for apps that keep files open</td></tr>
+<tr><td><code>df -i</code> at 100%, space free</td><td>Millions of small files (sessions, cache shards)</td><td><code>df -i</code>, count files per dir</td><td>Clean them; change the storage design</td></tr>
+<tr><td>Node DiskPressure, images large</td><td>Image and layer buildup</td><td><code>crictl images</code></td><td>Prune; tighter kubelet image GC thresholds</td></tr>
+<tr><td>One pod filling the node</td><td>Large writes to <code>emptyDir</code> or the writable layer</td><td>Pod ephemeral usage</td><td><code>ephemeral-storage</code> requests and limits</td></tr>
+<tr><td>Steady growth in app dirs</td><td>Temp files or exports never cleaned</td><td><code>du</code> on app paths</td><td>Clean up or expand; separate volumes for logs and data so logs can't starve the database</td></tr>
+</tbody></table></div>
+<p><strong>Alerts:</strong> disk above 80% (warn) and 90% (page), inode usage, and a prediction alert: <code>predict_linear(node_filesystem_avail_bytes[6h], 4*3600) &lt; 0</code> (full within 4 hours).</p>
+
+<div class="quiz" data-id="c79-lsof">
+  <p class="qq">You <code>rm</code> a 40 GB log file but <code>df</code> still shows the disk at 100%. Why?</p>
+  <ol>
+    <li>The filesystem needs an fsck to reclaim space</li>
+    <li data-correct>A process still has the file open, so the blocks stay allocated until it closes the handle</li>
+    <li>Docker keeps a copy of every log file</li>
+  </ol>
+  <div class="why"><p>Deleting removes the name, not the data, while a file descriptor is open. <code>lsof +L1</code> lists such files. Restart the holder to reclaim space, and next time use <code>truncate -s 0</code>, which empties the file in place.</p></div>
+</div>
+
+<details class="try"><summary>Lab: deleted but open</summary>
+<pre><code>services:
+  app:
+    image: alpine:3.20
+    command: ["sh", "-c", "while true; do head -c 1M /dev/urandom | base64 &gt;&gt; /data/app.log; sleep 0.1; done"]
+    volumes: ["small:/data"]
+volumes:
+  small:
+    driver_opts: { type: tmpfs, device: tmpfs, o: "size=50m" }</code></pre>
+<ol>
+<li>Watch <code>docker compose exec app df -h /data</code> reach 100%; writes fail.</li>
+<li><code>rm /data/app.log</code> while the writer runs: <code>df</code> doesn't drop. Check <code>ls -l /proc/1/fd</code> or <code>lsof</code>.</li>
+<li>Restart the container: space returns. Then try <code>truncate -s 0</code> instead of <code>rm</code>.</li>
+</ol>
+</details>
+
+<div class="scenario" data-id="c79-disk" data-title="DiskPressure at 4:45 a.m.">
+  <div class="step" data-step="start">
+    <p><strong>04:47.</strong> API errors 30%. Six nodes report <code>DiskPressure</code>; 40 pods evicted. On node ip-10-0-3-17:</p>
+<pre><code>$ df -h /var
+/dev/nvme0n1p1  100G  100G  0  100% /var
+$ du -xh /var --max-depth=2 | sort -h | tail -3
+ 6.1G /var/lib/containerd
+ 82G  /var/log/pods
+ 89G  /var
+$ kubectl get cm api-config -o jsonpath='{.data.LOG_LEVEL}'
+debug</code></pre>
+    <p>First move?</p>
+    <button data-go="rmlogs">rm -rf /var/log/pods/* on each node</button>
+    <button data-go="debugoff">Set LOG_LEVEL back to info, then truncate the biggest active logs</button>
+    <button data-go="bigger">Resize the node volumes to 500 GB</button>
+  </div>
+  <div class="step" data-step="rmlogs" data-end="bad"><p>Removing files the container runtime and running pods still hold open frees little or nothing (<code>df</code> won't move), and wiping the pod log directory can confuse the kubelet's log handling. Meanwhile debug logging keeps writing at full speed.</p></div>
+  <div class="step" data-step="bigger" data-end="meh"><p>Resizing takes time and a filesystem grow on every node, and the debug logs keep growing. You've bought hours, not a fix. Stop the source first.</p></div>
+  <div class="step" data-step="debugoff">
+    <p>Growth stops. After truncating, <code>df</code> shows 71%, but <code>du</code> totals 52 GB. Pods are still being evicted on two nodes. Next?</p>
+    <button data-go="lsof">Run lsof +L1, restart the processes holding deleted files, and cordon the worst nodes</button>
+    <button data-go="prune">Run docker system prune -af on all nodes</button>
+  </div>
+  <div class="step" data-step="prune" data-end="meh"><p>It frees a few GB of images, but forcing a prune on every production node removes images that pods need on reschedule, slowing recovery. And it misses the gap: <code>df</code> versus <code>du</code> says space is held by deleted-but-open files.</p></div>
+  <div class="step" data-step="lsof" data-end="good"><p>An old log-shipper process was holding 19 GB of deleted files; restarting it frees the space. Errors return to normal at 04:58. Follow-ups: <code>containerLogMaxSize</code> limits, <code>ephemeral-storage</code> limits, debug logging only through flags that expire automatically, and a <code>predict_linear</code> alert that would have paged hours earlier.</p></div>
+</div>
+
+<h3>Incident 4: Network partition, load balancer misconfiguration and zone outage</h3>
+<p><strong>The setup (example).</strong> At 5:20 p.m. about a third of requests fail with 502/503. The cloud provider status page shows "increased packet loss in ap-south-1a". Your app runs in three zones, but the database primary is in 1a, the LB health check was recently changed to <code>/</code> (which returns 200 even when the DB is unreachable), and cross-zone load balancing is off. Severity: <strong>SEV1</strong>.</p>
+
+<pre class="mermaid">
+flowchart LR
+  LB["Load balancer, health check on /"] --> A["Zone a targets"]
+  LB --> B["Zone b targets"]
+  LB --> C["Zone c targets"]
+  A -.->|"packet loss"| DB[("DB primary in zone a")]
+  B -->|"timeouts"| DB
+  C -->|"timeouts"| DB
+  DB --> R[("Replica in zone b")]
+</pre>
+
+<h4>What you see</h4>
+<ul>
+<li>LB: 5xx from zone-a targets; <code>HealthyHostCount</code> unchanged because the check is too shallow.</li>
+<li>Apps in zones b and c time out connecting to the DB primary in zone a.</li>
+<li>Some instances reach the DB and others don't: a partial partition.</li>
+</ul>
+<pre><code># From instances in each zone
+mtr -rwc 50 db-primary.internal
+nc -vz db-primary.internal 5432
+aws elbv2 describe-target-health --target-group-arn $TG
+gcloud compute backend-services get-health web-backend --global
+az network lb show -g $RG -n web-lb --query "probes"</code></pre>
+
+<h4>First five minutes</h4>
+<ol>
+<li><strong>Evacuate the bad zone:</strong> remove zone-a targets from the LB or apply a zonal shift (AWS ARC zonal shift, scale zone-a node groups to 0, or mark the zone unhealthy in your traffic manager).</li>
+<li><strong>Database:</strong> if the primary is in the impaired zone and replicas elsewhere are healthy, follow the failover runbook. Beware split brain: the old primary must be <strong>fenced</strong> (prevented from accepting writes) before a new one is promoted.</li>
+<li><strong>Make the LB health check meaningful</strong>: a readiness endpoint that cheaply checks critical dependencies. Not so deep that one slow dependency fails every target at once.</li>
+<li><strong>Pause autoscaling</strong> actions that might add capacity in zone a.</li>
+</ol>
+
+<h4>Diagnose</h4>
+<p>Is it the provider (status page, other customers, your per-zone metrics) or your own config (a recent LB, network or security-group change)? LB misconfigurations to check:</p>
+<pre><code>aws elbv2 describe-target-groups --target-group-arns $TG | jq '.TargetGroups[0].HealthCheckPath'
+aws elbv2 describe-load-balancer-attributes --load-balancer-arn $LB
+kubectl describe ingress api -n prod
+kubectl get endpoints api -n prod -o wide</code></pre>
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Likely cause</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Errors concentrated in one zone, provider reports an issue</td><td>Zone impairment plus single-zone dependencies (DB primary, NAT gateway, cache)</td><td>Evacuate zone, fail over with fencing; long-term every tier in at least two zones with tested failover</td></tr>
+<tr><td>Broken targets still "healthy"</td><td>Shallow health check</td><td>Readiness reflects ability to serve; liveness doesn't depend on other services</td></tr>
+<tr><td>Errors right after a change</td><td>LB, security group or route change</td><td>Roll back the LB config</td></tr>
+<tr><td>Sporadic 502s on idle connections</td><td>App keep-alive timeout shorter than LB idle timeout</td><td>App keep-alive greater than LB idle timeout</td></tr>
+<tr><td>Uneven load, some targets overloaded</td><td>Cross-zone LB off with uneven target counts; sticky sessions</td><td>Enable cross-zone temporarily; balance targets</td></tr>
+<tr><td>All targets unhealthy at once</td><td>Wrong target port or health check path, security group blocking checks, TLS mismatch between LB and target</td><td>Check targets' health, ports and TLS</td></tr>
+<tr><td>etcd, ZooKeeper or Kafka KRaft errors on one side</td><td>Minority side of a partition lost quorum</td><td>Expected behaviour; restore connectivity</td></tr>
+</tbody></table></div>
+<p><strong>Fix for good:</strong> practise zone evacuation in game days; <strong>static stability</strong>, meaning capacity pre-provisioned in the remaining zones so evacuation doesn't depend on scaling during an incident; per-zone dashboards and alerts; synthetic cross-zone connectivity probes.</p>
+
+<div class="quiz" data-id="c79-health">
+  <p class="qq">The LB health check hits <code>/</code>, which returns 200 even when the DB is unreachable. What's the right replacement?</p>
+  <ol>
+    <li>A health check that runs a full end-to-end order through every dependency</li>
+    <li data-correct>A readiness endpoint that cheaply checks the critical dependencies this instance needs to serve</li>
+    <li>Remove health checks and rely on autoscaling</li>
+  </ol>
+  <div class="why"><p>Too shallow keeps broken targets in rotation. Too deep means one slow non-critical dependency marks <em>every</em> target unhealthy and the LB has nowhere to send traffic. A cheap readiness check on critical dependencies is the balance. Liveness checks should not depend on other services at all, or a DB blip restarts your whole fleet.</p></div>
+</div>
+
+<div class="scenario" data-id="c79-zone" data-title="One third of requests failing">
+  <div class="step" data-step="start">
+    <p><strong>17:22.</strong> 5xx rate 33%. Provider status: "increased packet loss in ap-south-1a".</p>
+<pre><code>5xx by zone:   1a: 71%   1b: 14%   1c: 15%
+HealthyHostCount: 18/18
+[1b app] FATAL: connection to db-primary.internal:5432 timed out
+$ mtr -rwc 50 db-primary.internal   (from 1b)   Loss% 38.0</code></pre>
+    <p>The DB primary is in 1a, with a healthy replica in 1b. First?</p>
+    <button data-go="waitprov">Wait for the provider to fix the zone</button>
+    <button data-go="evac">Evacuate zone 1a from the LB (zonal shift) and pause autoscaling into 1a</button>
+    <button data-go="promote">Promote the 1b replica immediately</button>
+  </div>
+  <div class="step" data-step="waitprov" data-end="bad"><p>Provider zone impairments can last hours. Your multi-zone design exists so you don't have to wait. A third of your users keep failing until someone else decides to fix things.</p></div>
+  <div class="step" data-step="promote">
+    <p>You promote the replica, but the old primary in 1a is still reachable by the 1a app instances, which keep writing to it. Two primaries now accept writes. What do you do?</p>
+    <button data-go="fence">Fence the old primary (stop it or block port 5432) and evacuate 1a now</button>
+  </div>
+  <div class="step" data-step="fence" data-end="meh"><p>You recover, but split brain lasted several minutes: some orders were written to the old primary and now need reconciling by hand. The runbook order matters: evacuate the zone, fence the old primary, then promote.</p></div>
+  <div class="step" data-step="evac">
+    <p>1a targets are out of rotation. 5xx drops to 14%, entirely DB timeouts from 1b and 1c. Next?</p>
+    <button data-go="failover">Run the DB failover runbook: fence the 1a primary, promote the 1b replica, repoint the DNS name</button>
+    <button data-go="restartapps">Restart the app pods in 1b and 1c</button>
+  </div>
+  <div class="step" data-step="restartapps" data-end="bad"><p>The apps are fine. The database primary sits behind 38% packet loss. Restarting them adds cold-start load and connection storms without changing the network.</p></div>
+  <div class="step" data-step="failover">
+    <p>The primary is fenced and 1b promoted at 17:33; 5xx back to baseline at 17:35. Which follow-up matters most?</p>
+    <button data-go="ready">Revert the health check to /ready, keep pre-provisioned capacity in each zone, add per-zone alerts and a zonal-evacuation game day</button>
+    <button data-go="crosszone">Turn on cross-zone load balancing and call it done</button>
+  </div>
+  <div class="step" data-step="ready" data-end="good"><p>The shallow health check hid broken targets, so LB health never reflected reality. Static stability means the next evacuation doesn't depend on scaling mid-incident. Per-zone alerts would have localised this in a minute. Status page: "We've shifted traffic away from the affected zone and failed over the database."</p></div>
+  <div class="step" data-step="crosszone" data-end="meh"><p>Cross-zone balancing helps when target counts are uneven, but it wasn't the root cause. The shallow health check and the single-zone primary without practised failover were. Without fixing those, the next zone blip repeats this incident.</p></div>
+</div>
+
+<h3>Incident 5: Autoscaling not scaling</h3>
+<p><strong>The setup (example).</strong> At 8:00 p.m. a marketing push doubles traffic. CPU on the API pods is at 95% for 15 minutes and p99 is 4 s, but the replica count stays at 10. The HPA shows <code>&lt;unknown&gt;/70%</code> for CPU. Severity: <strong>SEV2</strong> (degraded), SEV1 if requests fail broadly.</p>
+
+<h4>What you see</h4>
+<pre><code>kubectl get hpa api -n prod
+kubectl describe hpa api -n prod     # events: FailedGetResourceMetric / unable to fetch metrics
+kubectl top pods -n prod             # error: Metrics API not available
+kubectl get pods -n prod | grep Pending
+kubectl describe pod &lt;pending-pod&gt;   # 0/12 nodes available: insufficient cpu
+kubectl -n kube-system logs deploy/cluster-autoscaler | tail -50   # or Karpenter controller logs
+aws autoscaling describe-scaling-activities --auto-scaling-group-name api-asg
+# InsufficientInstanceCapacity, launch template errors, or:
+# "You have requested more vCPU capacity than your current vCPU limit"</code></pre>
+
+<h4>First five minutes</h4>
+<ol>
+<li><strong>Scale by hand now.</strong> <code>kubectl scale</code> works but the HPA may fight you and scale back, so raise its floor instead:
+<pre><code>kubectl patch hpa api -n prod -p '{"spec":{"minReplicas":25}}'</code></pre></li>
+<li>If pods are <code>Pending</code>, add nodes: scale the node group manually, or pick another instance type or zone.</li>
+<li>Shed load or enable degraded mode for expensive endpoints.</li>
+</ol>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Likely cause</th><th>Fix</th></tr></thead><tbody>
+<tr><td>HPA shows <code>&lt;unknown&gt;</code></td><td>metrics-server down, Prometheus adapter misconfigured, custom metric renamed; or pods with no CPU requests (utilisation can't be computed)</td><td>Fix the metrics pipeline; set requests on every container; alert on unknown metrics</td></tr>
+<tr><td>Replicas = maxReplicas</td><td>HPA max reached</td><td>Raise max; alert when HPA sits at max</td></tr>
+<tr><td>Pods Pending, "insufficient cpu"</td><td>Node autoscaler failing: IAM, instance type unavailable, quota, subnet IP exhaustion</td><td>Fix or diversify instance types and zones; quota reviews before big events</td></tr>
+<tr><td>More pods, latency no better or worse</td><td>Scaling on the wrong signal (bottleneck is DB connections or an external API)</td><td>Scale on a load-linked metric (RPS per pod, queue lag via KEDA); fix the real bottleneck</td></tr>
+<tr><td>Scaling happens but too late</td><td>Slow startup (big images, JVM warm-up, cache priming), slow scale-up policies or stabilisation</td><td>Smaller images, readiness that reflects warm-up, tuned scale-up policy, pre-warmed capacity for planned events</td></tr>
+</tbody></table></div>
+<p><strong>Prevent:</strong> dashboards of desired vs current replicas; load-test the autoscaling path itself, not just the app; pre-scale for known events with scheduled <code>minReplicas</code> bumps.</p>
+
+<div class="quiz" data-id="c79-hpa">
+  <p class="qq">The HPA shows <code>&lt;unknown&gt;/70%</code>. metrics-server is running fine. What else commonly causes this?</p>
+  <ol>
+    <li>maxReplicas has been reached</li>
+    <li data-correct>The containers have no CPU requests, so utilisation as a percentage can't be computed</li>
+    <li>The cluster autoscaler is out of quota</li>
+  </ol>
+  <div class="why"><p>CPU utilisation is usage divided by request. With no request there's no denominator and the HPA reports unknown and does nothing. Hitting max shows a real value at the ceiling; quota problems show up as Pending pods, not as unknown metrics.</p></div>
+</div>
+
+<div class="widget" data-widget="queueing" data-title="Why 95% CPU means 4 s p99" data-rate="180" data-svc="50" data-workers="10"><p>Ten replicas, traffic doubled. Push utilisation from 70% toward 95% and watch latency climb steeply near the end. Then add workers (replicas) and see how much headroom you need to bring p99 back down.</p></div>
+
+<div class="scenario" data-id="c79-hpa-drill" data-title="Traffic doubled, replicas didn't">
+  <div class="step" data-step="start">
+    <p><strong>20:09.</strong> Marketing push live. API p99 4 s, CPU 95%.</p>
+<pre><code>$ kubectl get hpa api -n prod
+NAME  REFERENCE       TARGETS          MINPODS  MAXPODS  REPLICAS
+api   Deployment/api  &lt;unknown&gt;/70%    10       40       10
+$ kubectl -n kube-system get pods | grep metrics-server
+metrics-server-6d4c8b7f9-x2k1p   0/1   CrashLoopBackOff   14   48m</code></pre>
+    <p>First move?</p>
+    <button data-go="fixms">Debug metrics-server's crash loop first; the HPA will then do its job</button>
+    <button data-go="minrep">Patch the HPA minReplicas to 25 now, then look at metrics-server</button>
+    <button data-go="scaledeploy">kubectl scale deploy api --replicas=25</button>
+  </div>
+  <div class="step" data-step="fixms" data-end="meh"><p>That's the root cause, but debugging a crash loop (it started after a node upgrade) can take 20 minutes while users wait at 4 s p99. Mitigate by hand first, then fix.</p></div>
+  <div class="step" data-step="scaledeploy">
+    <p>Replicas go to 25... then the HPA controller, once metrics briefly return, scales back toward its own target. Replica count bounces. What instead?</p>
+    <button data-go="minrep">Raise the HPA's minReplicas to 25 so it can't scale below</button>
+  </div>
+  <div class="step" data-step="minrep">
+    <p>The HPA wants 25, but 9 pods are <code>Pending</code>: <code>0/12 nodes available: insufficient cpu</code>. Cluster autoscaler log: <code>InsufficientInstanceCapacity for m6i.2xlarge in ap-south-1b</code>. Next?</p>
+    <button data-go="diversify">Add m6a/m7i instance types and other zones to the node group, scale it manually</button>
+    <button data-go="maxup">Raise HPA maxReplicas to 100</button>
+  </div>
+  <div class="step" data-step="maxup" data-end="bad"><p>The HPA isn't the limit any more. The pods can't be scheduled because there are no nodes. More desired replicas just means more Pending pods.</p></div>
+  <div class="step" data-step="diversify" data-end="good"><p>New nodes join in about 3 minutes, all 25 pods are Ready by 20:16 and p99 is normal by 20:21. Follow-ups: fix metrics-server (crash-looping since the node upgrade), alert on HPA metrics unknown and HPA at max, multiple instance types and zones in node pools, and scheduled pre-scaling before planned marketing pushes.</p></div>
+</div>
+
+<h3>Which layer broke?</h3>
+<div class="sort" data-id="c79-sort" data-title="Name the infrastructure failure" data-bins="DNS|TLS|Disk|Network/LB|Autoscaling">
+  <p>Match each error or signal to the layer it points at.</p>
+  <ul>
+    <li data-bin="DNS"><code>getaddrinfo EAI_AGAIN orders-db.internal</code><span class="note">Name resolution temporarily failed.</span></li>
+    <li data-bin="TLS"><code>x509: certificate has expired or is not yet valid</code><span class="note">Expired cert, or clock skew if it says not yet valid.</span></li>
+    <li data-bin="Disk"><code>ENOSPC: no space left on device</code><span class="note">The filesystem is full (check inodes too).</span></li>
+    <li data-bin="Network/LB">Sporadic 502s only on idle keep-alive connections<span class="note">App keep-alive shorter than LB idle timeout.</span></li>
+    <li data-bin="Autoscaling">HPA <code>&lt;unknown&gt;/70%</code><span class="note">Metrics pipeline broken or no CPU requests.</span></li>
+    <li data-bin="Network/LB">5xx 71% in one zone, <code>HealthyHostCount</code> unchanged<span class="note">Zone impairment hidden by a shallow health check.</span></li>
+    <li data-bin="Disk"><code>du</code> totals far less than <code>df</code> used<span class="note">Deleted-but-open files.</span></li>
+    <li data-bin="DNS"><code>coredns_dns_responses_total{rcode="SERVFAIL"}</code> spike<span class="note">CoreDNS can't answer, often from a bad forwarder config.</span></li>
+  </ul>
+</div>
+
+<div class="order" data-id="c79-zoneorder" data-title="Zone evacuation runbook">
+  <p>Put the zone-outage response in order.</p>
+  <ol>
+    <li>Confirm errors are concentrated in one zone (per-zone 5xx, provider status)</li>
+    <li>Shift traffic away from the zone and pause autoscaling into it</li>
+    <li>Fence the old database primary in the impaired zone</li>
+    <li>Promote a replica in a healthy zone and repoint clients</li>
+    <li>Fix the health check so it reflects ability to serve</li>
+    <li>Return traffic to the zone once the provider recovers</li>
+  </ol>
+  <div class="why"><p>Localise first, then stop sending users into the bad zone. Fencing comes before promotion, so two primaries never take writes at once (split brain). The health-check fix prevents a repeat, and you only bring the zone back after the provider confirms recovery.</p></div>
+</div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><p>Treat DNS, load balancer and certificate configuration as code: reviewed, staged and quick to roll back. Certificate expiry is completely preventable with automation, an inventory and alerts weeks ahead. Design every critical tier to survive the loss of a zone, with capacity already in place (static stability) and health checks that tell the truth. Autoscaling fails silently, so alert on unknown metrics and maxed-out limits, and make sure everyone on call knows how to scale by hand.</p></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Many unrelated services fail at once</div><div>Suspect shared infrastructure: DNS, certs, network, disks, the provider.</div></div>
+  <div class="fc"><div>ndots:5</div><div>Short external names are tried with every search domain first, multiplying DNS load. Use trailing dots, ndots 2, NodeLocal DNSCache.</div></div>
+  <div class="fc"><div>Cert expiry alerts</div><div>External prober (<code>probe_ssl_earliest_cert_expiry</code>) at 30/14/7 days, plus renewal-failure alerts.</div></div>
+  <div class="fc"><div>Truncate, don't delete</div><div><code>truncate -s 0</code> frees space at once; <code>rm</code> on an open file frees nothing until the holder restarts.</div></div>
+  <div class="fc"><div>Disk prediction alert</div><div><code>predict_linear(node_filesystem_avail_bytes[6h], 4*3600) &lt; 0</code></div></div>
+  <div class="fc"><div>Health check depth</div><div>Readiness checks critical dependencies cheaply; liveness checks none. Too shallow hides failures, too deep fails everything.</div></div>
+  <div class="fc"><div>Static stability</div><div>Pre-provision capacity in other zones so evacuation doesn't depend on scaling mid-incident.</div></div>
+  <div class="fc"><div>HPA won't scale</div><div>Raise <code>minReplicas</code> by hand; then check unknown metrics, missing requests, max reached, Pending pods.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Many services start failing at once with name-resolution errors. How do you handle it?</summary><div class="a">
+<p>Many unrelated services failing together points to a shared dependency, here DNS. Test from inside a pod with <code>dig</code> against the cluster DNS IP and check <code>/etc/resolv.conf</code>. Look at CoreDNS pods, logs and the ConfigMap, and at the change log. If there's a recent DNS change, roll it back. If CoreDNS is overloaded, scale it. If only external names fail, compare with public resolvers to separate forwarder config from record or provider problems. Long-term: DNS changes reviewed and validated like code, NodeLocal DNSCache, sensible ndots, autoscaled CoreDNS, SERVFAIL and latency alerts, and synthetic probes per cluster.</p>
+</div></details>
+<details class="q"><summary>How do you make sure a TLS certificate never expires in production again?</summary><div class="a">
+<p>Automate issuance and renewal everywhere (cert-manager, ACM, Google-managed, Caddy), and keep an inventory of every certificate, internal and mTLS ones included, so none sits on an unowned load balancer. Monitor from outside with an expiry alert at 30, 14 and 7 days, and alert on renewal failures, which are the real early warning. Protect validation records from DNS cleanups. Avoid leaf pinning in mobile apps. Serve the full chain and keep NTP healthy. With lifetimes heading toward 47 days, any manual step will eventually fail.</p>
+</div></details>
+<details class="q"><summary>One availability zone is degraded and a third of requests fail. Walk me through it.</summary><div class="a">
+<p>Confirm with per-zone metrics and the provider status page. Evacuate the zone (zonal shift or remove its targets) and pause autoscaling into it. If a single-zone dependency like the DB primary lives there, fail over: fence the old primary first, then promote, to avoid split brain. Fix health checks that kept broken targets "healthy". Afterwards: every tier in at least two zones with practised failover, static stability, readiness vs liveness done right, app keep-alive above LB idle timeout, per-zone alerts and evacuation game days.</p>
+</div></details>
+<details class="q"><summary>Traffic doubles but the HPA doesn't scale. What could be wrong?</summary><div class="a">
+<p>Mitigate first by raising <code>minReplicas</code> (a plain <code>kubectl scale</code> gets overridden by the HPA). Then work down the chain: metrics unknown (metrics-server or adapter broken, or no resource requests); HPA at max; pods Pending because the node autoscaler can't add nodes (quota, instance capacity, IAM, subnet IPs); scaling on the wrong signal when the bottleneck is elsewhere; or slow startup so capacity arrives too late. Long-term: alerts on unknown metrics and at-max, load-linked scaling metrics, diverse instance types and zones, faster startup, and pre-scaling for known events.</p>
+</div></details>
+</section>

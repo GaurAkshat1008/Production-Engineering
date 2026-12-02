@@ -1,0 +1,1073 @@
+<div class="callout key"><span class="lbl">In this phase</span><p>You will be able to trace a request through HTTP, an outbox, Kafka and a long-running saga with OpenTelemetry, define SLIs and SLOs with error budgets and burn-rate alerts, and design alerting and on-call that pages only for what matters.</p></div>
+
+<div class="part-label">Chapter 55 · Distributed Tracing: OpenTelemetry, Jaeger, Queues, Outbox and Sagas</div>
+<section id="tracing" data-toc="Distributed tracing"><h2>Distributed tracing</h2>
+
+<h3>The idea</h3>
+<p>A distributed trace records the journey of one request, or one unit of work, through every service, database, cache and queue it touches. Each step is a <strong>span</strong> with a start time, duration, attributes and status. Spans form a tree linked by a shared <strong>trace ID</strong>.</p>
+<p>Traces answer questions metrics and logs struggle with: "Which of the 12 hops made this checkout slow?", "Which downstream call failed first?", "Did this order event ever reach invoicing?"</p>
+<p><strong>OpenTelemetry</strong> is the standard for creating and propagating traces; Jaeger, Grafana Tempo, Zipkin and commercial APMs store and display them. The hard parts are carrying context across <strong>asynchronous boundaries</strong> (message queues, transactional outboxes, long-running sagas) and deciding what to keep through <strong>sampling</strong>.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A parcel gets a tracking number, and every depot scans it: "received Mumbai 09:12", "left Mumbai 11:40", "arrived Pune hub 16:05", "out for delivery". If it's late, the scan history shows exactly where it waited. The trace ID is the tracking number and spans are the scans. Even the night the parcel sat in a warehouse shows up, as long as every depot reads the label and scans it.</p></div>
+
+<h3>How the parts connect</h3>
+<p>One trace ID flowing through an API, an outbox, a relay, Kafka, a consumer and a saga:</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Client
+  participant API as Orders API
+  participant DB as Orders DB (outbox)
+  participant R as Outbox relay
+  participant K as Kafka
+  participant I as Invoicing consumer
+  participant S as Saga orchestrator
+  C->>API: POST /orders (traceparent T1)
+  API->>DB: INSERT order + outbox row with T1
+  R->>DB: read outbox row
+  R->>K: publish, header traceparent T1
+  K->>I: consume, child span in trace T1
+  I->>S: signal step done (T1)
+  Note over S: workflow spans tagged saga.id, linked across hours
+</pre>
+
+<h3>Spans and traces</h3>
+<div class="tbl"><table><thead><tr><th>Field</th><th>What it holds</th></tr></thead><tbody>
+<tr><td>IDs</td><td><code>trace_id</code> (shared by the whole trace), <code>span_id</code>, <code>parent_span_id</code></td></tr>
+<tr><td>Name</td><td><code>POST /v1/orders</code>, <code>SELECT orders</code>, <code>orders.events publish</code></td></tr>
+<tr><td>Timestamps</td><td>Start and end</td></tr>
+<tr><td>Kind</td><td><code>SERVER</code>, <code>CLIENT</code>, <code>PRODUCER</code>, <code>CONSUMER</code>, <code>INTERNAL</code></td></tr>
+<tr><td>Attributes</td><td>Key-values: <code>http.request.method</code>, <code>http.route</code>, <code>db.system</code>, <code>messaging.system</code>, <code>tenant.tier</code></td></tr>
+<tr><td>Events</td><td>Timestamped notes inside a span: exception details, "cache miss"</td></tr>
+<tr><td>Status</td><td>OK or ERROR</td></tr>
+<tr><td>Links</td><td>References to spans in <em>other</em> traces; key for batches and async work</td></tr>
+</tbody></table></div>
+
+<h3>Context propagation</h3>
+<p>For a trace to cross services, each hop must pass the context along.</p>
+<ul>
+<li><strong>W3C Trace Context</strong> (a W3C Recommendation): the <code>traceparent</code> header, <code>00-&lt;trace-id&gt;-&lt;parent-span-id&gt;-&lt;flags&gt;</code>, plus an optional <code>tracestate</code>.</li>
+<li><strong>W3C Baggage</strong> carries extra key-values (say, tenant tier) across hops. Keep it small and never put secrets in it.</li>
+<li>OTel SDKs inject and extract context automatically for instrumented HTTP and gRPC clients and servers.</li>
+<li>For messaging, put <code>traceparent</code> in message headers or attributes: Kafka headers, AMQP headers, SQS message attributes, Pub/Sub attributes. Many OTel instrumentations do this for popular clients.</li>
+<li>Older formats you will meet: Zipkin <strong>B3</strong>, Jaeger <code>uber-trace-id</code>, AWS X-Ray <code>X-Amzn-Trace-Id</code>. OTel propagators can handle several at once.</li>
+</ul>
+<pre><code>traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+             ver trace-id (32 hex)                 parent span (16)  flags (01 = sampled)</code></pre>
+
+<div class="quiz" data-id="tr-prop">
+  <p class="qq">Every trace in your backend starts at the orders service, never at the API gateway in front of it. The most likely cause?</p>
+  <ol>
+    <li>Head-based sampling is set too low at the gateway</li>
+    <li data-correct>The gateway doesn't forward <code>traceparent</code>, or it starts a new trace ID</li>
+    <li>The orders service uses a different trace backend</li>
+    <li>The clocks on the gateway and the service differ</li>
+  </ol>
+  <div class="why"><p>Low sampling would drop whole traces, not cut every one at the same hop. Clock skew distorts timings but doesn't break the parent link. A hop that strips or regenerates the header is the classic break; fix the gateway config and add a CI test that sends a known traceparent and asserts it arrives downstream.</p></div>
+</div>
+
+<h3>Instrumentation: automatic and manual</h3>
+<ul>
+<li><strong>Auto-instrumentation</strong>: OTel agents and libraries for HTTP servers and clients, gRPC, DB drivers, Redis, Kafka, AWS SDKs. Java and .NET agents, Node.js and Python packages, Go through library wrappers (and eBPF-based projects).</li>
+<li><strong>Manual spans</strong> for important business operations ("price cart", "match invoice to PO") and attributes that help debugging (tenant tier, cart size bucket, feature flags).</li>
+<li><strong>Semantic conventions</strong> standardise attribute names so tools can build service maps and RED metrics from spans.</li>
+</ul>
+
+<h3>Sampling</h3>
+<div class="tbl"><table><thead><tr><th>Strategy</th><th>How</th><th>Pros</th><th>Cons</th></tr></thead><tbody>
+<tr><td>Head-based</td><td>Decide at the start (e.g. keep 5%); the sampled flag propagates so all services agree</td><td>Simple, cheap</td><td>May drop the rare error traces you need</td></tr>
+<tr><td>Tail-based</td><td>Buffer all spans in the Collector; decide after the trace completes: keep errors, slow traces, a % of the rest</td><td>Keeps the interesting traces</td><td>Needs memory, and all spans of a trace must reach the same Collector (load-balancing exporter keyed by trace ID)</td></tr>
+<tr><td>Rate-limited / adaptive</td><td>Keep N traces/s per service or route (Jaeger adaptive sampling)</td><td>Bounded cost, fair coverage of quiet routes</td><td>Rate per route can still miss rare errors</td></tr>
+<tr><td>Always sample</td><td>Errors, high-value tenants during an investigation, synthetic checks</td><td>Guarantees the traces that matter</td><td>Must be combined with one of the above</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="tr-sample">
+  <p class="qq">You run 1% head-based sampling. Errors affect 0.05% of requests. During an incident, what will you probably find in the trace backend?</p>
+  <ol>
+    <li>About 1% of the failing requests, which is plenty</li>
+    <li>All failing requests, because errors are always sampled</li>
+    <li data-correct>Very few or no traces of the failing requests, because the keep decision was made before anyone knew they would fail</li>
+    <li>Only the root span of each failing request</li>
+  </ol>
+  <div class="why"><p>Head sampling decides at the root, blind to the outcome, so you keep 1% of an already rare event: at modest traffic, effectively none. Errors are only "always sampled" with tail-based sampling or explicit rules. Fix: tail sampling that keeps all errors and slow traces, and compute span metrics before sampling.</p></div>
+</div>
+
+<h3>Span metrics and service graphs</h3>
+<p>Backends (Tempo metrics generator, Jaeger SPM, OTel Collector <code>spanmetrics</code> and <code>servicegraph</code> connectors, APM vendors) derive RED metrics and dependency graphs from spans. This works even when traces are sampled, as long as the metrics are generated <strong>before</strong> sampling.</p>
+
+<h3>Tracing across asynchronous boundaries</h3>
+<p>This is where most real systems lose visibility.</p>
+<h4>1. Message queues and streams</h4>
+<ul>
+<li>The producer creates a <code>PRODUCER</code> span and injects context into the message headers.</li>
+<li>The consumer extracts it and creates a <code>CONSUMER</code> (processing) span.</li>
+<li><strong>Parent or link?</strong> Processing one message: the processing span can be a child of, or linked to, the producer span. Processing a batch from many traces: one processing span with a <strong>link</strong> to each message's producer span, because a span can't have many parents.</li>
+<li>Long queue delays make traces look stretched. That is useful information: it's queue wait time. Record lag attributes or compute queue time from message timestamps.</li>
+</ul>
+<h4>2. Transactional outbox</h4>
+<ul>
+<li>The API's transaction writes the outbox row <em>including the current <code>traceparent</code></em> (and optionally baggage) in a column.</li>
+<li>The relay (polling or Debezium) reads the row and publishes with that <code>traceparent</code> in the headers, creating a producer span that is a child of, or linked to, the original request span.</li>
+<li>Debezium's outbox event router can copy a span context stored in the outbox table into Kafka headers (configurable column, OTel or OpenTracing).</li>
+<li>Result: one trace from the HTTP request, through the delayed publish, to the consumers.</li>
+</ul>
+<h4>3. Sagas and long-running workflows</h4>
+<ul>
+<li>A saga can run for minutes or days. One trace open for days is impractical: UIs and storage assume short traces, and long ones become huge.</li>
+<li><strong>Per-step traces linked together</strong>: each step is its own trace with span links back to the triggering step, plus a correlation attribute <code>saga.id</code> or <code>workflow.id</code> on every span, so one query returns the whole saga.</li>
+<li><strong>Workflow engine integrations</strong>: Temporal's OTel interceptors create spans for workflow and activity executions and carry context through workflow history; Step Functions integrates with X-Ray; Camunda and others have similar hooks.</li>
+<li><strong>Process view</strong>: for "which step is stuck", the saga's state store is the source of truth. Traces explain the technical detail of each step.</li>
+</ul>
+<h4>4. Scheduled jobs and batch</h4>
+<p>Start a new trace per run (root span <code>billing-run 2026-11</code>), with child spans per batch, not per row. Link to the scheduler trigger if relevant.</p>
+<h4>5. Caches and fan-out</h4>
+<p>In very hot paths, record cache hits and misses as span attributes or events rather than separate spans, to control volume.</p>
+
+<div class="quiz" data-id="tr-link">
+  <p class="qq">A search-indexer consumes 500 Kafka messages from 500 different requests and bulk-indexes them in one call. How should you model its span?</p>
+  <ol>
+    <li>Make it a child of the first message's producer span</li>
+    <li data-correct>One CONSUMER span for the batch with 500 span links, one per message's producer context</li>
+    <li>500 child spans, one under each producer, each covering the whole bulk call</li>
+    <li>Don't trace batch consumers at all</li>
+  </ol>
+  <div class="why"><p>A span has exactly one parent. Picking the first message misattributes the work to one request and hides the other 499. Duplicating the bulk call 500 times multiplies volume and misreports latency. Links express "this work was caused by these spans" without lying about the tree.</p></div>
+</div>
+
+<div class="order" data-id="tr-outbox" data-title="Keeping one trace through the outbox">
+  <p>Put the steps in order so a single trace runs from the HTTP request to the invoicing consumer.</p>
+  <ol>
+    <li>API extracts the incoming <code>traceparent</code> and starts a SERVER span</li>
+    <li>In one DB transaction, insert the order and an outbox row with the injected trace context</li>
+    <li>The relay reads the outbox row and extracts the stored context</li>
+    <li>The relay starts a PRODUCER span and injects <code>traceparent</code> into the Kafka headers</li>
+    <li>The consumer extracts the headers and starts a CONSUMER span in the same trace</li>
+    <li>The consumer signals the saga, which tags spans with <code>workflow.id</code></li>
+  </ol>
+  <div class="why"><p>Context must be captured while the request span is active (step 2), stored durably with the event, and re-injected by whoever publishes. If any hop forgets to extract or inject, the trace splits into unrelated roots.</p></div>
+</div>
+
+<h3>Reading traces</h3>
+<ul>
+<li><strong>Critical path</strong>: the chain of spans that determined total latency. Parallel spans that finished early don't matter. Many UIs highlight it.</li>
+<li><strong>Gaps</strong>: time inside a span not covered by children. It's CPU work, missing instrumentation, or waiting on a lock or a connection pool.</li>
+<li><strong>Fan-out</strong>: 50 identical sibling spans means N+1 calls.</li>
+<li><strong>Errors</strong>: the first span with ERROR status is usually closest to the root cause; later errors are often consequences.</li>
+</ul>
+
+<div class="scenario" data-id="tr-diagnose" data-title="Alert fires: diagnose with traces">
+  <div class="step" data-step="start">
+    <p>14:20. Page: "Checkout SLO burning fast (16×)". The RED dashboard shows checkout p99 at 3.4 s (normally 650 ms), errors flat. You click an exemplar on the latency panel. The trace: <code>POST /checkout</code> 3.4 s → <code>pricing GET /quote</code> 3.1 s. Inside the pricing span there are 3 short child spans (Redis 2 ms, DB 15 ms, DB 12 ms) and 3.0 s of uncovered time. What does the gap suggest?</p>
+    <button data-go="db">The database is slow; open the DB dashboard</button>
+    <button data-go="gap">Time spent in pricing outside its instrumented calls: CPU work, a lock or waiting on a pool</button>
+    <button data-go="net">Network latency between checkout and pricing</button>
+  </div>
+  <div class="step" data-step="db" data-end="bad"><p>The DB spans took 15 ms and 12 ms. The trace already rules the DB out. You spend 20 minutes on healthy database graphs while the budget burns.</p></div>
+  <div class="step" data-step="net" data-end="meh"><p>Network time would show as the gap between the checkout CLIENT span and the pricing SERVER span, not as uncovered time <em>inside</em> the pricing span. You've lost a few minutes, but the trace still points back at pricing.</p></div>
+  <div class="step" data-step="gap">
+    <p>Pricing USE panels: CPU 35%, but <code>db_pool_wait_seconds</code> is climbing and pool in-use is 20/20. The DB client span starts only once a connection is acquired, so the wait is invisible. Pricing 3.19.0 shipped at 14:05. What next?</p>
+    <button data-go="rollback">Check the deploy diff and roll back pricing to 3.18.x</button>
+    <button data-go="pool">Raise the pool to 200 connections</button>
+    <button data-go="restart">Restart the pricing pods</button>
+  </div>
+  <div class="step" data-step="pool" data-end="meh"><p>It may help briefly, but 10× the connections per pod across 30 pods can exhaust the database's max connections and spread the outage. Change one thing you understand: the recent deploy.</p></div>
+  <div class="step" data-step="restart" data-end="bad"><p>Fresh pods run the same code and fill the pool again within a minute. You've also dropped in-flight requests.</p></div>
+  <div class="step" data-step="rollback">
+    <p>Rolled back; p99 back to 640 ms in 4 minutes. The 3.19.0 diff wrapped the quote in a transaction that holds its connection while calling a slow external tax API. How do you stop this class of blind spot?</p>
+    <button data-go="good">Add a manual span around pool acquisition and the tax call, a pool-wait saturation alert, and keep pool metrics on the service dashboard</button>
+    <button data-go="sample">Raise trace sampling to 100% permanently</button>
+  </div>
+  <div class="step" data-step="sample" data-end="meh"><p>More traces of the same shape would still show an unexplained gap. The problem was missing instrumentation, not missing samples, and 100% sampling is expensive.</p></div>
+  <div class="step" data-step="good" data-end="good"><p>Right. You read the trace correctly (the gap, not the DB spans), confirmed with USE saturation, mitigated by rolling back the recent change, and closed the blind spot by instrumenting the waits. Next time the trace will name the cause directly.</p></div>
+</div>
+
+<h3>Worked example: tracing an order through outbox, Kafka and a saga</h3>
+<p><strong>1. Store trace context in the outbox</strong> (TypeScript):</p>
+<pre><code>import { context, propagation, trace } from "@opentelemetry/api";
+
+export async function placeOrder(cmd: PlaceOrder) {
+  return trace.getTracer("orders").startActiveSpan("PlaceOrder", async (span) =&gt; {
+    span.setAttributes({ "tenant.tier": cmd.tenantTier, "order.items": cmd.items.length });
+    const carrier: Record&lt;string, string&gt; = {};
+    propagation.inject(context.active(), carrier);   // { traceparent: "00-...-...-01", tracestate?: ... }
+    const order = await db.tx(async (t) =&gt; {
+      const o = await t.one(`INSERT INTO orders(...) VALUES (...) RETURNING *`, [/* ... */]);
+      await t.none(`INSERT INTO outbox(id, aggregate_id, event_type, payload, trace_context)
+                    VALUES ($1,$2,'OrderPlaced',$3,$4)`, [randomUUID(), o.id, toEvent(o), carrier]);
+      return o;
+    });
+    span.end();
+    return order;
+  });
+}</code></pre>
+<p><strong>2. The relay publishes with the stored context</strong> (Python):</p>
+<pre><code>from opentelemetry import trace, propagate
+from opentelemetry.trace import Link, SpanKind
+
+tracer = trace.get_tracer("outbox-relay")
+
+def publish_row(row):
+    parent_ctx = propagate.extract(row.trace_context)          # context of the original request
+    parent_span_ctx = trace.get_current_span(parent_ctx).get_span_context()
+    with tracer.start_as_current_span("orders.events publish", context=parent_ctx, kind=SpanKind.PRODUCER,
+                                      links=[Link(parent_span_ctx)],
+                                      attributes={"messaging.system": "kafka",
+                                                  "messaging.destination.name": "orders.events",
+                                                  "outbox.delay_ms": delay_ms(row)}):
+        headers = {}
+        propagate.inject(headers)                              # traceparent for consumers
+        producer.produce("orders.events", key=row.aggregate_id, value=row.payload_json,
+                         headers=list(headers.items()))</code></pre>
+<p>Here the producer span is both a child of the original context and explicitly linked to it. Either style is valid; be consistent. Note <code>outbox.delay_ms</code>: it makes relay lag visible on the trace.</p>
+<p><strong>3. The consumer continues the trace</strong> (Java, manual extraction to show the mechanism; the OTel Java agent instruments Kafka clients automatically):</p>
+<pre><code>TextMapGetter&lt;Headers&gt; getter = new TextMapGetter&lt;&gt;() {
+    public Iterable&lt;String&gt; keys(Headers h) {
+        return () -&gt; StreamSupport.stream(h.spliterator(), false).map(Header::key).iterator(); }
+    public String get(Headers h, String k) {
+        Header x = h.lastHeader(k); return x == null ? null : new String(x.value(), UTF_8); }
+};
+
+void onRecord(ConsumerRecord&lt;String, String&gt; rec) {
+    Context parent = openTelemetry.getPropagators().getTextMapPropagator()
+        .extract(Context.current(), rec.headers(), getter);
+    Span span = tracer.spanBuilder("orders.events process").setSpanKind(SpanKind.CONSUMER).setParent(parent)
+        .setAttribute("messaging.system", "kafka").setAttribute("messaging.kafka.message.offset", rec.offset())
+        .startSpan();
+    try (Scope s = span.makeCurrent()) {
+        invoiceService.createFrom(parse(rec.value()));
+    } catch (Exception e) {
+        span.recordException(e); span.setStatus(StatusCode.ERROR); throw e;
+    } finally { span.end(); }
+}</code></pre>
+<p><strong>4. A batch consumer with links</strong> (Go):</p>
+<pre><code>var links []trace.Link
+for _, m := range batch {
+    ctx := otel.GetTextMapPropagator().Extract(context.Background(), kafkaHeaderCarrier(m.Headers))
+    links = append(links, trace.Link{SpanContext: trace.SpanContextFromContext(ctx)})
+}
+ctx, span := tracer.Start(context.Background(), "search-indexer batch",
+    trace.WithSpanKind(trace.SpanKindConsumer), trace.WithLinks(links...),
+    trace.WithAttributes(attribute.Int("messaging.batch.message_count", len(batch))))
+defer span.End()
+bulkIndex(ctx, batch)</code></pre>
+<p><strong>5. Saga correlation</strong> (Temporal with the OTel interceptor, TypeScript):</p>
+<pre><code>import { OpenTelemetryWorkflowClientInterceptor } from "@temporalio/interceptors-opentelemetry";
+const client = new Client({ connection, interceptors: { workflow: [new OpenTelemetryWorkflowClientInterceptor()] } });
+await client.workflow.start(purchaseOrderSaga, {
+  taskQueue: "po-saga", workflowId: `po-${po.id}`, args: [po],
+  searchAttributes: { TenantTier: [po.tenantTier] },   // queryable in Temporal UI
+});
+// The worker registers matching workflow/activity interceptors so spans propagate.
+// Every span gets workflow.id = po-&lt;id&gt;, so "all spans for this saga" is one query.</code></pre>
+<p><strong>Tail sampling needs consistent routing.</strong> Tier-1 agents send every span of a trace to the same tier-2 Collector:</p>
+<pre><code># Tier 1 (agents): route all spans of a trace to the same tier-2 collector
+exporters:
+  loadbalancing:
+    routing_key: traceID
+    protocol: { otlp: { tls: { insecure: true } } }
+    resolver: { dns: { hostname: otel-tier2.observability.svc } }
+# Tier 2: tail_sampling processor (see Chapter 52), then export to Tempo/Jaeger</code></pre>
+<p>Querying with TraceQL in Grafana Tempo:</p>
+<pre><code># Slow checkout traces for enterprise tenants in the last hour
+{ resource.service.name = "checkout" &amp;&amp; span.tenant.tier = "enterprise" &amp;&amp; duration &gt; 1s }
+
+# All spans of one saga
+{ span.workflow.id = "po-55120" }
+
+# Traces where a Kafka consumer span errored
+{ span.messaging.system = "kafka" &amp;&amp; kind = consumer &amp;&amp; status = error }</code></pre>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>OpenTelemetry SDKs + Collector</td><td>Standard API, propagation, semantic conventions, vendor-neutral</td><td>Many moving parts; maturity varies by language</td><td>Always, as the instrumentation layer</td></tr>
+<tr><td>Jaeger</td><td>Mature, CNCF graduated, adaptive sampling, OTel-native in v2</td><td>Storage backends (Elasticsearch/OpenSearch/Cassandra/Badger) need ops</td><td>Self-hosted tracing</td></tr>
+<tr><td>Grafana Tempo</td><td>Cheap object-storage backend, TraceQL, metrics generator, Grafana integration</td><td>Search depends on TraceQL and attribute design</td><td>Grafana stack users; high volume</td></tr>
+<tr><td>Zipkin</td><td>Simple, long-standing</td><td>Fewer modern features</td><td>Legacy or simple setups</td></tr>
+<tr><td>SigNoz / Uptrace</td><td>OTel-native, ClickHouse storage, all signals</td><td>Smaller ecosystems</td><td>Open-source all-in-one</td></tr>
+<tr><td>Honeycomb</td><td>High-cardinality exploration, BubbleUp</td><td>SaaS cost</td><td>Debugging complex systems</td></tr>
+<tr><td>Datadog APM / New Relic / Dynatrace / Elastic APM</td><td>Full platforms, auto-instrumentation, profiling links</td><td>Cost; lock-in (less with OTel ingest)</td><td>Enterprises</td></tr>
+<tr><td>AWS X-Ray / Google Cloud Trace / Azure Application Insights</td><td>Cloud integrations</td><td>Cross-cloud limits</td><td>Cloud-native on one provider</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Every trace starts at the backend; no edge timing</td><td>Gateway didn't propagate <code>traceparent</code>, or generated new IDs</td><td>Configure gateway tracing and propagation</td><td>CI propagation tests (send a known traceparent, assert it arrives); standard proxy configs</td></tr>
+<tr><td>Invoicing work shows as separate root traces; can't see order-to-invoice delay</td><td>Outbox relay published without stored context; Kafka headers empty</td><td>Correlate by order ID in logs</td><td>Store context in outbox rows; relay injects headers; consumers extract; links for batches</td></tr>
+<tr><td>No traces of the failing requests during an incident</td><td>1% head-based sampling; errors are rare</td><td>Temporarily raise sampling for that service</td><td>Tail sampling keeping errors and slow traces; span metrics before sampling</td></tr>
+<tr><td>Trace UI times out on traces with 200,000 spans</td><td>A batch job made one span per row in one trace for hours; a saga kept a trace open for days</td><td>Filter or limit spans per trace in the backend</td><td>Span per batch, not per row; new trace per job run or saga step with links and correlation IDs; SDK span limits</td></tr>
+<tr><td>Security review finds emails and full request bodies in span attributes</td><td>Auto-instrumentation captured SQL with literals and HTTP bodies; developers added <code>user.email</code></td><td>Scrub in the Collector (attributes/redaction processors); purge where possible</td><td>Attribute allowlists, sanitised (parameterised) DB statements, no PII in baggage or attributes, Collector redaction as a safety net</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Propagation is the product. A tracing backend is worthless if context breaks at gateways, queues, outboxes or workflow engines.</li>
+<li>Design async tracing deliberately: context in message headers and outbox rows, links for batches, correlation IDs for long sagas.</li>
+<li>Sample smartly: tail-based for errors and slow requests, with metrics derived before sampling.</li>
+<li>Add business attributes that make traces searchable (tenant tier, route, version, flags), but no PII.</li>
+<li>Use traces in everyday work, not only incidents: performance reviews, N+1 detection, dependency mapping.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Trace and span</div><div>A trace is a tree of spans sharing a trace ID. A span has IDs, name, kind, timestamps, attributes, events, status and links.</div></div>
+  <div class="fc"><div>traceparent</div><div>W3C header 00-traceid-parentspanid-flags. Inject it on every outgoing call and message; extract it on every incoming one.</div></div>
+  <div class="fc"><div>Head vs tail sampling</div><div>Head decides at the root (cheap, blind to outcome). Tail decides after completion (keeps errors and slow traces, needs memory and trace-ID routing).</div></div>
+  <div class="fc"><div>Span link</div><div>A reference to a span in another trace. Use it for batch consumers and saga steps, where one parent can't describe the cause.</div></div>
+  <div class="fc"><div>Outbox tracing</div><div>Store the traceparent in the outbox row; the relay re-injects it into message headers, so the trace survives the delayed publish.</div></div>
+  <div class="fc"><div>Long sagas</div><div>Per-step traces linked together, a workflow.id attribute on every span, and workflow-engine interceptors. The state store shows business progress.</div></div>
+  <div class="fc"><div>Gap in a span</div><div>Uncovered time inside a span: CPU work, missing instrumentation, or waiting on a lock or connection pool.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>What are spans and traces? What information does a span contain?</summary><div class="a">
+<p>A trace represents one request or unit of work end to end; it's a tree of spans sharing a <code>trace_id</code>. A span is one timed operation within it: an inbound HTTP request, a DB query, a publish, a business step.</p>
+<p>A span contains <code>trace_id</code>, <code>span_id</code> and <code>parent_span_id</code>; a name (<code>GET /orders/{id}</code>, low-cardinality); start and end timestamps; a kind (SERVER, CLIENT, PRODUCER, CONSUMER, INTERNAL); attributes following semantic conventions (<code>http.route</code>, <code>db.system</code>, plus business ones like <code>tenant.tier</code>); events such as exceptions; a status (OK or ERROR); and links to spans in other traces. The resource (service name, version, pod, region) is attached to all spans from a process.</p>
+</div></details>
+<details class="q"><summary>How is trace context propagated between services? What is traceparent?</summary><div class="a">
+<p>Each hop injects the current context into the outgoing carrier and the receiver extracts it and starts a child span. The standard is W3C Trace Context: the <code>traceparent</code> header, formatted <code>version-traceid-parentspanid-flags</code> (e.g. <code>00-4bf9...4736-00f0...02b7-01</code>, where flag <code>01</code> means sampled), plus optional vendor <code>tracestate</code>. W3C Baggage carries small application key-values.</p>
+<p>OTel SDKs do this automatically for instrumented HTTP and gRPC libraries. For messaging, the same header goes into Kafka headers, AMQP headers, SQS or Pub/Sub attributes. Legacy formats (B3, <code>uber-trace-id</code>, X-Ray) can be handled with composite propagators during migrations. The usual failure is a hop (gateway, proxy, custom client, outbox relay) that doesn't forward it, so test propagation in CI.</p>
+</div></details>
+<details class="q"><summary>Compare head-based and tail-based sampling.</summary><div class="a">
+<p><strong>Head-based</strong>: the root decides (e.g. 5%) and the sampled flag propagates so every service agrees. Cheap, stateless, simple. But the decision is made before the outcome is known, so rare errors and slow requests are mostly dropped.</p>
+<p><strong>Tail-based</strong>: all spans go to Collectors that buffer each trace until it completes, then apply policies: keep all errors, all traces over 1 s, 5% of the rest. Far better signal per stored byte. Costs: memory for buffering, a decision delay, and the requirement that all spans of a trace reach the same Collector (a load-balancing exporter keyed by trace ID, in two tiers).</p>
+<p>Common practice: tail sampling for the interesting tail, plus span metrics (RED) generated before sampling so dashboards stay accurate. Adaptive or rate-limited sampling helps keep quiet routes represented.</p>
+</div></details>
+<details class="q"><summary>How would you trace a request through a transactional outbox and Kafka to a consumer?</summary><div class="a">
+<ol><li>The API extracts the incoming context and starts a SERVER span.</li>
+<li>Inside the same DB transaction that writes the order, it injects the current context into a carrier and stores it in a <code>trace_context</code> column on the outbox row.</li>
+<li>The relay (poller or Debezium outbox router, which can map that column to headers) extracts the stored context and starts a PRODUCER span as a child of, or linked to, the request span. It records <code>outbox.delay_ms</code> and injects <code>traceparent</code> into the Kafka headers.</li>
+<li>The consumer extracts the headers and starts a CONSUMER span in the same trace (a link for batch consumers).</li></ol>
+<p>Now one trace shows request time, outbox delay, queue time and processing. Verify with an end-to-end test that asserts the consumer's trace ID matches the request's.</p>
+</div></details>
+<details class="q"><summary>When should a consumer span use a link instead of a parent?</summary><div class="a">
+<p>Use a parent when the work has exactly one clear cause and belongs in that request's tree: a consumer processing a single message promptly. Use a link when:</p>
+<ul><li><strong>Batching</strong>: one span processes messages from many traces. A span can have only one parent, so link to each producer context.</li>
+<li><strong>Long delays or separate lifecycles</strong>: saga steps hours apart or scheduled follow-ups, where folding everything into one giant trace hurts the UI and storage.</li>
+<li><strong>Fan-in or re-triggering</strong>: work caused by, but not part of, the original request.</li></ul>
+<p>Links preserve causality and let you navigate between traces without distorting the latency of the originating trace. OTel messaging conventions allow either for single messages; just be consistent.</p>
+</div></details>
+<details class="q"><summary>How would you get visibility into a saga that runs for two days?</summary><div class="a">
+<p>Don't keep one trace open for two days. Make each step (or each activity execution) its own trace or sub-trace, linked to the step that triggered it, and put a correlation attribute (<code>workflow.id</code> or <code>saga.id</code>) on every span so one query (<code>{ span.workflow.id = "po-55120" }</code>) returns the whole saga. Use the workflow engine's integration (Temporal OTel interceptors, Step Functions with X-Ray) to propagate context through workflow history.</p>
+<p>For business visibility ("which step is stuck, since when"), use the saga state store or engine UI as the source of truth, and add metrics: step duration, sagas stuck in a state longer than X, compensation counts. Traces explain the technical detail of each step; state and metrics show progress.</p>
+</div></details>
+<details class="q"><summary>How do you find the critical path in a trace, and what does a "gap" in a span mean?</summary><div class="a">
+<p>The critical path is the chain of sequential spans that determines the end-to-end duration. Start at the root and repeatedly follow the child that finishes last (the one the parent was waiting on); parallel siblings that finished earlier aren't on it, so speeding them up changes nothing. Many UIs highlight it.</p>
+<p>A gap is time within a span not covered by any child span. It's work the trace can't see: CPU (serialisation, computation), waiting for a lock, a connection from a pool or a thread, GC pauses, or simply uninstrumented calls. Check profiles and saturation metrics for that service and time, and add manual spans around suspected waits so the next trace names them.</p>
+</div></details>
+<details class="q"><summary>How do you prevent sensitive data from leaking into traces?</summary><div class="a">
+<p>Layered controls:</p>
+<ul><li><strong>At source</strong>: an attribute allowlist and conventions (tenant tier, not email); parameterised SQL so <code>db.statement</code> has no literals, or disable statement capture; no HTTP body or header capture except allowlisted headers; no PII or secrets in baggage, which propagates to every downstream service and sometimes to third parties.</li>
+<li><strong>In the pipeline</strong>: Collector attributes, transform and redaction processors that hash or drop known-sensitive keys and patterns, as a safety net.</li>
+<li><strong>In storage</strong>: access control, retention limits and the ability to purge.</li></ul>
+<p>Add checks to code review and periodic scans of stored attributes. Treat trace data with the same data-classification rules as logs.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 56 · SLIs, SLOs and Error Budgets</div>
+<section id="slos" data-toc="SLIs, SLOs, error budgets"><h2>SLIs, SLOs and error budgets</h2>
+
+<h3>The idea</h3>
+<p>How reliable should a service be? "100%" is impossible and infinitely expensive, and "as reliable as possible" gives no guidance. <strong>Service Level Objectives</strong> turn reliability into a number you can engineer against.</p>
+<ul>
+<li><strong>SLI</strong> (Service Level Indicator): a measurement of user experience, e.g. the fraction of checkout requests that succeed in under 800 ms.</li>
+<li><strong>SLO</strong>: the target for that SLI over a window, e.g. 99.9% over 28 days.</li>
+<li><strong>Error budget</strong>: the gap between 100% and the SLO, the unreliability you're allowed. With budget left you ship fast; once it's burned you slow down and invest in reliability.</li>
+<li><strong>SLA</strong>: a contractual promise to customers with consequences, usually looser than the internal SLO.</li>
+</ul>
+<p>The framework, popularised by Google's SRE books, aligns product and engineering on how much reliability is enough.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A railway can't promise every train is on time. It promises "95% of trains arrive within 5 minutes of schedule each month": that's the SLO, and the measured arrivals are the SLI. At 98% mid-month it has room to schedule maintenance that may cause delays (spending budget). At 94% it postpones non-urgent works and focuses on punctuality. Passengers get compensation if punctuality falls below 90%: that's the SLA.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TD
+  J["User journey: place an order"] --> I["SLI: good / valid events"]
+  I --> O["SLO: 99.9% over rolling 28 days"]
+  O --> B["Error budget: 0.1% may be bad"]
+  O --> A["SLA: 99.5% monthly, with credits"]
+  B --> BR["Burn-rate alerts: fast pages, slow tickets"]
+  B --> P["Error budget policy: freeze when exhausted"]
+  BR --> OC["On-call response"]
+  P --> PR["Prioritise reliability vs features"]
+</pre>
+
+<h3>Start from user journeys</h3>
+<p>List what users actually do: log in, search the catalog, place an order, approve an invoice, receive an invoice email, view a dashboard. For each, ask "what does <em>working</em> mean to the user?" Usually:</p>
+<ul>
+<li><strong>available</strong>: it responds successfully;</li>
+<li><strong>fast</strong>: within a time they accept;</li>
+<li>sometimes <strong>correct and fresh</strong>: data is up to date;</li>
+<li>for pipelines, <strong>complete and timely</strong>.</li>
+</ul>
+
+<h3>SLIs: measure the user's experience</h3>
+<p>The recommended form is a ratio:</p>
+<pre><code>SLI = good events / valid events   (as a percentage)</code></pre>
+<div class="tbl"><table><thead><tr><th>Type</th><th>Good event</th><th>Where to measure</th><th>Example</th></tr></thead><tbody>
+<tr><td>Availability</td><td>Non-5xx and not a timeout</td><td>Load balancer or gateway (closest to the user)</td><td>GET /orders success ratio</td></tr>
+<tr><td>Latency</td><td>Completes under a threshold</td><td>Same</td><td>95% of /checkout under 800 ms</td></tr>
+<tr><td>Quality / correctness</td><td>Not degraded (no fallback)</td><td>App metrics</td><td>Recommendations from the model vs fallback</td></tr>
+<tr><td>Freshness</td><td>Data updated within X</td><td>Pipeline metrics</td><td>Dashboard data under 5 min old</td></tr>
+<tr><td>Completeness (pipelines)</td><td>Record processed successfully</td><td>Pipeline counters</td><td>99.9% of invoices OCR'd</td></tr>
+<tr><td>Timeliness (async)</td><td>Processed within deadline</td><td>Job timestamps</td><td>99% of invoice emails sent within 2 min</td></tr>
+</tbody></table></div>
+<ul>
+<li><strong>Where to measure</strong>: as close to the user as practical. Server-side metrics miss failures at the load balancer, DNS or client network. Real user monitoring (RUM) and synthetic checks catch more but are noisier. Many teams use LB or gateway metrics as the primary SLI and synthetic probes as a cross-check.</li>
+<li><strong>Valid events</strong>: exclude what isn't the service's fault or isn't a real user: usually 4xx client errors, health checks, load tests, bots.</li>
+<li><strong>Latency uses thresholds, not averages</strong>: "fraction of requests under 800 ms" is clearer and aggregates correctly. You can have several (90% under 300 ms and 99% under 1 s).</li>
+</ul>
+
+<div class="quiz" data-id="slo-sli">
+  <p class="qq">Which is the best SLI for the checkout journey?</p>
+  <ol>
+    <li>Average CPU of the checkout pods stays below 70%</li>
+    <li>Average checkout latency stays below 400 ms</li>
+    <li data-correct>Fraction of valid checkout requests, measured at the gateway, that return non-5xx in under 800 ms</li>
+    <li>Number of checkout pods that are Ready</li>
+  </ol>
+  <div class="why"><p>CPU and pod counts describe machines, not users. An average hides the tail: 95% of users can be fast while 5% time out. A good/valid ratio with a latency threshold, measured close to the user, captures what the customer actually experienced and aggregates correctly.</p></div>
+</div>
+
+<h3>SLOs: set the target</h3>
+<p>An SLO is SLI + target + window: <em>99.9% of valid checkout requests succeed within 800 ms over a rolling 28-day window.</em></p>
+<ul>
+<li>Start from what users need and what you achieve today (historical data). Don't promise more than you can deliver, or more than users notice.</li>
+<li>Each extra nine costs far more: 99.9% is about 43 minutes of failure a month; 99.99% is about 4.4 minutes.</li>
+<li>Your SLO can't exceed your critical dependencies' reliability unless you design around them (redundancy, caching, async).</li>
+<li>Different journeys deserve different targets: checkout 99.95%, analytics dashboard 99.5%.</li>
+<li>Rolling windows (28 or 30 days) for engineering; calendar months are common for SLAs.</li>
+<li>Revisit quarterly. Too loose (users unhappy while you're "green") and too tight (constant alerts, frozen releases) are both failures.</li>
+</ul>
+
+<div class="widget" data-widget="nines" data-title="What each nine buys you"><p>Move the target from 99.9% to 99.99% and watch monthly downtime shrink from about 43 minutes to about 4. Then add hard dependencies in series: with three services at 99.9% each, your journey can't beat about 99.7%.</p></div>
+
+<h3>Error budgets</h3>
+<p>Error budget = 1 − SLO. For 99.9% over 28 days with 10 million requests, the budget is <strong>10,000 bad requests</strong>, or roughly 40 minutes of total-outage equivalent.</p>
+<ul>
+<li><strong>Release velocity</strong>: budget left → deploy freely and experiment. Budget gone → slow down, prioritise reliability fixes, extra review for risky changes.</li>
+<li><strong>Error budget policy</strong>: a written agreement between engineering, product and leadership on what happens at thresholds. For example, at 50% consumed review recent incidents; at 100% feature-freeze the service, except reliability fixes, until the budget recovers.</li>
+<li><strong>Planned risk</strong>: maintenance, migrations and chaos experiments spend budget on purpose.</li>
+<li><strong>Shared language</strong>: product managers can trade reliability against features with data.</li>
+</ul>
+
+<div class="quiz" data-id="slo-budget">
+  <p class="qq">Place order: SLO 99.9% over 28 days, about 2.5 million valid requests in the window. A 20-minute total outage hits at 60 requests/minute. How much budget does it burn?</p>
+  <ol>
+    <li>About 5%</li>
+    <li data-correct>About 48%</li>
+    <li>All of it, and more</li>
+    <li>About 20%</li>
+  </ol>
+  <div class="why"><p>Budget = 0.1% × 2,500,000 = 2,500 bad requests. The outage fails 20 × 60 = 1,200 requests. 1,200 / 2,500 = 48%. One short outage on a low-traffic hour can still eat half a month's budget.</p></div>
+</div>
+
+<h3>Burn-rate alerting</h3>
+<p><strong>Burn rate</strong> is how fast you're spending the budget relative to the window. Burn rate 1 uses exactly the whole budget by the end of the window. Burn rate 14.4 sustained for 1 hour spends about 2% of a 30-day budget in that hour (14.4 × 1 h / 720 h = 2%).</p>
+<p>The Google SRE Workbook recommends <strong>multi-window, multi-burn-rate</strong> alerts. For a 30-day SLO:</p>
+<div class="tbl"><table><thead><tr><th>Severity</th><th>Burn rate</th><th>Long window</th><th>Short window</th><th>Budget consumed when it fires</th></tr></thead><tbody>
+<tr><td>Page</td><td>14.4</td><td>1 hour</td><td>5 minutes</td><td>2%</td></tr>
+<tr><td>Page</td><td>6</td><td>6 hours</td><td>30 minutes</td><td>5%</td></tr>
+<tr><td>Ticket</td><td>1</td><td>3 days</td><td>6 hours</td><td>10%</td></tr>
+</tbody></table></div>
+<p>The <strong>long window</strong> stops brief blips from paging. The <strong>short window</strong> makes the alert reset quickly after recovery. Together they page for real impact, ignore noise and still catch slow burns through tickets.</p>
+
+<div class="widget" data-widget="nines" data-title="Burn rate from an error rate"><p>Set a 99.9% target and raise the current error rate. At 1.44% errors the burn rate hits 14.4×: the month's budget would be gone in about 2 days, which is the fast-burn page threshold. At 0.3% (a slow leak) it's 3×: no page, but a ticket should catch it.</p></div>
+
+<div class="quiz" data-id="slo-window">
+  <p class="qq">Why does the fast-burn alert require BOTH the 1-hour and the 5-minute error ratio to exceed 14.4 × budget?</p>
+  <ol>
+    <li>To double-check the Prometheus math</li>
+    <li data-correct>The 1-hour window proves sustained impact; the 5-minute window proves it's still happening, so the alert resolves soon after recovery</li>
+    <li>So that the alert fires twice as fast</li>
+    <li>Because Alertmanager needs two expressions to deduplicate</li>
+  </ol>
+  <div class="why"><p>With only the 1-hour window, the alert would keep firing for up to an hour after you fixed the problem. With only the 5-minute window, a 2-minute blip would page. ANDing them gives both precision and quick reset.</p></div>
+</div>
+
+<h3>SLAs</h3>
+<ul>
+<li>Contractual commitments, often in enterprise contracts, with remedies such as service credits.</li>
+<li>Usually looser than SLOs to leave a margin: internal SLO 99.95%, SLA 99.9%.</li>
+<li>Define precisely what's measured and how, the exclusions (maintenance windows, customer-caused issues, force majeure) and how customers claim credits.</li>
+<li>Engineering should review SLA wording: vague definitions cause disputes.</li>
+</ul>
+
+<h3>Composite and dependency SLOs</h3>
+<ul>
+<li>A journey that depends serially on A, B and C has availability at most A × B × C.</li>
+<li>Set internal SLOs for platform dependencies (database, auth, queue) so consuming teams can plan.</li>
+<li>Use async processing, caching and graceful degradation to decouple user-facing SLOs from fragile dependencies.</li>
+</ul>
+
+<h3>Common SLO mistakes</h3>
+<ul>
+<li>SLIs on CPU or memory instead of user experience.</li>
+<li>Averages instead of threshold-based latency ratios.</li>
+<li>Too many SLOs. Start with 2 or 3 per service on the most important journeys.</li>
+<li>100% targets.</li>
+<li>SLOs nobody acts on: no burn alerts, no policy.</li>
+<li>Measuring only server-side and missing edge failures.</li>
+</ul>
+
+<h3>Worked example: SLOs for an ordering platform</h3>
+<p>Illustrative numbers.</p>
+<div class="tbl"><table><thead><tr><th>Journey</th><th>SLI</th><th>SLO (28-day rolling)</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Place order</td><td>Valid POST /v1/orders with status &lt; 500 and latency &lt; 1 s, at the gateway</td><td>99.9%</td><td>Critical revenue path</td></tr>
+<tr><td>Browse catalog</td><td>GET /v1/catalog* with status &lt; 500 and &lt; 400 ms</td><td>99.5%</td><td>CDN helps</td></tr>
+<tr><td>Invoice processing</td><td>Uploaded invoices with an OCR result within 10 min</td><td>99%</td><td>Async pipeline timeliness</td></tr>
+<tr><td>Supplier notification</td><td>PO notifications delivered within 5 min</td><td>99.5%</td><td>Depends on email and SMS providers</td></tr>
+<tr><td>Dashboard freshness</td><td>Analytics lag &lt; 10 min, sampled each minute</td><td>99% of minutes</td><td>Freshness SLI</td></tr>
+</tbody></table></div>
+<p>Recording rules for the place-order SLI from gateway metrics. "Good" requires success <em>and</em> under 1 s, using the <code>le="1"</code> bucket among non-4xx/5xx requests:</p>
+<pre><code>groups:
+- name: slo-place-order
+  rules:
+  - record: slo:place_order:valid_rate5m
+    expr: sum(rate(gateway_requests_total{route="/v1/orders", method="POST", code!~"4.."}[5m]))
+  - record: slo:place_order:good_rate5m
+    expr: |
+      sum(rate(gateway_request_duration_seconds_bucket{route="/v1/orders", method="POST", code!~"[45]..", le="1"}[5m]))
+  - record: slo:place_order:error_ratio5m
+    expr: 1 - (slo:place_order:good_rate5m / slo:place_order:valid_rate5m)
+  # same pattern for 30m, 1h, 6h windows (or generate with Sloth / Pyrra)</code></pre>
+<p>Multi-window burn-rate alerts (SLO 99.9%, so budget = 0.001):</p>
+<pre><code>- alert: PlaceOrderErrorBudgetFastBurn
+  expr: |
+    slo:place_order:error_ratio1h &gt; (14.4 * 0.001)
+    and
+    slo:place_order:error_ratio5m &gt; (14.4 * 0.001)
+  labels: { severity: page }
+  annotations:
+    summary: "Place order SLO fast burn (2% of 28d budget per hour)"
+    runbook: "https://runbooks.internal/slo/place-order"
+- alert: PlaceOrderErrorBudgetSlowBurn
+  expr: |
+    slo:place_order:error_ratio6h &gt; (6 * 0.001)
+    and
+    slo:place_order:error_ratio30m &gt; (6 * 0.001)
+  labels: { severity: page }</code></pre>
+<p>Or generate all of it from a declarative Sloth spec:</p>
+<pre><code>version: "prometheus/v1"
+service: "orders"
+slos:
+  - name: "place-order-availability"
+    objective: 99.9
+    sli:
+      events:
+        error_query: sum(rate(gateway_requests_total{route="/v1/orders",method="POST",code=~"5.."}[{{.window}}]))
+        total_query: sum(rate(gateway_requests_total{route="/v1/orders",method="POST",code!~"4.."}[{{.window}}]))
+    alerting:
+      page_alert: { labels: { severity: page } }
+      ticket_alert: { labels: { severity: ticket } }</code></pre>
+<p>A timeliness SLI for the async OCR pipeline, emitting good and total counters:</p>
+<pre><code>from prometheus_client import Counter
+ocr_total = Counter("invoice_ocr_total", "Invoices that finished or expired OCR")
+ocr_good = Counter("invoice_ocr_on_time_total", "Invoices with OCR result within 10 minutes")
+
+def on_ocr_complete(invoice):
+    ocr_total.inc()
+    if (invoice.ocr_completed_at - invoice.uploaded_at).total_seconds() &lt;= 600:
+        ocr_good.inc()
+
+# A sweeper counts invoices still pending after 10 minutes as total-but-not-good,
+# so stuck work burns budget.</code></pre>
+<p>That sweeper matters: without it, invoices that never finish never count, and a stuck pipeline looks perfect.</p>
+<p>An error budget policy (excerpt):</p>
+<pre><code>Service: Orders API — SLO: place order 99.9% (28d)
+- Budget &gt; 50% remaining: normal release cadence.
+- Budget 25–50%: releases need a rollback plan reviewed by on-call; postmortems for all budget-consuming incidents.
+- Budget &lt; 25%: only low-risk changes; one engineer reallocated to reliability work.
+- Budget exhausted: feature freeze for Orders until the 7-day error ratio is below SLO,
+  except security and reliability fixes.
+  Exceptions approved by the Director of Engineering and the Product lead together.</code></pre>
+
+<div class="order" data-id="slo-build" data-title="Building an SLO from scratch">
+  <p>Order the steps for introducing an SLO on a new service.</p>
+  <ol>
+    <li>Pick the critical user journey</li>
+    <li>Define "good" and "valid" events and where to measure them</li>
+    <li>Look at historical data and set a target and window with product</li>
+    <li>Compute the error budget</li>
+    <li>Add multi-window burn-rate alerts with runbooks</li>
+    <li>Agree a written error budget policy with leadership</li>
+  </ol>
+  <div class="why"><p>The journey defines what to measure; the SLI must exist before you can see history; the target comes from data and product needs; the budget follows from the target; alerts and policy turn the number into action.</p></div>
+</div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Type</th><th>Strengths</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Sloth, Pyrra</td><td>Open-source SLO generators for Prometheus</td><td>Generate recording and alert rules and dashboards from simple specs</td><td>Kubernetes-friendly CRDs</td></tr>
+<tr><td>OpenSLO</td><td>Specification</td><td>Vendor-neutral SLO definitions</td><td>Supported by several tools</td></tr>
+<tr><td>Grafana SLO / Grafana Cloud</td><td>SLO product</td><td>UI, burn alerts, dashboards</td><td>Commercial</td></tr>
+<tr><td>Google Cloud Monitoring, Datadog, New Relic, Dynatrace, Honeycomb, Nobl9</td><td>Platform features or dedicated SLO platforms</td><td>Built-in SLO tracking and burn alerts</td><td>Pick what fits your stack</td></tr>
+<tr><td>Synthetic monitoring (Checkly, Grafana k6/Synthetic Monitoring, Datadog Synthetics, Pingdom, cloud uptime checks)</td><td>External probes</td><td>Catch edge, DNS and TLS failures</td><td>Complement server-side SLIs</td></tr>
+<tr><td>RUM</td><td>Browser and mobile telemetry</td><td>True user experience</td><td>Noisy; privacy considerations</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="slo-async" data-title="Available but useless">
+  <div class="step" data-step="start">
+    <p>The invoicing SLO dashboard shows 99.97% for the month: the upload endpoint returns 200 almost every time. But three enterprise customers complain they missed payment deadlines. Queue metrics show the oldest OCR job is 3 hours old. What's wrong?</p>
+    <button data-go="customer">The customers are uploading late; it's not our SLO's concern</button>
+    <button data-go="sli">The SLI measures upload availability, not whether invoices get processed on time</button>
+    <button data-go="tighten">The availability target should be 99.99%</button>
+  </div>
+  <div class="step" data-step="customer" data-end="bad"><p>The data says otherwise: a 3-hour-old job is a backlog on your side. Blaming users while your dashboard is green is exactly how SLOs lose credibility.</p></div>
+  <div class="step" data-step="tighten" data-end="bad"><p>Uploads were already succeeding. Tightening a target on the wrong SLI changes nothing for customers; it just measures the wrong thing more strictly.</p></div>
+  <div class="step" data-step="sli">
+    <p>Right diagnosis. What do you do now, and for good?</p>
+    <button data-go="good">Scale workers and prioritise urgent invoices now; add a timeliness SLI (OCR within 10 min, with a sweeper for stuck items) and queue-age alerts tied to it</button>
+    <button data-go="workers">Scale workers now and add a CPU alert on the OCR workers</button>
+    <button data-go="drop">Remove the invoicing SLO since it was misleading</button>
+  </div>
+  <div class="step" data-step="workers" data-end="meh"><p>Scaling fixes today's backlog, but CPU is a cause signal and may not even move when the bottleneck is a downstream API. Without a timeliness SLI, the next backlog will again be invisible until customers call.</p></div>
+  <div class="step" data-step="drop" data-end="bad"><p>Now you have no objective at all. The fix is a better SLI, not none.</p></div>
+  <div class="step" data-step="good" data-end="good"><p>Exactly. Async work needs timeliness or freshness SLIs: the user cares that the invoice gets processed, not that the upload returned 200. The sweeper makes stuck work burn budget, and queue-age alerts tied to the SLO page before deadlines slip.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>SLO shows 99.95%, but complaints about failed orders rise</td><td>SLI measured at the service, missing LB 502s during deploys and client timeouts</td><td>Add a gateway-based SLI; check synthetic probes</td><td>Measure closest to the user; synthetics for critical journeys; review SLI definitions with support data</td></tr>
+<tr><td>SLO alerts fire several times a day and resolve in minutes</td><td>Single short-window threshold on error ratio; low traffic makes ratios noisy</td><td>Lengthen windows; add a minimum-traffic condition</td><td>Multi-window burn-rate alerts; for low-traffic services, longer windows or synthetic traffic</td></tr>
+<tr><td>SLO missed at month end with no incident declared</td><td>0.3% errors for three weeks from one integration; no slow-burn alerting</td><td>Investigate and fix the integration</td><td>Slow-burn ticket alerts; weekly SLO review; budget-remaining dashboards</td></tr>
+<tr><td>Budget exhausted for two months; launches continue; incidents rise</td><td>No agreed policy; product and engineering incentives misaligned</td><td>Escalate with incident and customer-impact data</td><td>Written, leadership-approved error budget policy; SLOs reviewed in planning</td></tr>
+<tr><td>OCR upload returns 200 but processing takes 3 hours</td><td>SLI was upload availability, not processing timeliness</td><td>Scale workers; prioritise urgent invoices</td><td>Timeliness and freshness SLIs for async work; queue-age alerts tied to SLOs</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Define reliability from the user's perspective: SLIs measure journeys, not machines.</li>
+<li>Pick targets with data and with product, knowing the cost of each nine.</li>
+<li>Use error budgets to make trade-offs explicit: velocity when healthy, reliability focus when burning.</li>
+<li>Alert on burn rate, not raw thresholds. Page fast burns, ticket slow burns.</li>
+<li>Cover async work with timeliness and freshness SLIs.</li>
+<li>Keep the set small and reviewed; retire SLOs that don't drive decisions.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>SLI</div><div>Good events / valid events, measured as close to the user as practical. Latency as a threshold ratio, not an average.</div></div>
+  <div class="fc"><div>SLO</div><div>SLI + target + window, e.g. 99.9% of valid checkouts under 800 ms over a rolling 28 days.</div></div>
+  <div class="fc"><div>Error budget</div><div>1 − SLO. 99.9% of 10M requests = 10,000 bad requests allowed, about 40 minutes of full outage.</div></div>
+  <div class="fc"><div>SLA</div><div>A contract with remedies such as credits. Looser than the internal SLO, with precise definitions and exclusions.</div></div>
+  <div class="fc"><div>Burn rate</div><div>Speed of budget spend relative to the window. 1× uses it all by the window's end; 14.4× for 1 hour spends 2% of a 30-day budget.</div></div>
+  <div class="fc"><div>Multi-window alert</div><div>Long window proves sustained impact, short window proves it's ongoing. Page at 14.4× and 6×, ticket at 1×.</div></div>
+  <div class="fc"><div>Error budget policy</div><div>A written agreement on what happens as budget is consumed, up to a feature freeze, signed off by product and engineering leadership.</div></div>
+  <div class="fc"><div>Dependency ceiling</div><div>Serial dependencies multiply: A × B × C. Design around them with redundancy, caching, async and degradation.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Define SLI, SLO, SLA and error budget with an example.</summary><div class="a">
+<p>Take the place-order journey. <strong>SLI</strong>: the fraction of valid POST /v1/orders requests, measured at the gateway, that return non-5xx within 1 s. <strong>SLO</strong>: that SLI ≥ 99.9% over a rolling 28 days. <strong>Error budget</strong>: 1 − 0.999 = 0.1%; with 2.5M requests in the window, 2,500 may be bad. <strong>SLA</strong>: the external contract, say 99.5% monthly availability with service credits if missed, deliberately looser than the SLO so you act internally long before you owe customers money.</p>
+<p>The budget is what makes it operational: burn-rate alerts page when it's being spent too fast, and the policy decides release behaviour as it runs down.</p>
+</div></details>
+<details class="q"><summary>How do you choose an SLO target?</summary><div class="a">
+<p>Start from users and data. What do users need and notice for this journey (checkout vs an internal dashboard)? What have we actually achieved over the last few months? Set the initial target near current performance, slightly below what you reliably achieve, so the budget is meaningful but not constantly blown.</p>
+<p>Then sanity-check: the cost of each extra nine (99.9% ≈ 43 min/month, 99.99% ≈ 4.4 min); dependency ceilings (you can't beat the product of serial dependencies without redundancy); and business input from product on what reliability is worth versus feature speed. Different journeys get different targets. Review quarterly: if users complain while you're green it's too loose, and if releases are permanently frozen and alerts constant it's too tight.</p>
+</div></details>
+<details class="q"><summary>Why are threshold-based latency SLIs better than average latency?</summary><div class="a">
+<p>Averages hide the tail: 95% of requests at 100 ms and 5% at 6 s average about 400 ms, which looks fine while one user in twenty is timing out. They're also skewed by outliers in confusing ways and can't express "how many users had a bad experience".</p>
+<p>A threshold SLI ("fraction of requests under 800 ms") counts good events directly, maps to user experience, fits the good/valid framework so you get an error budget and burn rate, and aggregates correctly across instances and windows (it's just a ratio of counters, from a histogram bucket like <code>le="0.8"</code>). Multiple thresholds (90% under 300 ms, 99% under 1 s) capture both typical and tail experience.</p>
+</div></details>
+<details class="q"><summary>What is burn rate, and how do multi-window burn-rate alerts work?</summary><div class="a">
+<p>Burn rate = observed error ratio ÷ allowed error ratio (1 − SLO). At 1×, you'd spend exactly the whole budget over the SLO window; at 14.4×, a 30-day budget is gone in about 2 days, and one hour at that rate spends 2%.</p>
+<p>Multi-window alerts pair a long window, which proves the impact is significant and sustained, with a short window (about 1/12 of the long one) that proves it's still happening, so the alert clears quickly after recovery. Typical set for 30 days: page at 14.4× over 1 h and 5 m (2% spent); page at 6× over 6 h and 30 m (5%); ticket at 1× over 3 d and 6 h (10%). Fast catastrophes page within minutes, medium burns page within hours, and slow leaks become tickets instead of a missed SLO at month end. For low-traffic services, add minimum-request conditions or synthetic traffic.</p>
+</div></details>
+<details class="q"><summary>What should happen when a team exhausts its error budget?</summary><div class="a">
+<p>Whatever the pre-agreed error budget policy says. The point is that it's decided in advance, in writing, by engineering, product and leadership, not argued during a crisis. A typical policy: feature freeze for that service except security and reliability fixes until the rolling error ratio is back under the SLO (e.g. the 7-day ratio); postmortems for every budget-consuming incident; engineers reassigned to the top reliability items; exceptions only with joint approval from engineering and product leadership.</p>
+<p>Graduated steps before exhaustion (rollback plans required under 50%, low-risk changes only under 25%) avoid a cliff edge. If budgets are repeatedly exhausted and ignored, escalate with incident and customer-impact data. The alternative is that the SLO becomes decoration.</p>
+</div></details>
+<details class="q"><summary>How would you define SLIs for an asynchronous invoice-processing pipeline?</summary><div class="a">
+<p>Upload endpoint availability isn't enough: users care that invoices get processed on time. I'd define:</p>
+<ul><li><strong>Timeliness</strong>: fraction of uploaded invoices with an OCR result within 10 minutes. Count total and on-time with counters, and have a sweeper count items still pending after 10 minutes as bad, so stuck work burns budget instead of disappearing.</li>
+<li><strong>Completeness or correctness</strong>: fraction processed successfully without manual intervention or dead-lettering.</li>
+<li><strong>Freshness</strong> for downstream views: fraction of minutes where data lag is under X.</li></ul>
+<p>Keep upload availability as a separate SLI. Alert on burn rate for these, plus queue oldest-message age as a leading indicator. Targets like 99% within 10 minutes reflect the business deadline.</p>
+</div></details>
+<details class="q"><summary>Where should SLIs be measured, and what are the trade-offs?</summary><div class="a">
+<p>As close to the user as practical:</p>
+<ul><li><strong>Application server metrics</strong>: easy and precise, but miss LB, DNS, TLS and network failures and requests that never arrived.</li>
+<li><strong>Load balancer or gateway</strong>: catches 502s during deploys and timeouts. Usually the best primary SLI.</li>
+<li><strong>Synthetic probes</strong>: exercise full journeys from outside, including DNS and TLS, and work at zero traffic, but they're a sample of scripted paths and can be flaky.</li>
+<li><strong>RUM</strong>: true user experience including client networks, but noisy (bad Wi-Fi isn't your outage), delayed, and privacy-sensitive.</li></ul>
+<p>Common setup: gateway SLI as the source of truth, synthetics as a cross-check and low-traffic safety net, RUM for frontend performance insight. Validate SLI definitions against support tickets.</p>
+</div></details>
+<details class="q"><summary>How does dependency reliability limit your SLO, and how can you design around it?</summary><div class="a">
+<p>If a request needs A, B and C synchronously, its availability is at most A × B × C: three 99.9% dependencies give about 99.7%. You can't promise 99.95% on top of that.</p>
+<p>Ways around it:</p>
+<ul><li><strong>Redundancy</strong>: multiple providers or replicas, so failures are parallel rather than serial.</li>
+<li><strong>Caching</strong>: serve stale data when a read dependency is down.</li>
+<li><strong>Async</strong>: accept the order and process payment or notification later through a queue or outbox, so the user path doesn't wait.</li>
+<li><strong>Graceful degradation</strong>: hide recommendations rather than fail checkout.</li>
+<li><strong>Timeouts and circuit breakers</strong>, so a slow dependency fails fast.</li></ul>
+<p>Also ask platform teams for internal SLOs on databases, auth and queues so you can plan, and remove dependencies from the critical path where possible.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 57 · Alerting and On-Call</div>
+<section id="oncall" data-toc="Alerting and on-call"><h2>Alerting and on-call</h2>
+
+<h3>The idea</h3>
+<p>Alerting turns telemetry into a human interrupt: "something needs attention, now or soon". On-call is the practice of having engineers available to respond.</p>
+<p>Done well, every page is urgent, important, actionable and real; the responder has runbooks, dashboards and the authority to act; and the load is sustainable. Done badly, alerts fire constantly, most are ignored, real incidents get lost in the noise, and engineers burn out.</p>
+<p>The core rules are simple:</p>
+<ul>
+<li>page on symptoms that affect users, usually SLO burn rates;</li>
+<li>route everything else to tickets or dashboards;</li>
+<li>attach a runbook to every alert;</li>
+<li>keep removing noise.</li>
+</ul>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A good fire alarm rings only for real smoke, loudly, in the right building, and the fire brigade knows the address and the floor plan. A bad one goes off whenever someone makes toast. Soon everyone ignores it, and when there's a real fire nobody leaves. Alert fatigue is the software version of the toast alarm.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TD
+  S["Signals: SLO burn, synthetics, business KPIs"] --> R["Alert rules: severity, for, runbook"]
+  R --> AM["Alertmanager: dedupe, group, inhibit, silence, route"]
+  AM -->|page| PD["PagerDuty / Opsgenie / incident.io"]
+  AM -->|ticket| T["Jira / Linear"]
+  AM -->|info| CH["Chat / dashboard"]
+  PD --> P1["Primary on-call"]
+  P1 -->|"no ack in 5-10 min"| P2["Secondary on-call"]
+  P2 -->|"no ack"| IC["Manager / incident commander"]
+  P1 --> RB["Runbook, dashboards, rollback"]
+</pre>
+
+<h3>What deserves a page</h3>
+<p>A page interrupts sleep and dinner. It must be all four:</p>
+<ol>
+<li><strong>Urgent</strong>: needs action within minutes, not tomorrow.</li>
+<li><strong>Important</strong>: users or the business are affected now, or will be very soon.</li>
+<li><strong>Actionable</strong>: there is something the responder can do.</li>
+<li><strong>Real</strong>: a low false-positive rate.</li>
+</ol>
+<div class="grid2"><div><h4>Good page candidates</h4><ul>
+<li>SLO fast or medium burn on critical journeys (Chapter 56)</li>
+<li>Synthetic checks of critical journeys failing from several locations</li>
+<li>Key business metrics falling off a cliff (orders/min near zero in business hours)</li>
+<li>Imminent, certain failures with short lead time: primary DB disk full in under 2 hours; certificate expiring in under 24 hours with auto-renewal failed</li>
+<li>Security signals needing immediate action: a credential leak, a production admin login from an unknown location</li></ul></div>
+<div><h4>Not page-worthy</h4><ul>
+<li>A single pod restart, high CPU on one node, memory at 75%, unless it hurts users</li>
+<li>Warnings that resolve themselves</li>
+<li>Anything only actionable during business hours</li></ul></div></div>
+
+<div class="sort" data-id="oc-page" data-title="Page or ticket?" data-bins="Page|Ticket|Info only">
+  <p>Decide how each alert should be routed.</p>
+  <ul>
+    <li data-bin="Page">Checkout SLO burning at 14× for the last hour<span class="note">Urgent, user-facing, actionable: the classic page.</span></li>
+    <li data-bin="Ticket">One pod restarted once and is healthy<span class="note">Kubernetes handled it; look at it during the day only if it repeats.</span></li>
+    <li data-bin="Page">Primary DB disk predicted full in 90 minutes<span class="note">Imminent, certain failure with short lead time.</span></li>
+    <li data-bin="Ticket">Replica disk at 80%<span class="note">Needs action within days, not minutes.</span></li>
+    <li data-bin="Ticket">Slow burn: 1× over 3 days on the catalog SLO<span class="note">Real, but there's time to fix it in working hours.</span></li>
+    <li data-bin="Info only">Deployment of orders v2.14.1 completed<span class="note">Context for dashboards and chat, no response needed.</span></li>
+    <li data-bin="Page">Place-order synthetic check failing from 2 of 3 regions for 5 minutes<span class="note">Corroborated, user-facing journey failure.</span></li>
+    <li data-bin="Ticket">CPU on one node at 88% while latency is normal<span class="note">A capacity question, not a user problem.</span></li>
+  </ul>
+</div>
+
+<h3>Severity levels</h3>
+<div class="tbl"><table><thead><tr><th>Severity</th><th>Response</th><th>Channel</th><th>Example</th></tr></thead><tbody>
+<tr><td>Page (critical)</td><td>Immediately, 24/7</td><td>Phone or push via the paging tool</td><td>Checkout SLO fast burn</td></tr>
+<tr><td>Page (business hours)</td><td>Within working hours</td><td>Paging tool with a schedule</td><td>Internal admin tool degraded</td></tr>
+<tr><td>Ticket</td><td>Within days</td><td>Issue tracker, auto-created</td><td>Slow SLO burn; disk 80% on a replica</td></tr>
+<tr><td>Info</td><td>None</td><td>Dashboard or chat</td><td>Deployment completed</td></tr>
+</tbody></table></div>
+
+<h3>Anatomy of a good alert</h3>
+<ul>
+<li><strong>Clear title</strong>, what and where: "Place-order SLO burning fast (14×) in ap-south-1".</li>
+<li><strong>Impact statement</strong>: who's affected and how badly.</li>
+<li><strong>Severity and owner labels</strong>: team, service.</li>
+<li><strong>Links</strong>: runbook, dashboard, recent deploys, log and trace queries.</li>
+<li><strong>Context values</strong>: current value, threshold, duration.</li>
+<li><strong>A <code>for</code> duration</strong> to avoid flapping (the condition must hold for, say, 5 minutes), balanced against detection speed.</li>
+</ul>
+<pre><code>- alert: OrdersQueueOldestMessageTooOld
+  expr: max(queue_oldest_message_age_seconds{queue="invoice-ocr"}) &gt; 900
+  for: 10m
+  labels: { severity: page, team: invoicing, service: ocr-workers }
+  annotations:
+    summary: "Invoice OCR backlog: oldest invoice waiting {{ $value | humanizeDuration }}"
+    impact: "Invoices not processed within the 10-minute SLO; customers' approvals delayed"
+    runbook_url: "https://runbooks.internal/invoicing/ocr-backlog"
+    dashboard: "https://grafana.internal/d/ocr"</code></pre>
+
+<div class="quiz" data-id="oc-anatomy">
+  <p class="qq">An alert says only "HighErrorRate firing". What is the most valuable thing to add first?</p>
+  <ol>
+    <li>A louder notification sound</li>
+    <li>A lower threshold so it fires earlier</li>
+    <li data-correct>An impact statement, owner labels, and links to the runbook and dashboard</li>
+    <li>A second, duplicate alert on another metric</li>
+  </ol>
+  <div class="why"><p>At 3 a.m. the responder needs to know who's hurt, whose system it is and what to do first. Lowering the threshold or duplicating alerts adds noise; context makes the page actionable.</p></div>
+</div>
+
+<h3>Reducing noise</h3>
+<ul>
+<li><strong>Delete alerts nobody acts on.</strong> Fired 20 times last month and every time the responder did nothing? Remove or downgrade it.</li>
+<li><strong>Grouping</strong>: one notification for 40 pods failing the same way (Alertmanager <code>group_by</code>).</li>
+<li><strong>Inhibition</strong>: while "database primary down" fires, suppress the "API errors high" alerts that are its consequences.</li>
+<li><strong>Deduplication</strong>: several Prometheus replicas send the same alert; Alertmanager dedupes.</li>
+<li><strong>Silences and maintenance windows</strong> for planned work, each with an expiry and an owner.</li>
+<li><strong>Hysteresis and <code>for</code> durations</strong> to prevent flapping.</li>
+<li><strong>Dependency-aware alerting</strong>: page the team that owns the failing dependency; inform, don't page, its consumers.</li>
+<li><strong>Measure alert quality</strong>: pages per shift, % actionable, time to acknowledge, after-hours pages. Review weekly.</li>
+</ul>
+
+<div class="quiz" data-id="oc-inhibit">
+  <p class="qq">During a Postgres failover, 8 teams each get paged for their own API errors. Which Alertmanager feature fixes this most directly?</p>
+  <ol>
+    <li>Grouping by alertname</li>
+    <li data-correct>An inhibit rule: while PostgresPrimaryDown fires, suppress other pages in the same region</li>
+    <li>A longer <code>repeat_interval</code></li>
+    <li>Silencing all alerts during business hours</li>
+  </ol>
+  <div class="why"><p>Grouping merges similar alerts into one notification per group, but these are different alerts for different teams. A longer repeat interval only delays reminders. Inhibition expresses "this alert explains those", so only the DB owner gets paged.</p></div>
+</div>
+
+<h3>Routing and escalation</h3>
+<ul>
+<li>Route by <code>team</code> and <code>service</code> labels to the right rotation.</li>
+<li><strong>Escalation policy</strong>: primary → secondary after N minutes unacknowledged → manager or incident commander.</li>
+<li><strong>Follow-the-sun</strong> rotations across time zones reduce night pages for global teams.</li>
+<li>Business-hours or 24/7 schedules per service, based on criticality.</li>
+</ul>
+
+<h3>On-call rotations</h3>
+<p>Healthy practice, in line with Google's SRE books and common industry practice:</p>
+<ul>
+<li><strong>Rotation size</strong>: enough people that each is on call at most about one week in four to six. Small teams should share rotations or go follow-the-sun.</li>
+<li><strong>Primary and secondary</strong> on-call.</li>
+<li><strong>Load target</strong>: a small number of pages per shift. More than that is a reliability problem, not a staffing one.</li>
+<li><strong>Compensation or time off</strong> after heavy nights; never on call while on leave.</li>
+<li><strong>Handoffs</strong>: a written summary at the end of each shift (open issues, ongoing incidents, silences, risky deploys).</li>
+<li><strong>Onboarding</strong>: shadow shifts, then reverse-shadow, before being primary.</li>
+<li><strong>Ownership</strong>: "you build it, you run it", with platform or SRE support.</li>
+<li><strong>Escalate freely</strong>: there's no shame in waking a senior engineer. A slow response costs more.</li>
+</ul>
+
+<h3>Runbooks</h3>
+<p>A runbook is a short, practical guide for one specific alert:</p>
+<ul>
+<li>What the alert means and the user impact.</li>
+<li>First actions to stabilise: roll back, scale, fail over, shed load, toggle a flag (Chapter 71).</li>
+<li>How to diagnose: dashboards, queries, commands.</li>
+<li>Known causes and fixes.</li>
+<li>Escalation contacts.</li>
+<li>Last-reviewed date and owner.</li>
+</ul>
+<p>Link runbooks from the alert definitions, version them, and update them after every incident. Automate repeated steps: scripts, chatops buttons, and careful auto-remediation for well-understood cases.</p>
+
+<h3>Auto-remediation (carefully)</h3>
+<p>Automate fixes that are <strong>safe, well understood and reversible</strong>: restart a stuck worker, clean temp files, scale out when queues grow. Guardrails: rate limits on the automation, a notification whenever it acts, and escalation if it doesn't fix the problem. Automation that hides chronic problems, or fights humans during an incident, does harm.</p>
+
+<div class="quiz" data-id="oc-auto">
+  <p class="qq">A script restarts the OCR worker whenever its queue age exceeds 10 minutes. It has run 40 times this week and nobody noticed. What's the problem?</p>
+  <ol>
+    <li>Nothing: the automation is working as designed</li>
+    <li>It should restart the worker even sooner</li>
+    <li data-correct>It's hiding a chronic problem: there's no rate limit, no notification and no escalation when restarts don't stick</li>
+    <li>Restarts should be done by hand to build on-call experience</li>
+  </ol>
+  <div class="why"><p>Forty restarts means an underlying bug (a leak, a stuck dependency) that nobody is fixing. Good auto-remediation tells humans when it acts, caps how often it can act, and escalates when it isn't solving the problem.</p></div>
+</div>
+
+<h3>The human side</h3>
+<ul>
+<li>Alert fatigue causes missed incidents and burnout. Treat on-call health as a reliability metric.</li>
+<li>Psychological safety: responders must feel free to roll back, escalate or declare an incident without blame.</li>
+<li>Post-incident reviews feed alert and runbook improvements (Chapter 70).</li>
+</ul>
+
+<h3>Worked example: cleaning up a noisy alert setup</h3>
+<p>Illustrative numbers. A team of 6 gets about <strong>140 pages a week</strong>: CPU &gt; 80% on any pod (45), single pod restarts (30), 5xx count &gt; 10/min on any endpoint (25), disk &gt; 70% (15), assorted (25). Most self-resolve. Twice, real incidents were missed because the responder had muted the phone.</p>
+<details class="try"><summary>Try it yourself first: what would you change? Then reveal the plan.</summary>
+<ol>
+<li>Replace the 5xx count alert with <strong>SLO burn-rate alerts</strong> for the 4 critical journeys (pages) plus slow-burn tickets.</li>
+<li><strong>Remove CPU and pod-restart pages.</strong> Keep them as dashboard panels and as ticket alerts only when sustained: CPU throttling &gt; 50% for 1 hour; crash loops &gt; 15 minutes.</li>
+<li><strong>Disk</strong>: page only when <code>predict_linear</code> says full within 4 hours on stateful systems; ticket at 80%.</li>
+<li>Add <strong>inhibition rules</strong> so a DB outage doesn't also page for every dependent API.</li>
+<li>Add <strong>synthetic checks</strong> for login and place-order from 3 regions; page if 2 of 3 fail for 5 minutes.</li>
+<li>Every remaining page gets a <strong>runbook link</strong>; weekly alert review in the team meeting.</li>
+</ol>
+<p><strong>After 4 weeks</strong>: about 6 pages a week, nearly all actionable. Mean time to acknowledge fell from 14 to 4 minutes.</p>
+</details>
+
+<p>Alertmanager routing, grouping and inhibition:</p>
+<pre><code>route:
+  receiver: default-slack
+  group_by: [alertname, service, region]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+  - matchers: [severity="page"]
+    receiver: pagerduty-by-team
+    routes:
+    - matchers: [team="invoicing"]
+      receiver: pagerduty-invoicing
+    - matchers: [team="orders"]
+      receiver: pagerduty-orders
+  - matchers: [severity="ticket"]
+    receiver: jira-tickets
+
+inhibit_rules:
+- source_matchers: [alertname="PostgresPrimaryDown"]
+  target_matchers: [severity="page"]
+  equal: [region]          # suppress other pages in the same region while the primary is down
+
+receivers:
+- name: pagerduty-orders
+  pagerduty_configs: [{ routing_key: "&lt;orders-integration-key&gt;", severity: critical }]
+- name: jira-tickets
+  webhook_configs: [{ url: "https://alerts-to-jira.internal/hook" }]
+- name: default-slack
+  slack_configs: [{ api_url: "&lt;webhook&gt;", channel: "#alerts-info" }]</code></pre>
+<p>A dead man's switch proves the alerting pipeline itself works:</p>
+<pre><code>- alert: Watchdog
+  expr: vector(1)                 # always firing
+  labels: { severity: none }
+  annotations: { summary: "Alerting pipeline heartbeat" }
+# Route Watchdog to an external heartbeat monitor that pages if heartbeats STOP arriving.</code></pre>
+<p>A synthetic check for place-order, a k6 script run every minute from several regions:</p>
+<pre><code>import http from "k6/http";
+import { check } from "k6";
+export const options = { thresholds: { checks: ["rate&gt;0.99"] } };
+export default function () {
+  const login = http.post("https://api.example.com/v1/test/login", JSON.stringify({ user: "synthetic-1" }),
+                          { headers: { "Content-Type": "application/json" } });
+  const token = login.json("token");
+  const res = http.post("https://api.example.com/v1/orders",
+    JSON.stringify({ supplierId: "synthetic-supplier", items: [{ sku: "TEST-1", qty: 1 }], dryRun: true }),
+    { headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json",
+                 "Idempotency-Key": `${__VU}-${Date.now()}` } });
+  check(res, { "order accepted": (r) =&gt; r.status === 201, "fast": (r) =&gt; r.timings.duration &lt; 1000 });
+}</code></pre>
+<p>Use dedicated synthetic tenants and <code>dryRun</code> flags so synthetic orders never reach real suppliers.</p>
+<p>An on-call handoff note:</p>
+<pre><code>## On-call handoff — Orders team — 2026-11-27
+- Ongoing: none. Last incident INC-412 (PSP latency) resolved 11-25; follow-ups in OPS-990, OPS-991.
+- Silences active: `DiskUsageHigh` on pg-replica-2 until 11-28 10:00 (resize scheduled, owner: Ravi).
+- Risky changes this week: PG 16 minor upgrade Thu 02:00 IST (runbook RB-PG-UPG).
+- Noisy alerts noticed: `KafkaConsumerLagHigh` for search-indexer flapped 6×; ticket OPS-1002 to tune.
+- Pages this shift: 3 (2 actionable, 1 false positive — see OPS-1002).</code></pre>
+
+<div class="widget" data-widget="nines" data-title="Which error rates should page?"><p>With a 99.9% target, try 0.1%, 0.6% and 1.5% errors. Only around 1.44% and up (14.4×) should page within the hour; 0.6% (6×) pages over 6 hours; 0.1% (1×) is a ticket. This is how a 5xx-count alert becomes a burn-rate alert.</p></div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Prometheus Alertmanager</td><td>Grouping, inhibition, silences, routing; free</td><td>Config-file driven; no on-call scheduling</td><td>Prometheus-based stacks</td></tr>
+<tr><td>Grafana Alerting</td><td>Multi-datasource alerts, UI, contact points</td><td>Another place to manage rules</td><td>Grafana-centric stacks</td></tr>
+<tr><td>PagerDuty</td><td>Mature scheduling, escalation, integrations, analytics</td><td>Cost</td><td>Most companies with 24/7 on-call</td></tr>
+<tr><td>Opsgenie / Jira Service Management</td><td>Scheduling, escalation, Atlassian integration</td><td>Atlassian announced Opsgenie's consolidation into JSM/Compass; check current plans</td><td>Atlassian shops</td></tr>
+<tr><td>incident.io / FireHydrant / Rootly</td><td>Incident workflows in Slack, on-call (incident.io, Rootly), postmortems</td><td>Newer; overlapping features</td><td>Integrated incident response</td></tr>
+<tr><td>Grafana OnCall / Grafana IRM</td><td>Scheduling integrated with Grafana</td><td>Check current open-source status and Cloud offering</td><td>Grafana Cloud users</td></tr>
+<tr><td>CloudWatch alarms / Cloud Monitoring / Azure Monitor alerts</td><td>Built in, no extra tools</td><td>Limited routing and scheduling</td><td>Simple setups, or as signal sources</td></tr>
+<tr><td>Synthetic monitoring (Checkly, k6, Datadog, Pingdom, UptimeRobot)</td><td>External user-journey checks</td><td>Scripts need maintenance</td><td>Critical journeys and public endpoints</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="oc-noise" data-title="The page nobody saw">
+  <div class="step" data-step="start">
+    <p>Monday postmortem: a 2-hour overnight outage of place-order. The SLO alert fired at 01:12 but nobody acknowledged it until 03:05. The primary's phone was on silent after a week of 150 pages, mostly CPU and pod-restart alerts. There is no escalation policy. What's your first change?</p>
+    <button data-go="blame">Formally warn the primary for missing the page</button>
+    <button data-go="escalate">Configure escalation to a secondary after 5 to 10 minutes, and override do-not-disturb for critical pages</button>
+    <button data-go="more">Add more alerts so something gets through</button>
+  </div>
+  <div class="step" data-step="blame" data-end="bad"><p>The system trained the engineer to ignore pages. Blame destroys psychological safety, people start hiding mistakes, and the next noisy week ends the same way. Fix systems, not people.</p></div>
+  <div class="step" data-step="more" data-end="bad"><p>More alerts is more toast. The phone was silenced <em>because</em> of volume; adding pages makes it worse.</p></div>
+  <div class="step" data-step="escalate">
+    <p>Escalation is in place. The pages are still 150 a week. Next?</p>
+    <button data-go="staff">Hire two more people for the rotation</button>
+    <button data-go="clean">Delete or downgrade unactioned alerts, move CPU and restarts to tickets, page on SLO burn and synthetics, add inhibition, review weekly</button>
+    <button data-go="threshold">Raise every threshold by 20%</button>
+  </div>
+  <div class="step" data-step="staff" data-end="meh"><p>Spreading noise over more people lowers per-person load but leaves every page as junk. High page volume is a reliability and alert-design problem, not a staffing one.</p></div>
+  <div class="step" data-step="threshold" data-end="meh"><p>Fewer pages, but the alerts still measure causes, not user harm. Some real problems now slip under the new thresholds while noisy ones still fire.</p></div>
+  <div class="step" data-step="clean" data-end="good"><p>Right. Every remaining page is urgent, important, actionable and real. A team that did this went from about 140 pages a week to about 6, and time to acknowledge fell from 14 to 4 minutes. Tracking pages per shift as a team KPI keeps it that way.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>2-hour overnight outage; the alert fired but wasn't acknowledged</td><td>Phone on silent after weeks of noise; no escalation policy</td><td>Escalate manually; restore service</td><td>Escalate to secondary after 5 to 10 min; reduce noise; paging tool overrides do-not-disturb; on-call health reviews</td></tr>
+<tr><td>250 pages in 3 minutes across 8 teams during a DB failover</td><td>Every service has its own error alerts; no inhibition or dependency awareness</td><td>Incident commander silences consequential alerts; focus on the DB</td><td>Inhibition rules, SLO paging per journey, the dependency-owning team gets the page</td></tr>
+<tr><td>Customer-reported outage; Alertmanager had been down for 3 days</td><td>No monitoring of the monitoring</td><td>Restore Alertmanager</td><td>Watchdog to an external heartbeat service; HA Alertmanager cluster; alerts on rule evaluation failures</td></tr>
+<tr><td>Runbook points to a decommissioned failover script; recovery delayed 40 min</td><td>Runbooks not maintained after architecture changes</td><td>Escalate to someone who knows the current setup</td><td>Runbook owners and review dates; updates in change management and postmortem actions; game days that exercise runbooks</td></tr>
+<tr><td>Two engineers leave citing on-call stress; the rotation is down to 3</td><td>Chronic page volume, no compensation, no investment in root causes</td><td>Temporary help from other teams or SRE; aggressive noise reduction</td><td>Pages per shift as a team KPI; error budget policy that prioritises reliability; compensation and time off; larger or shared rotations</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Every page must be urgent, important, actionable and real. Ruthlessly delete or downgrade the rest.</li>
+<li>Page on symptoms (SLO burn, synthetics, business KPIs); use cause alerts for tickets and diagnosis.</li>
+<li>Design routing, grouping, inhibition and escalation as carefully as code.</li>
+<li>Runbooks and dashboards are part of the alert: owned and maintained.</li>
+<li>On-call health is a reliability metric. Fix systems, not people.</li>
+<li>Monitor the alerting pipeline itself.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>The four page tests</div><div>Urgent, important, actionable, real. Fail any one and it's a ticket or a dashboard panel.</div></div>
+  <div class="fc"><div>Best page sources</div><div>SLO burn-rate alerts, multi-location synthetic checks, business KPIs falling off a cliff, imminent certain failures.</div></div>
+  <div class="fc"><div>Grouping</div><div>Merge many similar alerts (40 pods, same failure) into one notification, via group_by.</div></div>
+  <div class="fc"><div>Inhibition</div><div>While a root-cause alert fires (DB primary down), suppress the alerts it causes (API errors) in the same scope.</div></div>
+  <div class="fc"><div>Silence</div><div>A temporary mute for planned work, with an expiry and an owner.</div></div>
+  <div class="fc"><div>Watchdog</div><div>An always-firing alert sent to an external heartbeat service, which pages if heartbeats stop: monitoring the monitoring.</div></div>
+  <div class="fc"><div>Runbook</div><div>Meaning and impact, first stabilising actions, diagnosis steps, known causes, escalation contacts, owner and review date.</div></div>
+  <div class="fc"><div>Healthy rotation</div><div>On call at most about 1 week in 4 to 6, primary and secondary, written handoffs, shadowing, time off after heavy nights.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>What makes an alert worth paging someone for?</summary><div class="a">
+<p>It must pass four tests: <strong>urgent</strong> (needs action in minutes), <strong>important</strong> (users or the business are affected now or imminently), <strong>actionable</strong> (the responder can do something) and <strong>real</strong> (low false-positive rate). In practice that means SLO fast and medium burn on critical journeys, synthetic journey checks failing from several locations, business KPIs collapsing (orders near zero at midday), imminent certain failures with short lead time (primary disk full in under 2 hours, a certificate expiring with renewal failed), and urgent security signals.</p>
+<p>Single pod restarts, one hot node, self-resolving warnings and business-hours-only work go to tickets or dashboards. Every page also needs context: impact, owner and a runbook link.</p>
+</div></details>
+<details class="q"><summary>How would you reduce alert noise for a team receiving 100+ pages a week?</summary><div class="a">
+<p>Start with data: export a month of pages by alert name, whether anyone acted, time of day and time to resolve. Usually a handful of alerts produce most of the volume. Then:</p>
+<ul><li>Delete or downgrade alerts nobody acts on.</li>
+<li>Replace cause alerts (CPU, restarts, raw 5xx counts) with SLO burn-rate pages for the few critical journeys, plus slow-burn tickets.</li>
+<li>Keep causes as dashboard panels or sustained-condition tickets.</li>
+<li>Convert threshold alerts like disk % into predictive ones (<code>predict_linear</code> full within 4 h).</li>
+<li>Add grouping, inhibition (a DB outage shouldn't page every API team) and <code>for</code> durations.</li>
+<li>Add multi-region synthetics for key journeys.</li>
+<li>Give every remaining page a runbook.</li></ul>
+<p>Finally, institutionalise it: a weekly alert review and pages-per-shift as a team KPI. A realistic outcome is going from about 140 to about 6 pages a week with faster acknowledgement.</p>
+</div></details>
+<details class="q"><summary>Explain grouping, inhibition and silences in Alertmanager.</summary><div class="a">
+<p><strong>Grouping</strong> (<code>group_by</code>, <code>group_wait</code>, <code>group_interval</code>) batches alerts with the same label values into one notification: 40 pods failing the same way in one service and region produce one page listing all 40.</p>
+<p><strong>Inhibition</strong> (<code>inhibit_rules</code>) suppresses target alerts while a source alert is firing, when specified labels match. For example, while <code>PostgresPrimaryDown</code> fires, mute other <code>severity=page</code> alerts with the same <code>region</code>, because they're consequences.</p>
+<p><strong>Silences</strong> are time-bounded, manual mutes matching label selectors, used for planned maintenance or a known issue, and should always have an owner, a comment and an expiry.</p>
+<p>Related: <strong>deduplication</strong> of identical alerts from HA Prometheus replicas, and <code>repeat_interval</code> for re-notification.</p>
+</div></details>
+<details class="q"><summary>What should a good runbook contain?</summary><div class="a">
+<ul><li>What the alert means and the user impact.</li>
+<li>First actions to stabilise, before diagnosing: roll back, scale, fail over, shed load, toggle a flag.</li>
+<li>Diagnosis: links to the specific dashboards, PromQL/LogQL/TraceQL queries and commands.</li>
+<li>Known causes and their fixes.</li>
+<li>Escalation contacts and when to declare an incident.</li>
+<li>Owner and last-reviewed date.</li></ul>
+<p>It's short and practical, linked from the alert annotation, version-controlled next to the alert definitions, updated after every incident and architecture change, and exercised in game days so it doesn't rot. Steps that are always repeated become scripts or chatops buttons.</p>
+</div></details>
+<details class="q"><summary>How do you know your alerting pipeline is working?</summary><div class="a">
+<p>Monitor it end to end, from outside. A <strong>Watchdog</strong> alert (<code>expr: vector(1)</code>, always firing) flows through Prometheus → Alertmanager → an external dead man's switch service, which pages through an independent path if the heartbeat stops. That catches a down Prometheus, Alertmanager, routing or integration.</p>
+<p>Also: run Alertmanager as an HA cluster; alert on rule evaluation failures, scrape failures, Alertmanager notification failures (<code>alertmanager_notifications_failed_total</code>) and remote-write lag; test routes when config changes (<code>amtool</code>); periodically send test pages through each team's route; and check in game days that injected faults actually page the right person.</p>
+</div></details>
+<details class="q"><summary>How would you design an on-call rotation for a team of six across two time zones?</summary><div class="a">
+<p>Use the time zones: <strong>follow-the-sun</strong>, with each half covering its own daytime (roughly 12-hour shifts), so nobody routinely gets night pages. With three people per zone, each person would be on call one week in three, too frequent by the one-in-four-to-six guideline. So either make primaries weekly alternating across the whole six with a secondary from the other zone, or join a shared rotation with a sibling team or SRE to reach a one-in-five or six cadence.</p>
+<p>Always have a primary and a secondary, with escalation to the secondary after 5 to 10 minutes and then to the manager or incident commander. Add written handoffs at each zone boundary (open issues, silences, risky deploys), shadow then reverse-shadow onboarding, compensation or time off after heavy shifts, and nobody on call while on leave. Track pages per shift and after-hours pages; if load is high, fix the alerts and the reliability, not the headcount.</p>
+</div></details>
+<details class="q"><summary>When is auto-remediation appropriate, and what are its risks?</summary><div class="a">
+<p>Appropriate when the fix is <strong>safe, well understood and reversible</strong>, and the failure mode is known: restart a stuck worker, clear temp files, scale out when the queue grows, fail a health-checked instance out of rotation.</p>
+<p>Risks:</p>
+<ul><li>It hides chronic problems: 40 restarts a week while nobody fixes the leak.</li>
+<li>It can amplify incidents: restarts that cause thundering herds, or scale-outs that overload a database.</li>
+<li>It can fight humans who are mid-mitigation.</li>
+<li>It can act on bad signals.</li></ul>
+<p>Guardrails: rate limits and circuit breakers on the automation, a notification every time it acts, escalation to a human if the problem persists, an easy kill switch during incidents, and counting automated actions as a signal for root-cause work.</p>
+</div></details>
+<details class="q"><summary>How do symptom-based and cause-based alerts differ, and how should each be used?</summary><div class="a">
+<p><strong>Symptom-based</strong> alerts describe what users experience: SLO burn on errors and latency, synthetic journey failures, business KPIs. They catch any cause, including ones nobody predicted, and each firing means real harm, so they're the right source for pages.</p>
+<p><strong>Cause-based</strong> alerts describe internal conditions: CPU, memory, pod restarts, replica lag, disk %. They're often noisy (the system tolerates them) and incomplete (you can't enumerate every cause). Use them for dashboards and diagnosis once a symptom fires, for tickets on sustained conditions, and for pages only when they predict imminent, certain user impact with a short lead time (disk full in 2 hours on the primary, certificate expiry with renewal failed).</p>
+</div></details>
+</section>

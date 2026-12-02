@@ -1,0 +1,1029 @@
+<div class="callout key"><span class="lbl">In this phase</span><p>You will be able to decide what to cache, where, and for how long; keep caches correct when data changes; run Redis safely in production; and push traffic to the edge with Memcached and CDNs without leaking personal data.</p></div>
+
+<div class="part-label">Chapter 9 · Caching Fundamentals</div>
+<section id="caching" data-toc="Caching fundamentals"><h2>Caching fundamentals</h2>
+
+<h3>The idea</h3>
+<p>A cache is a small, fast store that keeps copies of data you will probably need again. Instead of fetching or computing from the slow, expensive original every time, you read the copy.</p>
+<p>Caches are everywhere: the CPU, the browser, the CDN, your process memory, Redis, and inside the database itself. A good cache can turn a 50 ms database query into a 0.5 ms lookup and cut database load by 90% or more.</p>
+<p>The price is that every cache is a copy, and copies go stale. Caching always comes down to two hard questions:</p>
+<ul>
+  <li><strong>What do we keep, and for how long?</strong></li>
+  <li><strong>How do we keep the copies correct when the original changes?</strong></li>
+</ul>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A chef keeps salt, oil and chopped onions on the counter instead of in the storeroom downstairs. The counter takes a second; the storeroom takes two minutes. The counter is small, so only the most-used items live there. When it fills up, the least-used item goes back down (<strong>eviction</strong>). If the storeroom gets a better olive oil, the bottle on the counter is <strong>stale</strong> until someone swaps it (<strong>invalidation</strong>).</p></div>
+
+<h3>How the layers connect</h3>
+<p>A request can be answered at any of these layers. Each layer you pass is slower and more expensive than the one before.</p>
+<pre class="mermaid">
+flowchart TD
+  U[User] --> B[Browser cache]
+  B --> CDN[CDN edge cache]
+  CDN --> RP["Reverse proxy cache"]
+  RP --> APP[App server]
+  APP --> L1["In-process cache (L1)"]
+  APP --> L2["Redis / Memcached (L2)"]
+  APP --> DB[(Database)]
+  DB --> BP["Buffer pool / page cache"]
+</pre>
+
+<h3>Why caching works: locality and skew</h3>
+<p>Caches work because real access patterns are not uniform.</p>
+<ul>
+  <li><strong>Temporal locality:</strong> something used recently will likely be used again soon (a trending product).</li>
+  <li><strong>Spatial locality:</strong> things near recently used data get used next (the next page of results).</li>
+  <li><strong>Skew (power law, or Zipf distribution):</strong> a small fraction of items gets most of the traffic. Often the top 1 to 20% of keys take the large majority of reads.</li>
+</ul>
+<p>If access were truly random across a huge dataset, a cache would help very little.</p>
+
+<h3>Key measures</h3>
+<div class="tbl"><table><thead><tr><th>Measure</th><th>Meaning</th></tr></thead><tbody>
+<tr><td>Hit ratio</td><td>hits ÷ (hits + misses). At 95%, only 5% of reads reach the database.</td></tr>
+<tr><td>Miss penalty</td><td>How long the slow path takes when you miss.</td></tr>
+<tr><td>Effective latency</td><td>hit_ratio × hit_time + miss_ratio × (hit_time + miss_penalty)</td></tr>
+</tbody></table></div>
+<p>Example numbers: hit time 1 ms, miss penalty 50 ms.</p>
+<div class="tbl"><table><thead><tr><th>Hit ratio</th><th>Effective latency</th><th>Share of reads hitting the DB</th></tr></thead><tbody>
+<tr><td>80%</td><td>0.8 × 1 + 0.2 × 51 = 11 ms</td><td>20%</td></tr>
+<tr><td>95%</td><td>0.95 × 1 + 0.05 × 51 = 3.5 ms</td><td>5%</td></tr>
+<tr><td>99%</td><td>0.99 × 1 + 0.01 × 51 = 1.5 ms</td><td>1%</td></tr>
+</tbody></table></div>
+<div class="callout key"><span class="lbl">Key idea</span><p>Think in <em>miss</em> ratio, not hit ratio. Going from 80% to 99% hits cuts database load 20×. Small gains at the top end matter enormously.</p></div>
+
+<div class="quiz" data-id="c9-hit">
+  <p class="qq">Your cache hit ratio improves from 95% to 99%. Roughly what happens to the read load on the database?</p>
+  <ol>
+    <li>It drops by about 4%</li>
+    <li>It drops by about 40%</li>
+    <li data-correct>It drops to about one fifth</li>
+    <li>It stays about the same, only latency improves</li>
+  </ol>
+  <div class="why"><p>The database sees the misses. Misses go from 5% of reads to 1%, a 5× reduction. The tempting "4%" answer looks at the hit ratio, but what the database feels is the miss ratio.</p></div>
+</div>
+
+<h3>What to cache</h3>
+<div class="grid2"><div><h4>Good candidates</h4><ul>
+<li>Read-heavy data that rarely changes: product catalog, configuration, permissions, country lists.</li>
+<li>Expensive computations: dashboard aggregates, rendered HTML, recommendation results.</li>
+<li>Slow external calls: currency rates, third-party lookups (respect their terms).</li>
+<li>Cache-like uses of Redis: sessions, rate-limit counters.</li>
+</ul></div><div><h4>Bad candidates</h4><ul>
+<li>Data that must be exactly current for correctness, like an account balance before a withdrawal. Read the source of truth.</li>
+<li>Data that is rarely re-read. It only pollutes the cache.</li>
+<li>Highly personalised data with low reuse, unless per-user caching really pays off.</li>
+</ul></div></div>
+
+<h3>Where to cache</h3>
+<div class="tbl"><table><thead><tr><th>Layer</th><th>Examples</th><th>Latency</th><th>Shared?</th><th>Typical use</th></tr></thead><tbody>
+<tr><td>Client / browser</td><td>HTTP cache, service workers, mobile local DB</td><td>0 ms (local)</td><td>No, per user</td><td>Static assets, API responses with <code>Cache-Control</code></td></tr>
+<tr><td>CDN / edge</td><td>Cloudflare, CloudFront, Fastly, Akamai</td><td>A few ms from the user</td><td>Per edge location</td><td>Static files, public API responses, images</td></tr>
+<tr><td>Reverse proxy</td><td>Nginx or Varnish cache</td><td>&lt;1 ms + network</td><td>Per proxy</td><td>Whole HTTP responses</td></tr>
+<tr><td>In-process (L1)</td><td>Caffeine, Guava, lru-cache, <code>functools.lru_cache</code>, ristretto (Go)</td><td>Nanoseconds to µs</td><td>No, per instance</td><td>Hot config, small reference data</td></tr>
+<tr><td>Distributed (L2)</td><td>Redis, Memcached, Valkey, Hazelcast</td><td>~0.2 to 1 ms in the same zone</td><td>Yes</td><td>Shared objects, sessions, query results</td></tr>
+<tr><td>Database internal</td><td>Buffer pool, page cache, query cache</td><td>Inside the DB</td><td>Yes</td><td>Automatic; tune its memory</td></tr>
+</tbody></table></div>
+<p>A common production setup is <strong>two-level caching</strong>: a small L1 in each process for very hot keys with a short TTL, backed by a shared L2 such as Redis.</p>
+
+<div class="quiz" data-id="c9-where">
+  <p class="qq">Tenant configuration is read on every request, is a few KB per tenant, and can be up to 30 seconds stale. Where is the best place to cache it?</p>
+  <ol>
+    <li>Only in Redis, so every instance sees the same copy</li>
+    <li data-correct>An in-process L1 cache with a short TTL, optionally backed by Redis</li>
+    <li>At the CDN with a long max-age</li>
+  </ol>
+  <div class="why"><p>Read on every request, small, and tolerant of 30 s of staleness: that is exactly what an L1 is for. It costs nanoseconds instead of a network round trip. Redis alone works but adds ~0.5 ms to every request for no benefit. The CDN is the wrong layer for internal config.</p></div>
+</div>
+
+<h3>Read and write patterns</h3>
+<p>Chapter 37 covers these as patterns in depth. The short version:</p>
+<div class="tbl"><table><thead><tr><th>Pattern</th><th>How it works</th><th>Note</th></tr></thead><tbody>
+<tr><td>Cache-aside (lazy loading)</td><td>App checks the cache; on a miss it reads the DB and fills the cache.</td><td>The most common.</td></tr>
+<tr><td>Read-through</td><td>The cache library loads from the DB itself on a miss.</td><td>Same idea, less app code.</td></tr>
+<tr><td>Write-through</td><td>Writes go to the cache and the DB together.</td><td>Cache always warm for written keys.</td></tr>
+<tr><td>Write-behind (write-back)</td><td>Writes go to the cache; it flushes to the DB later in batches.</td><td>Fast but risky: a cache crash loses writes.</td></tr>
+<tr><td>Refresh-ahead</td><td>The cache refreshes popular keys before they expire.</td><td>Avoids misses on hot keys.</td></tr>
+</tbody></table></div>
+
+<h3>Expiration (TTL)</h3>
+<p>A TTL (time to live) says how long an entry is valid. It is your <strong>safety net</strong>: even if invalidation fails, stale data eventually disappears.</p>
+<p>Choosing a TTL is a business question: <em>how stale can this be?</em> Example answers:</p>
+<ul>
+  <li>Product price on a listing page: maybe 60 s (it is re-checked at checkout).</li>
+  <li>User permissions: 30 to 60 s, or invalidate on change.</li>
+  <li>Country list: 24 hours.</li>
+</ul>
+<div class="callout tip"><span class="lbl">Tip</span><p><strong>Add jitter to TTLs.</strong> If 10,000 keys are cached at the same moment with the same 300 s TTL, they all expire together and hit the database at once. Use <code>ttl = 300 + random(0, 60)</code>.</p></div>
+
+<h3>Eviction policies</h3>
+<p>When the cache is full, something must go.</p>
+<div class="tbl"><table><thead><tr><th>Policy</th><th>Evicts</th><th>Good for</th><th>Weakness</th></tr></thead><tbody>
+<tr><td>LRU (least recently used)</td><td>The item unused for the longest time</td><td>General workloads</td><td>A one-time scan can flush the hot items</td></tr>
+<tr><td>LFU (least frequently used)</td><td>The item used least often</td><td>Stable popularity (top products)</td><td>Slow to adapt to new trends unless counts decay</td></tr>
+<tr><td>FIFO</td><td>The oldest inserted</td><td>Simplicity</td><td>Ignores usage entirely</td></tr>
+<tr><td>Random</td><td>Any item</td><td>Very cheap</td><td>Unpredictable</td></tr>
+<tr><td>TTL-based</td><td>Items closest to expiry</td><td>When TTLs encode value</td><td>Only as good as your TTL choices</td></tr>
+<tr><td>W-TinyLFU (Caffeine)</td><td>Combines recency and frequency, with an admission filter</td><td>Excellent hit ratio on many workloads</td><td>More complex</td></tr>
+</tbody></table></div>
+<p>Redis offers <code>allkeys-lru</code>, <code>allkeys-lfu</code>, <code>volatile-lru</code> (only keys with a TTL), <code>volatile-ttl</code> and <code>noeviction</code> (Chapter 10). Memcached runs an LRU per slab class.</p>
+
+<div class="widget" data-widget="cache" data-title="Eviction policies under skew"><p>Compare LRU, LFU and FIFO. Raise the Zipf skew and watch hit ratio climb; then turn on scan pollution and see which policy loses its hot keys.</p></div>
+
+<div class="quiz" data-id="c9-evict">
+  <p class="qq">A nightly report job reads every product once. The next morning the product-page cache hit ratio has collapsed. Which policy was most likely in use?</p>
+  <ol>
+    <li data-correct>LRU</li>
+    <li>LFU</li>
+    <li>W-TinyLFU</li>
+  </ol>
+  <div class="why"><p>A one-time scan makes every scanned item "most recently used", so LRU evicts the genuinely hot items to make room. LFU and W-TinyLFU look at frequency, so items read once do not push out items read thousands of times; W-TinyLFU's admission filter is built to reject exactly this kind of one-hit traffic.</p></div>
+</div>
+
+<h3>Invalidation: the hard part</h3>
+<p>Phil Karlton's quip says there are only two hard things in computer science: cache invalidation and naming things. When the source data changes, your options are:</p>
+<ol>
+  <li><strong>Let the TTL expire it.</strong> Simplest. Data is stale for up to one TTL.</li>
+  <li><strong>Delete on write.</strong> After updating the DB, delete the cache key; the next read reloads it. Safer than updating the key.</li>
+  <li><strong>Update on write.</strong> After updating the DB, write the new value to the cache. Risks races between concurrent writers.</li>
+  <li><strong>Event-driven invalidation.</strong> Publish a change event (or use CDC from the database) and have a consumer delete keys. Works across services (Chapter 37).</li>
+  <li><strong>Versioned keys.</strong> Put a version in the key: <code>product:42:v17</code>. Bumping the version makes old entries unreachable. Ideal for CDNs and immutable assets like <code>app.3f9a1c.js</code>.</li>
+</ol>
+
+<h4>The classic cache-aside race</h4>
+<pre class="mermaid">
+sequenceDiagram
+  participant A as Request A (read)
+  participant C as Cache
+  participant D as DB
+  participant B as Request B (write)
+  A->>C: get product (miss)
+  A->>D: read price = 100
+  B->>D: update price = 120
+  B->>C: delete key
+  A->>C: set price = 100 (stale!)
+  Note over C: Serves 100 until TTL expires
+</pre>
+<p>Request A was slow. It read the old value, and wrote it into the cache <em>after</em> B's delete. Mitigations:</p>
+<ul>
+  <li>Short TTLs, so the damage is bounded.</li>
+  <li>Delete the key after the DB commit, and optionally again after a short delay (<strong>delayed double delete</strong>).</li>
+  <li>Version checks: only write to the cache if your version is newer than what is there.</li>
+  <li>A single writer that updates the cache from CDC events in commit order.</li>
+</ul>
+
+<div class="quiz" data-id="c9-race">
+  <p class="qq">Why is "delete the key after the write" usually preferred over "write the new value into the cache"?</p>
+  <ol>
+    <li>Deleting is faster than setting in Redis</li>
+    <li data-correct>Two concurrent writers updating the cache can land in the wrong order and leave an old value; a delete just forces a fresh reload</li>
+    <li>It removes the cache-aside race completely</li>
+  </ol>
+  <div class="why"><p>With update-on-write, writer 1 and writer 2 can commit to the DB in one order and set the cache in the other, leaving the older value cached. A delete has no value to get wrong. But it does <em>not</em> remove every race: the slow-reader race above still exists, which is why TTLs, double delete or version checks remain useful.</p></div>
+</div>
+
+<h3>Thundering herd / cache stampede</h3>
+<p>When a hot key expires, hundreds of requests miss at the same moment and all hit the database to rebuild it. Fixes:</p>
+<ul>
+  <li><strong>Request coalescing / single flight:</strong> only one request rebuilds; the others wait for its result.</li>
+  <li><strong>Locks:</strong> a short Redis lock, <code>SET key:lock NX PX 5000</code>, so one process rebuilds.</li>
+  <li><strong>Stale-while-revalidate:</strong> serve the slightly stale value while one request refreshes in the background.</li>
+  <li><strong>Probabilistic early expiration:</strong> each request has a small chance to refresh before expiry, growing as expiry approaches (the XFetch algorithm by Vattani, Chierichetti and Lowenstein).</li>
+  <li><strong>TTL jitter</strong>, so many keys don't expire together.</li>
+</ul>
+<p>Chapter 76 treats stampedes as incidents.</p>
+
+<h3>Negative caching</h3>
+<p>If many requests ask for something that does not exist (product 999999), every one goes to the database. Cache the "not found" result too, with a short TTL. This also blunts attackers who request random IDs. A <strong>Bloom filter</strong> (Chapter 41) can answer "definitely not present" even more cheaply.</p>
+
+<h3>Cache keys</h3>
+<ul>
+  <li><strong>Namespaced:</strong> <code>svc:entity:id</code>, for example <code>catalog:product:42</code>.</li>
+  <li><strong>Complete:</strong> include everything that changes the result: tenant, language, currency, API version. Forgetting the tenant is a <em>security bug</em>: one customer sees another's data.</li>
+  <li><strong>Bounded:</strong> never put unbounded user input (full search strings) in keys without hashing it.</li>
+</ul>
+
+<div class="quiz" data-id="c9-key">
+  <p class="qq">A multi-tenant API caches <code>product:{id}</code>. IDs are per-tenant sequences. What is the risk?</p>
+  <ol>
+    <li>Lower hit ratio because keys are too specific</li>
+    <li>Memory blowup from too many keys</li>
+    <li data-correct>Tenant A's product 42 and tenant B's product 42 share one key, so customers see each other's data</li>
+  </ol>
+  <div class="why"><p>Keys must include every dimension that changes the result. With per-tenant ID sequences, the IDs collide across tenants, and the cache becomes a data leak. This is a real incident pattern, covered below.</p></div>
+</div>
+
+<h3>Worked example: caching a product endpoint</h3>
+<p>Illustrative numbers. <code>GET /products/{id}</code> gets 4,000 req/s at peak. Each DB query takes 8 ms and the database sits at 70% CPU. Products change a few times a day. Prices must be exact at checkout, but a listing may be up to 60 s stale.</p>
+<details class="try"><summary>Try it yourself first: design the caching, then reveal the worked answer</summary>
+<p><strong>Plan:</strong> cache-aside in Redis with a 60 s TTL plus jitter, delete on update, single flight to avoid stampedes, and negative caching for 404s. The key includes the tenant.</p>
+<p>TypeScript (Node.js, ioredis) with per-process single flight:</p>
+<pre><code>import Redis from "ioredis";
+const redis = new Redis(process.env.REDIS_URL!);
+const inflight = new Map&lt;string, Promise&lt;Product | null&gt;&gt;(); // per-process single flight
+const ttl = () =&gt; 60 + Math.floor(Math.random() * 15);
+
+export async function getProduct(tenant: string, id: string) {
+  const key = `catalog:${tenant}:product:${id}`;
+  const cached = await redis.get(key);
+  if (cached !== null) return cached === "__nf__" ? null : JSON.parse(cached);
+
+  if (inflight.has(key)) return inflight.get(key)!;      // coalesce concurrent misses
+  const p = (async () =&gt; {
+    const row = await db.oneOrNone(
+      "SELECT * FROM products WHERE tenant_id=$1 AND id=$2", [tenant, id]);
+    if (row) await redis.set(key, JSON.stringify(row), "EX", ttl());
+    else await redis.set(key, "__nf__", "EX", 10);       // negative cache, short TTL
+    return row;
+  })().finally(() =&gt; inflight.delete(key));
+  inflight.set(key, p);
+  return p;
+}
+
+export async function updateProduct(tenant: string, id: string, patch: Partial&lt;Product&gt;) {
+  await db.none("UPDATE products SET name=$3, price=$4, updated_at=now() WHERE tenant_id=$1 AND id=$2",
+                [tenant, id, patch.name, patch.price]);
+  await redis.del(`catalog:${tenant}:product:${id}`);    // delete after commit
+}</code></pre>
+<p>Python (redis-py) using a distributed lock so only one process across the fleet rebuilds a hot key:</p>
+<pre><code>def get_product(tenant, pid):
+    key = f"catalog:{tenant}:product:{pid}"
+    val = r.get(key)
+    if val is not None:
+        return None if val == b"__nf__" else json.loads(val)
+
+    if r.set(key + ":lock", "1", nx=True, px=3000):     # I rebuild
+        try:
+            row = db_fetch_product(tenant, pid)
+            if row: r.set(key, json.dumps(row), ex=60 + random.randint(0, 15))
+            else:   r.set(key, "__nf__", ex=10)
+            return row
+        finally:
+            r.delete(key + ":lock")
+    for _ in range(10):                                  # someone else is rebuilding
+        time.sleep(0.05)
+        val = r.get(key)
+        if val is not None:
+            return None if val == b"__nf__" else json.loads(val)
+    return db_fetch_product(tenant, pid)                 # fallback</code></pre>
+<p><strong>Expected outcome:</strong> with ~5,000 hot products and an average TTL of ~67 s, misses ≈ 5,000 / 67 ≈ 75/s instead of 4,000/s. Hit ratio ≈ 98%; database load from this endpoint falls ~98%.</p>
+<p>For an even hotter path such as tenant config, add an L1 in Java with Caffeine:</p>
+<pre><code>LoadingCache&lt;String, TenantConfig&gt; configs = Caffeine.newBuilder()
+    .maximumSize(10_000)
+    .expireAfterWrite(Duration.ofSeconds(30))
+    .refreshAfterWrite(Duration.ofSeconds(20))   // refresh-ahead: serve old value while reloading
+    .build(tenantId -&gt; configRepository.load(tenantId));</code></pre>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Redis / Valkey</td><td>Rich types, TTLs, persistence, replication, cluster, Lua, pub/sub</td><td>Mostly single-threaded command execution; memory cost</td><td>Default distributed cache and fast data structures</td></tr>
+<tr><td>Memcached</td><td>Simple, multi-threaded, very fast for plain key-value</td><td>No persistence or built-in replication; values only</td><td>Huge simple caches, max throughput per node</td></tr>
+<tr><td>Caffeine (Java), ristretto (Go), lru-cache (Node), cachetools (Python)</td><td>In-process, nanosecond access</td><td>Per-instance copies; no sharing</td><td>L1 for hot data</td></tr>
+<tr><td>Hazelcast / Apache Ignite</td><td>Distributed in-memory data grid, compute near data</td><td>Operational weight</td><td>JVM-heavy systems needing a data grid</td></tr>
+<tr><td>Varnish / Nginx proxy cache</td><td>Caches whole HTTP responses</td><td>HTTP only; invalidation by purge</td><td>Public pages and API responses</td></tr>
+<tr><td>CDN</td><td>Global edge caching</td><td>Invalidation delay; cost</td><td>Static assets, public content</td></tr>
+<tr><td>Managed (ElastiCache, Memorystore, Azure Cache for Redis, Upstash)</td><td>No ops</td><td>Cost; some feature limits</td><td>Most teams on a cloud</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="c9-stampede" data-title="DB CPU spikes every few minutes">
+  <div class="step" data-step="start">
+    <p>Every 5 minutes, like clockwork, database CPU hits 100% and homepage p99 jumps from 80 ms to 3 s for about 20 seconds. The Redis dashboard shows one key, <code>home:aggregate</code>, with a fixed 300 s TTL and ~2,000 reads/s. What is your first move?</p>
+    <button data-go="scale">Scale the database up a size</button>
+    <button data-go="ttl">Increase the TTL and pre-warm the key now</button>
+    <button data-go="flush">Flush Redis to clear any bad state</button>
+  </div>
+  <div class="step" data-step="scale" data-end="bad"><p>A bigger database takes time to provision, costs money every hour, and only raises the ceiling the stampede hits. Hundreds of identical rebuild queries are still wasted work, and the next traffic peak brings it back. You treated the symptom with the most expensive tool.</p></div>
+  <div class="step" data-step="flush" data-end="bad"><p>Flushing Redis turns one cold key into every key cold at once. Hit ratio drops to zero and the database now takes the full read load. You just turned a 20-second blip into a sustained outage.</p></div>
+  <div class="step" data-step="ttl">
+    <p>Raising the TTL to 30 minutes and running a warm-up script stops the spikes for now. The pattern is clearly a stampede on one hot key. What is the lasting fix?</p>
+    <button data-go="sf">Single-flight or lock-based rebuild, plus stale-while-revalidate and TTL jitter</button>
+    <button data-go="never">Remove the TTL entirely so the key never expires</button>
+    <button data-go="l1">Add an L1 cache in each app instance with the same 300 s TTL</button>
+  </div>
+  <div class="step" data-step="sf" data-end="good"><p>Only one request rebuilds the aggregate while the rest are served the slightly stale copy. The database sees one query per refresh instead of hundreds, and jitter keeps other keys from expiring in lockstep. This is the fix the source recommends: "fix now" bought time, and "fix for good" removes the cause.</p></div>
+  <div class="step" data-step="never" data-end="meh"><p>No more stampede, but the aggregate is now only as fresh as your invalidation code. Without a TTL safety net, one missed invalidation means stale data forever. It works, but you gave up the safety net to avoid a problem that single flight solves cleanly.</p></div>
+  <div class="step" data-step="l1" data-end="bad"><p>Now each of your 40 instances has its own copy expiring around the same time, and each still rebuilds from the database. You multiplied the herd instead of collapsing it.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>What you see</th><th>Why it happens</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>A customer sees another company's product names</td><td>Key was <code>product:{id}</code>; per-tenant IDs collided</td><td>Flush affected keys, deploy a fix, start the security incident process (Ch 83)</td><td>Key-building helpers that require the tenant ID; review checklist; tests with two tenants with overlapping IDs</td></tr>
+<tr><td>DB CPU hits 100% every few minutes; p99 jumps</td><td>Homepage aggregate with a fixed TTL expires; hundreds of requests rebuild it</td><td>Increase TTL; pre-warm the key</td><td>Single flight or lock rebuild, stale-while-revalidate, TTL jitter</td></tr>
+<tr><td>Admin changes a price; site shows the old one for up to an hour</td><td>1-hour TTL, no invalidation on update; another service cached it separately</td><td>Delete the keys by hand</td><td>Delete-on-write in the owning service; change events for other services' caches; shorter TTLs for price-like data</td></tr>
+<tr><td>After a Redis restart the DB is overwhelmed for 10 minutes</td><td>Hit ratio fell from 98% to 0%; the DB was never sized for full traffic</td><td>Rate limit; serve degraded content; warm top keys with a script</td><td>Redis replication and failover; warm on deploy; capacity plan that survives cache loss in at least degraded mode</td></tr>
+<tr><td>App instances OOM after a marketing campaign</td><td>An in-process map cached search results keyed by full query string, with unlimited unique keys</td><td>Restart; disable that cache</td><td>Bounded LRU with a max size; don't cache low-reuse keys; monitor size and hit ratio</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li><strong>A cache is a promise about staleness.</strong> For each data type, write down the maximum staleness, the invalidation method, the TTL, and what happens when the cache fails.</li>
+<li><strong>Design for cache failure.</strong> If the cache vanishes, does the database survive? If not, the cache is a hidden critical dependency.</li>
+<li><strong>Measure</strong> hit ratio, latency, evictions and memory per cache and per key prefix.</li>
+<li><strong>Don't cache to hide bad queries.</strong> Fix the index first; cache what is inherently expensive or very hot.</li>
+<li><strong>Ownership:</strong> the service that owns the data owns invalidation. Other services subscribe to its change events.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Hit ratio vs miss ratio</div><div>The DB sees misses. 80% to 99% hits cuts DB load 20×, so small gains at the top matter a lot.</div></div>
+  <div class="fc"><div>TTL with jitter</div><div>The TTL is the safety net for failed invalidation. Jitter (300 + random 0–60 s) stops keys expiring together.</div></div>
+  <div class="fc"><div>Delete-on-write</div><div>After the DB commit, delete the key so the next read reloads. Safer than writing the new value, though a slow reader can still race.</div></div>
+  <div class="fc"><div>Cache stampede</div><div>A hot key expires and hundreds of requests rebuild it at once. Fix with single flight, a lock, stale-while-revalidate or early refresh.</div></div>
+  <div class="fc"><div>Negative caching</div><div>Cache "not found" with a short TTL so missing IDs (or attackers) don't hammer the DB. A Bloom filter helps too.</div></div>
+  <div class="fc"><div>Complete cache keys</div><div>Include tenant, locale, currency and API version. A missing tenant is a data leak.</div></div>
+  <div class="fc"><div>LRU vs LFU</div><div>LRU is flushed by one-off scans; LFU adapts slowly to new trends without decay. W-TinyLFU combines both.</div></div>
+  <div class="fc"><div>Plan for an empty cache</div><div>A cold or lost cache must not take down the DB: replication, warming, rate limits and degraded mode.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>What is a cache hit ratio, and why does going from 95% to 99% matter so much?</summary><div class="a">
+<p>Hit ratio is hits ÷ (hits + misses). What matters to the backend is the <strong>miss ratio</strong>, because only misses reach the database. At 95% the DB sees 5% of reads; at 99% it sees 1%: a 5× reduction in load from a 4-point gain.</p>
+<p>Latency moves too. With a 1 ms hit and a 50 ms miss penalty, effective latency goes from about 3.5 ms to 1.5 ms. Tail latency improves even more, since fewer requests take the slow path.</p>
+<p>Trade-off: chasing the last points costs memory and longer TTLs (more staleness), so the target depends on how much stale data the business tolerates.</p>
+</div></details>
+<details class="q"><summary>Compare LRU and LFU eviction. When would each perform poorly?</summary><div class="a">
+<p><strong>LRU</strong> evicts the item unused for the longest time. It is cheap and adapts quickly, but a one-off scan (a report, a crawler, a backfill) touches many cold items once and flushes the real hot set.</p>
+<p><strong>LFU</strong> evicts the least-often-used item. It is great when popularity is stable, but without decay old favourites keep high counts and new trends struggle to get in; a sudden viral item is evicted before it builds up a count.</p>
+<p>In practice, hybrids like W-TinyLFU (Caffeine) use frequency with an admission filter plus a recency window, and beat both. In Redis, <code>allkeys-lfu</code> uses decaying counters to address the stale-favourite problem.</p>
+</div></details>
+<details class="q"><summary>Explain the race condition in cache-aside when updating data. How do you mitigate it?</summary><div class="a">
+<p>Request A misses and reads price ₹100 from the DB. Before A writes to the cache, request B updates the DB to ₹120 and deletes the key. A then writes ₹100 into the cache, which now serves the stale price until the TTL expires.</p>
+<p>Mitigations, from cheapest up:</p>
+<ul><li>Short TTLs to bound the damage.</li><li>Delete after commit, plus a delayed second delete a few hundred ms later.</li><li>Version or timestamp checks: only set if the cached version is older (for example a Lua compare-and-set on <code>updated_at</code>).</li><li>A single writer that updates or deletes keys from CDC events in commit order.</li></ul>
+<p>Also prefer delete over update-on-write, which adds a second race between concurrent writers.</p>
+</div></details>
+<details class="q"><summary>What is a cache stampede and how do you prevent it?</summary><div class="a">
+<p>A stampede (thundering herd) happens when a hot key expires or is evicted and many concurrent requests miss together, all running the same expensive rebuild against the DB, often pushing it to 100% CPU.</p>
+<p>Prevention: single flight per process; a distributed lock (<code>SET key:lock NX PX 5000</code>) so one process across the fleet rebuilds while others wait or get stale data; stale-while-revalidate; probabilistic early refresh (XFetch); refresh-ahead for known hot keys; and TTL jitter so many keys don't expire at once.</p>
+<p>Trade-off: locks add waiting and need a fallback if the rebuilder dies; serving stale needs the business to accept slightly old data.</p>
+</div></details>
+<details class="q"><summary>What is negative caching and when is it useful?</summary><div class="a">
+<p>Caching the fact that something does <em>not</em> exist, for example a sentinel <code>__nf__</code> with a 10 s TTL for a missing product ID.</p>
+<p>It is useful when lookups for missing items are frequent: deleted items still linked from search engines, clients polling for something not yet created, or attackers enumerating random IDs to bypass the cache. Without it, every such request hits the DB.</p>
+<p>Keep the TTL short, because the item may be created soon, and delete the negative entry on create. For very large key spaces, a Bloom filter in front gives a cheap "definitely not present".</p>
+</div></details>
+<details class="q"><summary>Where would you put an in-process cache versus a distributed cache?</summary><div class="a">
+<p><strong>In-process (L1)</strong> for small, very hot, read-mostly data that tolerates a little staleness: tenant config, feature flags, reference lists. Nanosecond access, no network hop, but each instance holds its own copy, so invalidation is harder and memory multiplies by instance count. Always bound it.</p>
+<p><strong>Distributed (L2, Redis)</strong> for larger or shared data where all instances should see the same value: sessions, query results, rate-limit counters. About 0.2 to 1 ms per hit, one place to invalidate.</p>
+<p>Combine them: L1 with a short TTL (or invalidated by pub/sub) in front of L2, which sits in front of the DB.</p>
+</div></details>
+<details class="q"><summary>How do you invalidate caches across several services?</summary><div class="a">
+<p>Make the owning service the single source of change. On commit it publishes a change event, ideally through an outbox or CDC (Debezium reading the DB log) so events are not lost and arrive in commit order. Each consuming service listens and deletes its own keys.</p>
+<p>Back this with TTLs on every cache as the safety net, and versioned keys where possible so a version bump makes old entries unreachable. Avoid other services reaching into the owner's cache directly; that couples them to its key format.</p>
+<p>Trade-off: event-driven invalidation is eventually consistent; for data needing exact freshness (prices at checkout), read the source of truth.</p>
+</div></details>
+<details class="q"><summary>Your Redis cache restarts and the database falls over. What would you change?</summary><div class="a">
+<p>Immediately: rate limit expensive endpoints, shed or degrade non-critical features, and warm the hottest keys with a script.</p>
+<p>For good: the root problem is that the DB cannot survive a 0% hit ratio, so the cache became a hidden critical dependency. Fixes: Redis replication with automatic failover (Sentinel or Cluster, or a managed service) so a node loss is not a cold cache; cache warming on deploy and restart; stampede protection so the cold period doesn't multiply load; and a capacity plan, tested in game days, where the DB survives cache loss at least in degraded mode, using admission control to protect it.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 10 · Redis in Depth</div>
+<section id="redis" data-toc="Redis in depth"><h2>Redis in depth</h2>
+
+<h3>The idea</h3>
+<p>Redis is an in-memory data store. Data lives in RAM, so reads and writes take well under a millisecond. It offers far more than plain key-value: strings, hashes, lists, sets, sorted sets, streams, bitmaps, HyperLogLogs, geospatial indexes and more.</p>
+<p>That is why Redis turns up as a cache, a session store, a rate limiter, a leaderboard, a job-queue backend (BullMQ, Sidekiq, Celery), a pub/sub bus and a lightweight stream.</p>
+<p>It executes commands <strong>one at a time on a main thread</strong>. Every command is therefore atomic and easy to reason about, but one slow command blocks everyone. Using Redis well at scale means knowing its data structures, memory model, persistence, replication and sharp edges.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Picture the ticket rail above a busy kitchen, run by one expediter. Clip a ticket, pull a ticket, count them, sort by table: instant. Because only one person touches the rail, there is never confusion about order. But ask the expediter to "read out every ticket from last month" and the whole kitchen waits. Redis is that expediter: blazing fast, one thing at a time, and you must never hand it a huge job.</p></div>
+
+<h3>How the parts connect</h3>
+<div class="grid2"><div><h4>Primary, replicas, Sentinel</h4>
+<pre class="mermaid">
+flowchart TD
+  APP[App instances] --> P[Redis primary]
+  S["Sentinels x3"] -. monitor and fail over .-> P
+  P -- async --> R1[Replica 1]
+  P -- async --> R2[Replica 2]
+  P --> DISK["AOF / RDB on disk"]
+</pre></div><div><h4>Redis Cluster</h4>
+<pre class="mermaid">
+flowchart LR
+  C[Cluster-aware client] -->|"hash slot of key"| A["Primary A: 0-5460"]
+  C --> B["Primary B: 5461-10922"]
+  C --> D["Primary C: 10923-16383"]
+  A --> RA[Replica A]
+  B --> RB[Replica B]
+  D --> RD[Replica C]
+</pre></div></div>
+
+<h3>The execution model</h3>
+<ul>
+  <li>Commands run on a single main thread. Since Redis 6, network I/O can use extra threads, but <strong>execution stays single-threaded</strong>. Each command is atomic.</li>
+  <li>Most commands are O(1) or O(log N). Some are O(N) and block the server while they run: <code>KEYS *</code>, <code>SMEMBERS</code> on a huge set, <code>HGETALL</code> on a huge hash, <code>LRANGE 0 -1</code> on a long list, <code>DEL</code> of a huge key.</li>
+  <li>Throughput per instance is commonly ~100,000 simple ops/s or more; <strong>pipelining</strong> raises it a lot.</li>
+  <li>To use more cores, run more Redis instances (Cluster or multiple shards).</li>
+</ul>
+
+<div class="quiz" data-id="c10-thread">
+  <p class="qq">Redis CPU sits at 100% on one core of a 16-core machine and latency is climbing. What actually lets you use more CPU?</p>
+  <ol>
+    <li>Enable I/O threads so commands execute in parallel</li>
+    <li data-correct>Shard across more Redis instances (Cluster), each with its own main thread</li>
+    <li>Wrap the hot commands in MULTI/EXEC</li>
+  </ol>
+  <div class="why"><p>I/O threads offload socket reads and writes, but command execution is still one thread, so they help only when network handling is the bottleneck. MULTI/EXEC changes atomicity, not parallelism. More instances means more main threads.</p></div>
+</div>
+
+<h3>Data structures and what they are for</h3>
+<div class="tbl"><table><thead><tr><th>Type</th><th>Key commands</th><th>Typical uses</th></tr></thead><tbody>
+<tr><td>String</td><td><code>GET</code>, <code>SET</code> (with <code>EX</code>, <code>NX</code>), <code>INCR</code>, <code>MGET</code></td><td>Cache values, counters, locks, flags</td></tr>
+<tr><td>Hash</td><td><code>HSET</code>, <code>HGET</code>, <code>HINCRBY</code>, <code>HGETALL</code></td><td>Objects with fields (user profile), small maps</td></tr>
+<tr><td>List</td><td><code>LPUSH</code>, <code>RPOP</code>, <code>BLMOVE</code>, <code>LRANGE</code></td><td>Simple queues, recent-items lists</td></tr>
+<tr><td>Set</td><td><code>SADD</code>, <code>SISMEMBER</code>, <code>SINTER</code></td><td>Unique members, tags, "who liked this"</td></tr>
+<tr><td>Sorted set (ZSET)</td><td><code>ZADD</code>, <code>ZRANGE</code>, <code>ZRANK</code>, <code>ZREMRANGEBYSCORE</code></td><td>Leaderboards, time-ordered indexes, delayed jobs, sliding-window rate limits</td></tr>
+<tr><td>Stream</td><td><code>XADD</code>, <code>XREADGROUP</code>, <code>XACK</code>, <code>XAUTOCLAIM</code></td><td>Append-only logs with consumer groups</td></tr>
+<tr><td>Bitmap</td><td><code>SETBIT</code>, <code>BITCOUNT</code></td><td>Daily-active flags per user ID</td></tr>
+<tr><td>HyperLogLog</td><td><code>PFADD</code>, <code>PFCOUNT</code></td><td>Approximate unique counts, ~0.81% standard error in 12 KB</td></tr>
+<tr><td>Geo</td><td><code>GEOADD</code>, <code>GEOSEARCH</code></td><td>Nearby stores or drivers</td></tr>
+<tr><td>Pub/Sub</td><td><code>PUBLISH</code>, <code>SUBSCRIBE</code></td><td>Fire-and-forget notifications, no persistence</td></tr>
+</tbody></table></div>
+<p>Redis Stack and Redis 8 add modules for JSON documents, search and secondary indexes, time series, and probabilistic structures such as Bloom filters.</p>
+
+<div class="sort" data-id="c10-ds" data-title="Pick the data structure" data-bins="Sorted set|HyperLogLog|Stream|Hash">
+  <p>Which Redis type fits each job best?</p>
+  <ul>
+    <li data-bin="Sorted set">Top 10 suppliers by on-time deliveries<span class="note">Scores plus ranked range queries: <code>ZINCRBY</code> and <code>ZREVRANGE</code>.</span></li>
+    <li data-bin="HyperLogLog">Unique visitors per day across 50 million users<span class="note">Approximate distinct count in 12 KB with ~0.81% error.</span></li>
+    <li data-bin="Stream">Order events consumed by a billing worker group with acks<span class="note">Consumer groups, pending-entry tracking and <code>XACK</code>.</span></li>
+    <li data-bin="Hash">A user profile with 12 fields you update one at a time<span class="note">Fields updated independently with <code>HSET</code>; compact listpack encoding when small.</span></li>
+    <li data-bin="Sorted set">Delayed jobs that should run at a given time<span class="note">Score = run-at epoch; a poller pulls due jobs with <code>ZRANGEBYSCORE</code>.</span></li>
+    <li data-bin="Sorted set">Sliding-window rate limit per user<span class="note">Store request timestamps as scores, trim old ones, count the rest.</span></li>
+  </ul>
+</div>
+
+<h3>Key expiration</h3>
+<ul>
+  <li>Set a TTL with <code>SET key value EX 60</code> or <code>EXPIRE key 60</code>.</li>
+  <li>Expired keys are removed <strong>lazily</strong> (when accessed) and <strong>actively</strong> (a background task samples keys with TTLs). So memory is not freed exactly at expiry.</li>
+  <li><code>TTL key</code> returns remaining seconds; <code>-1</code> means no TTL and <code>-2</code> means the key does not exist.</li>
+</ul>
+
+<h3>Memory management</h3>
+<ul>
+  <li>Set <code>maxmemory</code> to about 75 to 80% of RAM, leaving room for fork copy-on-write and fragmentation.</li>
+  <li>Choose <code>maxmemory-policy</code>:
+    <ul>
+      <li><code>noeviction</code>: writes fail when memory is full. Right for queues and data you can't lose.</li>
+      <li><code>allkeys-lru</code> / <code>allkeys-lfu</code>: evict any key. Right for pure caches.</li>
+      <li><code>volatile-lru</code> / <code>volatile-lfu</code> / <code>volatile-ttl</code>: evict only keys that have a TTL.</li>
+    </ul></li>
+  <li>Watch <code>used_memory</code>, <code>used_memory_rss</code>, <code>mem_fragmentation_ratio</code> and <code>evicted_keys</code> in <code>INFO memory</code> / <code>INFO stats</code>.</li>
+  <li>Small hashes, lists, sets and sorted sets use a compact <strong>listpack</strong> encoding. Many small hashes can use much less memory than many string keys.</li>
+</ul>
+<div class="callout warn"><span class="lbl">Watch out</span><p>Never put a cache and a job queue in the same Redis with an evicting policy. Under memory pressure Redis will evict your jobs, silently.</p></div>
+
+<div class="widget" data-widget="cache" data-title="Redis allkeys-lru vs allkeys-lfu"><p>Shrink the cache size until evictions start. Compare LRU and LFU under high skew, then add a scan to see why <code>allkeys-lfu</code> can be the better pick for a pure cache.</p></div>
+
+<div class="quiz" data-id="c10-evict">
+  <p class="qq">One Redis holds both the product cache and the BullMQ job queue. Which <code>maxmemory-policy</code> is safe?</p>
+  <ol>
+    <li><code>allkeys-lru</code>, since it keeps the hottest keys</li>
+    <li><code>volatile-lru</code>, as long as job keys have no TTL</li>
+    <li data-correct>None of them is really safe: split into two instances, cache with <code>allkeys-lru</code> and queue with <code>noeviction</code></li>
+  </ol>
+  <div class="why"><p><code>allkeys-lru</code> will evict job keys. <code>volatile-lru</code> only evicts keys with TTLs, which seems clever, but if memory fills with non-TTL job data, writes fail for everything, cache included, and one mistaken TTL on a job key loses work. Separate instances let each role have the right policy and alerting.</p></div>
+</div>
+
+<h3>Persistence</h3>
+<div class="tbl"><table><thead><tr><th>Option</th><th>How it works</th><th>Data lost on crash</th><th>Cost</th></tr></thead><tbody>
+<tr><td>None</td><td>Memory only</td><td>Everything</td><td>Fastest</td></tr>
+<tr><td>RDB snapshots</td><td>Periodic <code>fork()</code> and write a full snapshot</td><td>Everything since the last snapshot (minutes)</td><td>Fork can pause and use extra memory</td></tr>
+<tr><td>AOF (append-only file)</td><td>Log every write; <code>appendfsync everysec</code> is common</td><td>About 1 s with everysec</td><td>More disk I/O; periodic rewrite</td></tr>
+<tr><td>RDB + AOF</td><td>Both</td><td>~1 s</td><td>The most durable common setup</td></tr>
+</tbody></table></div>
+<p>Redis persistence is good, but Redis is usually <strong>not your system of record</strong> for critical business data. Treat it as fast storage that can lose a little data, unless you have specifically designed for durability.</p>
+
+<h3>Replication and high availability</h3>
+<ul>
+  <li><strong>Replication is asynchronous.</strong> The primary acknowledges a write before replicas have it, so a failover can lose recent writes.</li>
+  <li><code>WAIT numreplicas timeout</code> blocks until N replicas acknowledge. It reduces loss but does not eliminate it.</li>
+  <li><strong>Redis Sentinel</strong> monitors primaries, agrees by quorum that one is down, promotes a replica and tells clients the new address. Clients must be Sentinel-aware.</li>
+  <li><strong>Redis Cluster</strong> shards data across primaries using 16,384 hash slots: <code>CRC16(key) mod 16384</code>. Each primary has replicas and failover is built in. Clients must be cluster-aware and follow <code>MOVED</code> / <code>ASK</code> redirects.</li>
+  <li>Multi-key operations in Cluster (transactions, Lua, <code>MGET</code>) only work when all keys share a slot. Use <strong>hash tags</strong>: <code>{user:42}:cart</code> and <code>{user:42}:profile</code> hash only the part inside braces and land together.</li>
+</ul>
+
+<div class="widget" data-widget="hashring" data-title="Why Cluster uses fixed slots"><p>Add or remove a node with mod-N hashing and watch how many keys move. Redis Cluster avoids this by fixing 16,384 slots and moving whole slots between nodes, the same goal consistent hashing reaches with virtual nodes.</p></div>
+
+<div class="quiz" data-id="c10-slot">
+  <p class="qq">After moving to Redis Cluster, a Lua script touching <code>cart:42</code> and <code>profile:42</code> fails with <code>CROSSSLOT</code>. What is the proper fix?</p>
+  <ol>
+    <li>Switch the script to MULTI/EXEC</li>
+    <li data-correct>Rename the keys with a hash tag, such as <code>{user:42}:cart</code> and <code>{user:42}:profile</code></li>
+    <li>Increase the number of slots</li>
+  </ol>
+  <div class="why"><p>Any multi-key operation in Cluster (Lua, MULTI/EXEC, MGET) requires all keys in one slot, so MULTI/EXEC fails the same way. Slot count is fixed at 16,384. A hash tag makes Redis hash only the braced part, putting data accessed together in the same slot.</p></div>
+</div>
+
+<h3>Atomicity tools</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>What it gives you</th></tr></thead><tbody>
+<tr><td>Single commands</td><td>Atomic by nature: <code>INCR</code>, <code>SET NX</code>, <code>ZADD</code>.</td></tr>
+<tr><td><code>MULTI</code>/<code>EXEC</code></td><td>Queue commands and run them together. Add <code>WATCH</code> for optimistic locking: the transaction aborts if a watched key changed.</td></tr>
+<tr><td>Lua (<code>EVAL</code>, <code>EVALSHA</code>) and Functions (Redis 7+)</td><td>Run server-side atomically. Great for rate limiters and compare-and-set. Keep them short: they block the server.</td></tr>
+<tr><td>Pipelining</td><td>Send many commands without waiting for each reply. About latency and throughput, <em>not</em> atomicity.</td></tr>
+</tbody></table></div>
+
+<h3>Common recipes</h3>
+<h4>Distributed lock (single instance)</h4>
+<pre><code>SET lock:invoice:42 &lt;random-token&gt; NX PX 30000
+-- do work --
+-- release only if we still own it (Lua):
+if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) else return 0 end</code></pre>
+<div class="callout warn"><span class="lbl">Watch out</span><p>A lock with a timeout can expire while its holder is paused (GC, network), so two holders may overlap. For correctness-critical locks, use <strong>fencing tokens</strong> (Chapter 40). The multi-node Redlock algorithm is debated (Martin Kleppmann's 2016 critique and Salvatore Sanfilippo's reply); use it only if you understand both sides.</p></div>
+<ul>
+  <li><strong>Sliding-window rate limit:</strong> add each request's timestamp to a sorted set, remove old ones, count (Chapter 28).</li>
+  <li><strong>Leaderboard:</strong> <code>ZINCRBY leaderboard 10 user:42</code>, then <code>ZREVRANGE leaderboard 0 9 WITHSCORES</code>.</li>
+  <li><strong>Delayed jobs:</strong> <code>ZADD delayed &lt;run_at_epoch&gt; &lt;job_id&gt;</code>; a poller moves due jobs with <code>ZRANGEBYSCORE ... LIMIT</code>.</li>
+  <li><strong>Reliable queue:</strong> <code>BLMOVE source processing RIGHT LEFT 0</code> atomically moves a job to a processing list; <code>LREM processing</code> on completion; a reaper re-queues stale jobs. Or use Streams, which have acks and pending tracking built in.</li>
+</ul>
+
+<h3>Redis Streams in brief</h3>
+<pre><code>XADD orders * orderId 99 status PLACED            # append
+XGROUP CREATE orders billing $ MKSTREAM            # consumer group
+XREADGROUP GROUP billing worker-1 COUNT 10 BLOCK 5000 STREAMS orders &gt;
+XACK orders billing 1700000000000-0                # acknowledge
+XAUTOCLAIM orders billing worker-2 60000 0-0       # take over stuck messages
+XTRIM orders MAXLEN ~ 1000000                      # cap length</code></pre>
+<p>Streams suit moderate-volume event streams when you already run Redis. For very high volume, long retention and replay, Kafka is usually the better fit (Chapter 14).</p>
+
+<h3>A note on licensing</h3>
+<p>In 2024 Redis Ltd. moved Redis from BSD to dual source-available licenses (RSALv2/SSPLv1). The Linux Foundation then launched <strong>Valkey</strong>, a BSD-licensed fork of Redis 7.2.4 backed by several cloud providers. Redis 8 later added AGPLv3 as another option. Check current terms for your use; for application code, Redis and Valkey are protocol-compatible.</p>
+
+<h3>Worked example: a per-tenant rate limiter and a leaderboard</h3>
+<p>Illustrative numbers. Each tenant may make 600 requests per minute to the public API. There are 12 API instances, so the limit must be shared.</p>
+<details class="try"><summary>Try it yourself first: which Redis structure and how to make it atomic? Then reveal.</summary>
+<p><strong>Approach:</strong> a fixed-window counter with <code>INCR</code> + <code>EXPIRE</code>, done atomically in Lua. Simple, slightly bursty at window edges.</p>
+<pre><code>-- KEYS[1] = rl:{tenant}:{minute}, ARGV[1] = limit, ARGV[2] = window seconds
+local current = redis.call("INCR", KEYS[1])
+if current == 1 then
+  redis.call("EXPIRE", KEYS[1], ARGV[2])
+end
+if current &gt; tonumber(ARGV[1]) then
+  return 0
+end
+return 1</code></pre>
+<pre><code>// Node.js (ioredis)
+redis.defineCommand("rateLimit", { numberOfKeys: 1, lua: RATE_LIMIT_LUA });
+export async function allow(tenantId: string): Promise&lt;boolean&gt; {
+  const minute = Math.floor(Date.now() / 60_000);
+  const key = `rl:{${tenantId}}:${minute}`;
+  return (await redis.rateLimit(key, 600, 60)) === 1;
+}
+
+// Go (go-redis)
+var rateLimit = redis.NewScript(rateLimitLua)
+func Allow(ctx context.Context, rdb *redis.Client, tenant string) (bool, error) {
+    key := fmt.Sprintf("rl:{%s}:%d", tenant, time.Now().Unix()/60)
+    res, err := rateLimit.Run(ctx, rdb, []string{key}, 600, 60).Int()
+    return res == 1, err
+}</code></pre>
+<p>Why Lua: without it, a crash between <code>INCR</code> and <code>EXPIRE</code> leaves a counter that never expires and blocks the tenant forever.</p>
+<p><strong>Leaderboard</strong> of top suppliers by on-time deliveries this month:</p>
+<pre><code>r.zincrby("lb:ontime:2026-11", 1, "supplier:417")
+top10 = r.zrevrange("lb:ontime:2026-11", 0, 9, withscores=True)
+rank  = r.zrevrank("lb:ontime:2026-11", "supplier:417")
+r.expire("lb:ontime:2026-11", 60 * 60 * 24 * 40)</code></pre>
+<p><strong>Memory:</strong> 100,000 tenants × 1 key per minute × ~100 bytes ≈ 10 MB live (keys expire after 60 s). The leaderboard with 50,000 suppliers is a few MB. Trivial.</p>
+<p><strong>Throughput:</strong> 12 instances × 2,000 req/s = 24,000 Lua calls/s, well within one primary, but watch CPU. At 10× growth, shard by tenant with Cluster; the <code>{tenant}</code> hash tag keeps each tenant's keys in one slot.</p>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Option</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Redis OSS / Stack / Enterprise</td><td>Reference implementation; modules (JSON, search, time series); Enterprise adds CRDT-based active-active</td><td>License changed in 2024; Enterprise is commercial</td><td>You want the latest Redis features</td></tr>
+<tr><td>Valkey</td><td>BSD-licensed fork, backed by major clouds, compatible</td><td>Diverging from Redis over time</td><td>You want an open-source license</td></tr>
+<tr><td>KeyDB / Dragonfly</td><td>Multi-threaded, Redis-compatible, more throughput per node</td><td>Smaller ecosystems; compatibility gaps</td><td>You need more throughput per node</td></tr>
+<tr><td>Memcached</td><td>Simpler, multi-threaded caching</td><td>No structures, persistence or replication</td><td>Pure cache at very high throughput</td></tr>
+<tr><td>AWS ElastiCache / MemoryDB</td><td>Managed; MemoryDB adds a durable multi-AZ transaction log</td><td>Cost; AWS only</td><td>On AWS; MemoryDB when you need durability</td></tr>
+<tr><td>GCP Memorystore</td><td>Managed Redis, Valkey or Memcached</td><td>Feature lag vs latest</td><td>On GCP</td></tr>
+<tr><td>Azure Cache for Redis / Azure Managed Redis</td><td>Managed, enterprise tiers</td><td>Tier complexity</td><td>On Azure</td></tr>
+<tr><td>Upstash</td><td>Serverless, per-request pricing, HTTP API</td><td>Latency vs in-VPC</td><td>Serverless and edge apps</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="c10-freeze" data-title="Every Redis client times out for 4 seconds">
+  <div class="step" data-step="start">
+    <p>Alert: API p99 spikes to 5 s and every service using the main Redis logs <code>ETIMEDOUT</code> for about 4 seconds, then recovers. It happened twice in the last hour. Redis CPU and memory look normal between spikes. What do you check first?</p>
+    <button data-go="slowlog">Run <code>SLOWLOG GET 20</code> on the primary</button>
+    <button data-go="failover">Trigger a Sentinel failover to a replica</button>
+    <button data-go="pool">Raise client timeouts and connection pool size</button>
+  </div>
+  <div class="step" data-step="failover" data-end="bad"><p>Failover drops connections, may lose the last second of async writes, and does nothing about the cause. If someone is running a blocking command, the new primary will freeze just the same next time.</p></div>
+  <div class="step" data-step="pool" data-end="bad"><p>A single-threaded server blocked on one command serves nobody, however many connections wait. Longer timeouts just make requests hang longer and tie up app threads, spreading the outage upstream.</p></div>
+  <div class="step" data-step="slowlog">
+    <p>The slowlog shows <code>KEYS *</code> taking 3,900 ms, from an IP on the engineers' VPN. The instance holds 20 million keys. Someone was debugging. What do you do?</p>
+    <button data-go="ban">Disable or ACL-deny dangerous commands, teach <code>SCAN</code>, and give humans a read-only replica</button>
+    <button data-go="ask">Ask the engineer to stop and move on</button>
+    <button data-go="shard">Shard Redis so each instance has fewer keys</button>
+  </div>
+  <div class="step" data-step="ban" data-end="good"><p><code>rename-command KEYS ""</code> or an ACL denying <code>@dangerous</code> makes it impossible to repeat. <code>SCAN</code> with <code>COUNT</code> iterates in small, non-blocking steps. A read-only replica gives people somewhere safe to debug. You fixed the system, not the person.</p></div>
+  <div class="step" data-step="ask" data-end="meh"><p>It stops today, but nothing prevents the next person (or a script) from doing it again. A guardrail beats a reminder.</p></div>
+  <div class="step" data-step="shard" data-end="meh"><p>Smaller instances make each <code>KEYS *</code> shorter, but it is still O(N) and still blocks. Sharding is a capacity decision; this was a guardrail problem.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>What you see</th><th>Why it happens</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>All clients time out for 4 s; <code>SLOWLOG GET</code> shows <code>KEYS *</code></td><td>O(N) command on 20M keys blocks the main thread</td><td>Find and stop the source</td><td>Use <code>SCAN</code>; <code>rename-command KEYS ""</code> or ACL deny <code>@dangerous</code>; read-only replicas for humans</td></tr>
+<tr><td>Latency spike of hundreds of ms during a nightly job</td><td><code>DEL</code> of a 5-million-member set frees memory synchronously</td><td>Use <code>UNLINK</code> (frees in a background thread)</td><td>Split giant keys into buckets; <code>lazyfree-lazy-user-del yes</code>; find them with <code>redis-cli --bigkeys</code> / <code>--memkeys</code></td></tr>
+<tr><td>Some background jobs never run; no errors</td><td>Queue shared a Redis with the cache under <code>allkeys-lru</code>, which evicted queue keys</td><td>Raise memory; re-enqueue from the source of truth</td><td>Separate instances: cache <code>allkeys-lru</code>, queue <code>noeviction</code>; alert on <code>evicted_keys &gt; 0</code> for the queue</td></tr>
+<tr><td>After a Sentinel failover, the last second of counters and sessions is gone</td><td>Async replication: acked writes never reached the replica</td><td>Accept for cache-like data; reconcile important data from the source</td><td>Keep critical data in a durable DB; <code>WAIT</code> where needed; MemoryDB-style durable services</td></tr>
+<tr><td>Latency spike and memory jump every 15 minutes</td><td>RDB <code>fork()</code> on a 40 GB instance with transparent huge pages is slow; copy-on-write</td><td>Move snapshots to a replica</td><td>Disable THP; smaller (sharded) instances; memory headroom; persist from replicas</td></tr>
+<tr><td><code>CROSSSLOT Keys in request don't hash to the same slot</code> after moving to Cluster</td><td>Multi-key commands touch keys in different slots</td><td>Split into single-key calls</td><td>Design keys with hash tags (<code>{tenant:42}:...</code>) for data accessed together</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="c10-unlink">
+  <p class="qq">A nightly cleanup deletes a 5-million-member set and Redis stalls for 400 ms. What is the immediate fix?</p>
+  <ol>
+    <li>Run the job on a replica instead</li>
+    <li data-correct>Replace <code>DEL</code> with <code>UNLINK</code></li>
+    <li>Wrap the <code>DEL</code> in a Lua script</li>
+  </ol>
+  <div class="why"><p><code>UNLINK</code> removes the key from the keyspace immediately and frees its memory in a background thread. You cannot delete on a replica (replicas are read-only, and the delete must happen on the primary). Lua would still run the blocking free on the main thread.</p></div>
+</div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Decide what Redis is <em>for</em>: cache (losable), coordination (careful), or data store (needs a durability design). Use separate instances per role.</li>
+<li>Ban O(N) commands on big keys in production. Monitor <code>SLOWLOG</code>, big keys and hot keys.</li>
+<li>Know your failover behaviour: async replication can lose data, and clients must follow the new primary.</li>
+<li>Plan sharding early through key design (hash tags), even on one node.</li>
+<li>Remember the single thread: one long Lua script or huge command blocks every client.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Single-threaded execution</div><div>Every command is atomic and O(1)/O(log N) ones are very fast, but one O(N) command blocks every client.</div></div>
+  <div class="fc"><div>maxmemory-policy</div><div><code>allkeys-lru/lfu</code> for pure caches, <code>noeviction</code> for queues and data you can't lose. Never mix them in one instance.</div></div>
+  <div class="fc"><div>RDB vs AOF</div><div>RDB: periodic fork snapshot, lose minutes. AOF everysec: log each write, lose about 1 s. Both: most durable common setup.</div></div>
+  <div class="fc"><div>Async replication</div><div>The primary acks before replicas have the write, so failover can lose recent writes. <code>WAIT</code> reduces but doesn't remove this.</div></div>
+  <div class="fc"><div>Hash slots and hash tags</div><div>16,384 slots via CRC16(key) mod 16384. <code>{user:42}</code> braces hash only that part so related keys share a slot.</div></div>
+  <div class="fc"><div>SCAN and UNLINK</div><div>Iterate with <code>SCAN</code> instead of <code>KEYS</code>; delete big keys with <code>UNLINK</code> to free memory in the background.</div></div>
+  <div class="fc"><div>Lock caveat</div><div><code>SET NX PX</code> with a random token, released by Lua. A paused holder can outlive its lock: use fencing tokens for correctness.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Why is Redis so fast? What are the downsides of its single-threaded command execution?</summary><div class="a">
+<p><strong>Why fast:</strong> data lives in RAM; data structures are tuned with compact encodings; most commands are O(1) or O(log N); and a single execution thread avoids locks and context switches, with an event loop multiplexing many connections. Pipelining amortises network round trips.</p>
+<p><strong>Downsides:</strong> one core per instance for execution, so you scale CPU by sharding. Any slow operation (<code>KEYS *</code>, <code>HGETALL</code> on a huge hash, <code>DEL</code> of a giant key, a long Lua script) blocks every client, so tail latency is hostage to the worst command. I/O threads help network-heavy loads but not execution. Multi-threaded engines like Dragonfly or KeyDB trade compatibility for throughput per node.</p>
+</div></details>
+<details class="q"><summary>Which Redis data structure would you use for a leaderboard, a rate limiter, a queue and unique visitor counts? Why?</summary><div class="a">
+<ul>
+<li><strong>Leaderboard:</strong> a sorted set. <code>ZINCRBY</code> updates scores in O(log N); <code>ZREVRANGE</code> and <code>ZREVRANK</code> give top-N and a member's rank.</li>
+<li><strong>Rate limiter:</strong> a string counter with <code>INCR</code> + <code>EXPIRE</code> in Lua for a fixed window, or a sorted set of timestamps for a sliding window (trim old entries, count the rest).</li>
+<li><strong>Queue:</strong> a list with <code>BLMOVE</code> into a processing list for a simple reliable queue, or better, a Stream with consumer groups for acks, pending tracking and <code>XAUTOCLAIM</code>. Run it on a <code>noeviction</code> instance.</li>
+<li><strong>Unique visitors:</strong> HyperLogLog. <code>PFADD</code> / <code>PFCOUNT</code> give an approximate count with ~0.81% error in 12 KB, regardless of cardinality. Use a set only if you need the exact members, or a bitmap if user IDs are dense integers.</li>
+</ul>
+</div></details>
+<details class="q"><summary>Compare RDB and AOF persistence.</summary><div class="a">
+<p><strong>RDB</strong> forks and writes a full point-in-time snapshot periodically. Compact files and fast restarts, good for backups, but you lose everything since the last snapshot (minutes), and the fork can pause a large instance and needs copy-on-write memory headroom.</p>
+<p><strong>AOF</strong> appends every write to a log. With <code>appendfsync everysec</code> you lose about a second; <code>always</code> is safer but slow. Files are larger and need periodic rewriting; restarts replay the log.</p>
+<p>Most durable common setup: both. Even then, Redis is usually not the system of record; on big instances, persist from a replica and disable transparent huge pages.</p>
+</div></details>
+<details class="q"><summary>How does Redis Cluster distribute keys? What are hash tags for?</summary><div class="a">
+<p>The keyspace is split into 16,384 hash slots; a key's slot is <code>CRC16(key) mod 16384</code>. Each primary owns a range of slots and has replicas for failover. Rebalancing moves whole slots between nodes. Clients cache the slot map and follow <code>MOVED</code> (slot moved permanently) and <code>ASK</code> (slot mid-migration) redirects.</p>
+<p>Multi-key operations (MGET, MULTI/EXEC, Lua) work only if all keys are in one slot. <strong>Hash tags</strong> make Redis hash only the substring in braces, so <code>{user:42}:cart</code> and <code>{user:42}:profile</code> co-locate. Use them for data accessed together, but don't over-tag or you create a hot slot.</p>
+</div></details>
+<details class="q"><summary>How would you implement a distributed lock in Redis, and what are its limits?</summary><div class="a">
+<p>Acquire with <code>SET lock:res &lt;random-token&gt; NX PX 30000</code>: only if absent, with an expiry so a crashed holder doesn't block forever. Release with a Lua script that deletes only if the value still equals your token, so you never delete someone else's lock. Extend the TTL periodically for long work.</p>
+<p><strong>Limits:</strong> if the holder pauses (GC, network stall) past the TTL, the lock expires and a second holder enters, so both act. Async replication means a failover can lose the lock. Redlock across several nodes is debated (Kleppmann vs Sanfilippo). For correctness-critical work, have the lock service hand out a monotonically increasing <strong>fencing token</strong> that the protected resource checks, or use a consensus-backed system (etcd, ZooKeeper) or a DB row lock. Redis locks are fine for efficiency (avoid duplicate work), not for safety.</p>
+</div></details>
+<details class="q"><summary>What happens to writes during a Redis failover?</summary><div class="a">
+<p>Replication is asynchronous: the primary acknowledges writes before replicas receive them. When the primary dies, Sentinel (or Cluster) agrees by quorum, promotes the most up-to-date replica, and clients reconnect to it. Writes acked by the old primary but not yet replicated are <strong>lost</strong>, typically the last fraction of a second.</p>
+<p>During the detection window (seconds) writes fail or time out. If the old primary was only partitioned, it may keep accepting writes from clients on its side until it notices; those are discarded when it rejoins as a replica (<code>min-replicas-to-write</code> limits this).</p>
+<p>Mitigations: <code>WAIT</code> for critical writes, durable services like MemoryDB, and keeping truly important data in a real database.</p>
+</div></details>
+<details class="q"><summary>How do you find and fix big keys and hot keys?</summary><div class="a">
+<p><strong>Find big keys:</strong> <code>redis-cli --bigkeys</code> and <code>--memkeys</code> (they SCAN, so they're safe), <code>MEMORY USAGE key</code>, offline RDB analysis, and <code>SLOWLOG</code> entries for <code>HGETALL</code> or <code>DEL</code>. <strong>Fix:</strong> split them into buckets (<code>followers:42:{0..63}</code>), read with <code>HSCAN</code>/<code>SSCAN</code> or ranges instead of whole-key reads, delete with <code>UNLINK</code>, and enable lazy free.</p>
+<p><strong>Find hot keys:</strong> <code>redis-cli --hotkeys</code> (needs an LFU policy), <code>MONITOR</code> sampled briefly on a replica, client-side metrics per key prefix, and per-node CPU skew in Cluster. <strong>Fix:</strong> an L1 cache in the app for that key, read replicas, or split the key into N copies (<code>key:{0..N}</code>) and read a random one.</p>
+</div></details>
+<details class="q"><summary>When would you choose Kafka over Redis Streams?</summary><div class="a">
+<p>Redis Streams are great at moderate volume when you already run Redis: low latency, consumer groups, acks, simple ops. But the data lives in RAM, so retention is limited by memory, and durability follows Redis's async replication.</p>
+<p>Choose <strong>Kafka</strong> when you need very high throughput, long retention on disk (days to forever), replay from any offset for new consumers or reprocessing, many independent consumer groups, strong durability via replicated logs (<code>acks=all</code>, <code>min.insync.replicas</code>), partition-level ordering at scale, and an ecosystem (Connect, CDC, stream processing). The trade-off is operational weight.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 11 · Memcached, CDNs and Edge Caching</div>
+<section id="edge" data-toc="Memcached, CDNs, edge"><h2>Memcached, CDNs and edge caching</h2>
+
+<h3>The idea</h3>
+<p>Not every cache needs Redis's features. <strong>Memcached</strong> is a deliberately simple, multi-threaded, in-memory key-value cache: set, get, delete, expire, and very good at it.</p>
+<p>Further out, a <strong>CDN</strong> (content delivery network) is a global network of cache servers close to users. It stores copies of your images, scripts, video and even API responses, so users fetch them from a server a few milliseconds away instead of from your origin on another continent.</p>
+<p><strong>Edge computing</strong> goes further and runs logic (auth checks, personalisation) at those edge locations. Together these layers absorb most read traffic before it ever reaches your servers.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A newspaper is printed at one central press (your origin). Shipping every copy from the press to every reader each morning is impossible, so bundles go to regional depots and then to local newsstands (CDN edges). Readers buy on their corner. A late correction means telling every newsstand to pull the old edition (a <strong>purge</strong>), which takes time and is never instant everywhere. Memcached is the stack of today's papers by the newsstand's till: the quickest possible access, no frills.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TD
+  UM[User in Mumbai] --> EM[CDN edge: Mumbai]
+  UL[User in London] --> EL[CDN edge: London]
+  EM -- miss --> SH["Origin shield (mid-tier cache)"]
+  EL -- miss --> SH
+  SH -- miss --> O["Origin: load balancer + app"]
+  O --> MC[Memcached cluster]
+  O --> DB[(Database)]
+  SH --> OS["Object storage: images, video"]
+</pre>
+
+<h3>Memcached</h3>
+<ul>
+  <li><strong>Pure key-value.</strong> Values up to 1 MB by default (configurable).</li>
+  <li><strong>Multi-threaded:</strong> one instance uses many cores.</li>
+  <li><strong>No persistence and no built-in replication.</strong> If a node dies, its data is gone.</li>
+  <li><strong>Slab allocator:</strong> memory is divided into slab classes by item size, with an LRU per class.</li>
+  <li><strong>Clients do the distribution.</strong> The client library hashes each key to pick a server, usually with consistent hashing (Chapter 31). Servers don't know about each other.</li>
+</ul>
+<p>Commands: <code>get</code>, <code>set</code>, <code>add</code> (only if absent), <code>replace</code>, <code>delete</code>, <code>incr</code>/<code>decr</code>, <code>cas</code> (check-and-set with a version token), <code>touch</code>, and multi-get.</p>
+<p>Strengths: very high throughput per node, simple to run, predictable. Weaknesses: no data types, persistence or replication (add replication with mcrouter or a managed service), and losing a node means a miss storm for its keys.</p>
+<div class="callout tip"><span class="lbl">Worth reading</span><p>The 2013 NSDI paper <em>Scaling Memcache at Facebook</em> covers leases (to prevent stale sets and thundering herds), regional pools, and invalidation driven by the database commit log. It is a classic case study in cache consistency at scale.</p></div>
+
+<div class="widget" data-widget="hashring" data-title="Losing one Memcached node"><p>Memcached clients pick a server by hashing the key. Remove one node and compare how many keys move with mod-N versus consistent hashing. Every moved key is a cold miss that lands on your database.</p></div>
+
+<div class="quiz" data-id="c11-mc">
+  <p class="qq">In a 10-node Memcached pool using consistent hashing, one node dies. What happens?</p>
+  <ol>
+    <li>A replica node takes over its keys with no misses</li>
+    <li data-correct>About a tenth of keys remap to the other nodes and start cold, so the database sees a burst of misses</li>
+    <li>Almost all keys remap, because the node count changed</li>
+  </ol>
+  <div class="why"><p>Memcached has no built-in replication, so there is no replica. Consistent hashing moves only the dead node's share (about 1/10) rather than nearly everything, which is what mod-N hashing would do. Those keys still start cold, so DB load jumps by roughly that share, and hot keys can stampede.</p></div>
+</div>
+
+<h3>Redis vs Memcached</h3>
+<div class="tbl"><table><thead><tr><th></th><th>Redis</th><th>Memcached</th></tr></thead><tbody>
+<tr><td>Data model</td><td>Many data structures</td><td>Strings / bytes only</td></tr>
+<tr><td>Threads</td><td>Single-threaded execution (I/O threads optional)</td><td>Multi-threaded</td></tr>
+<tr><td>Persistence</td><td>RDB / AOF</td><td>None</td></tr>
+<tr><td>Replication / HA</td><td>Built in (replicas, Sentinel, Cluster)</td><td>Not built in</td></tr>
+<tr><td>Scaling</td><td>Redis Cluster</td><td>Client-side hashing</td></tr>
+<tr><td>Max value size</td><td>512 MB (keep values small anyway)</td><td>1 MB default</td></tr>
+<tr><td>Extras</td><td>Lua, streams, pub/sub, per-key TTL, transactions</td><td>CAS, simple TTL</td></tr>
+<tr><td>Choose when</td><td>You need structures, durability or HA</td><td>You need a big, simple, fast cache</td></tr>
+</tbody></table></div>
+
+<h3>What a CDN does</h3>
+<ol>
+  <li>Caches static and cacheable dynamic content at points of presence (PoPs) worldwide.</li>
+  <li>Terminates TLS near the user, saving handshake round trips (Chapter 2).</li>
+  <li>Reuses warm connections to the origin over optimised routes.</li>
+  <li>Absorbs DDoS traffic and runs a WAF, spreading attacks across a huge network (Chapter 48).</li>
+  <li>Optimises images and video: resizing, WebP/AVIF conversion, adaptive streaming.</li>
+  <li>Runs small functions at the edge.</li>
+</ol>
+<p>Points 2 and 3 are why a CDN speeds up even content it can't cache: the slow TLS handshake happens a few ms from the user, and the long hop to the origin reuses an already-open connection.</p>
+
+<h3>How a CDN decides what to cache</h3>
+<p>The CDN follows your HTTP headers, plus any rules you configure.</p>
+<div class="tbl"><table><thead><tr><th>Header</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>Cache-Control: public, max-age=31536000, immutable</code></td><td>Cache for a year. For fingerprinted assets (<code>app.3f9a1c.js</code>), where a new version gets a new filename.</td></tr>
+<tr><td><code>public, max-age=60, s-maxage=300</code></td><td>Browsers cache 60 s; shared caches (the CDN) cache 300 s.</td></tr>
+<tr><td><code>private</code> or <code>no-store</code></td><td>The CDN must not cache it (personal data).</td></tr>
+<tr><td><code>stale-while-revalidate=30</code></td><td>Serve stale for up to 30 s while fetching a fresh copy in the background.</td></tr>
+<tr><td><code>stale-if-error=86400</code></td><td>If the origin is down, serve stale for up to a day. A powerful resilience tool.</td></tr>
+<tr><td><code>Vary</code></td><td>Which request headers create different versions (for example <code>Accept-Encoding</code>). Avoid <code>Vary: Cookie</code> or <code>Vary: User-Agent</code> on CDN content: it destroys the hit ratio.</td></tr>
+<tr><td>Surrogate keys / cache tags</td><td>Fastly <code>Surrogate-Key</code>, Cloudflare <code>Cache-Tag</code>, Akamai tags. Purge groups: "everything tagged <code>product-42</code>".</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="c11-hdr">
+  <p class="qq">You want browsers to always revalidate a public catalog response, but the CDN to keep it for 30 s and keep serving it for an hour if the origin dies. Which header?</p>
+  <ol>
+    <li><code>private, max-age=30, stale-if-error=3600</code></li>
+    <li data-correct><code>public, max-age=0, s-maxage=30, stale-if-error=3600</code></li>
+    <li><code>public, max-age=3600, no-store</code></li>
+  </ol>
+  <div class="why"><p><code>max-age</code> governs browsers and <code>s-maxage</code> overrides it for shared caches like the CDN. <code>private</code> would forbid the CDN from caching at all, and <code>no-store</code> forbids caching anywhere. <code>stale-if-error</code> keeps serving the last copy during an origin outage.</p></div>
+</div>
+
+<h3>The cache key at the CDN</h3>
+<p>By default the key is roughly host + path + query string. Watch for:</p>
+<ul>
+  <li><strong>Tracking parameters</strong> (<code>?utm_source=...</code>, <code>fbclid</code>) create endless unique keys. Strip or ignore them.</li>
+  <li><strong>Parameter order:</strong> <code>?a=1&amp;b=2</code> and <code>?b=2&amp;a=1</code> are different keys unless you normalise.</li>
+  <li><strong>Cookies or auth headers in the key</strong> make every user unique, so nothing is shared.</li>
+</ul>
+
+<h3>Cache hierarchy and origin shield</h3>
+<p>Without a shield, each of 200 PoPs may miss and hit your origin separately. An <strong>origin shield</strong> (mid-tier cache) collapses those misses: edges ask the shield, and only the shield asks the origin. CloudFront calls it Origin Shield, Fastly calls it shielding, Cloudflare calls it Tiered Cache. Also look for <strong>request collapsing</strong>: many simultaneous misses for one object become a single origin request.</p>
+
+<h3>Invalidation at the CDN</h3>
+<ul>
+  <li><strong>Versioned URLs (preferred):</strong> never invalidate; change the URL. Build tools do this for JS and CSS.</li>
+  <li><strong>Purge by URL, prefix or tag:</strong> most CDNs propagate within seconds, but never instantly everywhere. Some charge per invalidation beyond a quota.</li>
+  <li><strong>Short TTL + stale-while-revalidate</strong> for content that changes often.</li>
+</ul>
+
+<div class="order" data-id="c11-deploy" data-title="Deploy new JS safely">
+  <p>Put the steps of a safe front-end asset deploy in order, so no user ever gets new HTML with old JavaScript.</p>
+  <ol>
+    <li>Build assets with content-hashed filenames (<code>app.3f9a1c.js</code>)</li>
+    <li>Upload the new assets to object storage alongside the old ones</li>
+    <li>Serve assets with <code>public, max-age=31536000, immutable</code></li>
+    <li>Deploy the new HTML (short TTL) that references the new filenames</li>
+    <li>Keep the old assets available for a while, then clean them up</li>
+  </ol>
+  <div class="why"><p>Assets must exist before any HTML points at them, so upload first. Because each version has its own name, long immutable caching is safe and no purge is needed. Old assets stay so that users holding the old HTML (in a browser or CDN cache) can still load the files it references.</p></div>
+</div>
+
+<h3>Caching dynamic and API content</h3>
+<p>You can cache API responses at the CDN when:</p>
+<ul>
+  <li>The response is the same for many users (public catalog, exchange rates, sports scores).</li>
+  <li>It is keyed by something in the URL (<code>/v1/products?category=dairy&amp;page=1</code>).</li>
+  <li>A short TTL is acceptable. Even 1 to 5 s (<strong>microcaching</strong>) helps: during a spike, a 1 s TTL turns 10,000 req/s into about 1 req/s per PoP for that URL.</li>
+</ul>
+<div class="callout warn"><span class="lbl">Watch out</span><p>Never cache responses with <code>Set-Cookie</code> or user-specific data, unless the key includes the user, and then think twice.</p></div>
+
+<div class="sort" data-id="c11-cdn" data-title="Cache at the CDN?" data-bins="Cache publicly|Microcache (1–5 s)|Never cache at CDN">
+  <p>Decide how each response should be treated at the CDN.</p>
+  <ul>
+    <li data-bin="Cache publicly">Fingerprinted <code>app.3f9a1c.js</code><span class="note">New versions get new names, so a year with <code>immutable</code> is safe.</span></li>
+    <li data-bin="Never cache at CDN"><code>GET /v1/me/orders</code><span class="note">Personal data: <code>private, no-store</code>.</span></li>
+    <li data-bin="Microcache (1–5 s)">Live sports score API during a final<span class="note">Same for everyone, changes every few seconds; a 1 s TTL collapses huge load.</span></li>
+    <li data-bin="Cache publicly">Product images with content-hashed names<span class="note">Immutable content; long TTL and ~99% hit ratio.</span></li>
+    <li data-bin="Never cache at CDN">A page with a "Hi, Priya" header<span class="note">Personalised. Render the name client-side or from an uncached API.</span></li>
+    <li data-bin="Microcache (1–5 s)">Public flash-sale stock count during a spike<span class="note">Shared and fast-changing; a few seconds of staleness beats an origin melt-down.</span></li>
+  </ul>
+</div>
+
+<h3>Edge compute</h3>
+<p>Platforms: Cloudflare Workers, Fastly Compute, AWS CloudFront Functions and Lambda@Edge, Akamai EdgeWorkers, Vercel and Netlify edge functions. Good uses:</p>
+<ul>
+  <li>Validate a JWT or API key and reject bad requests before they reach the origin.</li>
+  <li>A/B test assignment, redirects, header rewrites.</li>
+  <li>Geo-based routing and simple personalisation.</li>
+  <li>Serve config and flags from edge key-value stores (Workers KV, Fastly KV Store).</li>
+</ul>
+<p><strong>Limits:</strong> short CPU budgets, restricted runtimes, and your databases are usually far away. Keep edge logic small and stateless.</p>
+
+<h3>Video and large files</h3>
+<ul>
+  <li>Video uses <strong>HLS or DASH</strong>: the video is cut into segments of a few seconds at several bitrates. Each segment is a cacheable file, and the player switches bitrate with bandwidth (adaptive bitrate).</li>
+  <li><strong>Range requests</strong> let clients download parts of large files; CDNs cache them in chunks.</li>
+</ul>
+
+<div class="quiz" data-id="c11-shield">
+  <p class="qq">You purge a popular image and the origin briefly receives ~200 requests for it, one per PoP. What reduces this to one?</p>
+  <ol>
+    <li>A longer <code>max-age</code></li>
+    <li><code>Vary: Accept-Encoding</code></li>
+    <li data-correct>An origin shield (tiered cache) with request collapsing</li>
+  </ol>
+  <div class="why"><p>With a shield, every edge's miss goes to the shield, and only the shield goes to the origin; request collapsing merges the concurrent misses into one fetch. A longer max-age doesn't help right after a purge, and <code>Vary</code> only adds variants.</p></div>
+</div>
+
+<h3>Worked example: a CDN in front of a catalog</h3>
+<p>Illustrative numbers. A supplier catalog serves product images (120 KB average) and a listing API. Peak: 8,000 image req/s and 1,500 listing req/s. The origin egress bill is high and image p95 is 900 ms for distant users.</p>
+<details class="try"><summary>Try it yourself first: how would you put a CDN in front of this? Then reveal.</summary>
+<ol>
+  <li><strong>Images:</strong> store in object storage with content-hashed names (<code>/img/7b1e9c.webp</code>), served with <code>public, max-age=31536000, immutable</code>. Turn on edge WebP/AVIF conversion and resizing via parameters such as <code>?w=320</code>.</li>
+  <li><strong>Listing API:</strong> <code>GET /v1/catalog?category=dairy&amp;page=1</code> is the same for all buyers in a region (per-tenant prices come from a separate call). Cache with <code>s-maxage=30, stale-while-revalidate=60, stale-if-error=3600</code> and tag with <code>Cache-Tag: category-dairy</code>.</li>
+  <li><strong>Origin shield</strong> in the origin's region.</li>
+  <li><strong>Purge by tag</strong> when a product in that category changes.</li>
+</ol>
+<p><strong>Expected impact:</strong> images at ~99% hit ratio means the origin sees ~80 req/s instead of 8,000, egress drops ~99%, and p95 falls from 900 ms to perhaps 50 to 150 ms. Listings: ~2,000 distinct URLs with a 30 s TTL means at most ~2,000 / 30 ≈ 67 req/s per shield instead of 1,500.</p>
+<p>Origin headers (Express):</p>
+<pre><code>app.get("/v1/catalog", async (req, res) =&gt; {
+  const data = await catalog.list(req.query.category, Number(req.query.page || 1));
+  res.set("Cache-Control",
+    "public, s-maxage=30, max-age=0, stale-while-revalidate=60, stale-if-error=3600");
+  res.set("Cache-Tag", `category-${req.query.category}`);  // Fastly uses Surrogate-Key
+  res.json(data);
+});
+
+app.get("/v1/me/orders", requireAuth, async (req, res) =&gt; {
+  res.set("Cache-Control", "private, no-store");   // never cache personal data at the CDN
+  res.json(await orders.forUser(req.user.id));
+});</code></pre>
+<p>Purge by tag (Python, Cloudflare API shape):</p>
+<pre><code>def purge_category(zone_id, token, category):
+    r = requests.post(
+        f"https://api.cloudflare.com/client/v4/zones/{zone_id}/purge_cache",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"tags": [f"category-{category}"]},
+        timeout=5,
+    )
+    r.raise_for_status()</code></pre>
+<p>A Cloudflare Worker rejecting requests without a valid API key before they reach the origin:</p>
+<pre><code>export default {
+  async fetch(request, env) {
+    const key = request.headers.get("x-api-key");
+    if (!key || !(await env.API_KEYS.get(key))) {   // Workers KV lookup at the edge
+      return new Response("unauthorized", { status: 401 });
+    }
+    return fetch(request);                          // forward to origin (or cache)
+  },
+};</code></pre>
+<p>Memcached for a rendered HTML fragment (Go, gomemcache):</p>
+<pre><code>mc := memcache.New("10.0.0.21:11211", "10.0.0.22:11211", "10.0.0.23:11211")
+item, err := mc.Get("frag:home:en")
+if err == memcache.ErrCacheMiss {
+    html := renderHomeFragment("en")
+    _ = mc.Set(&amp;memcache.Item{Key: "frag:home:en", Value: html, Expiration: 120})
+}</code></pre>
+</details>
+
+<h3>Tools compared</h3>
+<h4>CDNs</h4>
+<div class="tbl"><table><thead><tr><th>CDN</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Cloudflare</td><td>Huge network; generous free tier; Workers; integrated DDoS and WAF; Cache Tags on higher plans</td><td>Some features plan-gated</td><td>Web apps wanting CDN + security + edge compute</td></tr>
+<tr><td>Amazon CloudFront</td><td>Deep AWS integration (S3, ALB, Lambda@Edge, Shield); Origin Shield</td><td>Invalidation costs beyond the free quota; config complexity</td><td>On AWS</td></tr>
+<tr><td>Fastly</td><td>Very fast purges; VCL and Compute; surrogate keys; real-time logs</td><td>Pricing for small users; learning curve</td><td>Content-heavy sites needing instant purges</td></tr>
+<tr><td>Akamai</td><td>Largest legacy footprint; enterprise media and security</td><td>Enterprise contracts, complexity</td><td>Large enterprises, media</td></tr>
+<tr><td>Google Cloud CDN / Media CDN</td><td>Integrated with GCP load balancing</td><td>Fewer edge-compute features</td><td>On GCP</td></tr>
+<tr><td>Azure Front Door</td><td>Global L7 + CDN + WAF</td><td>Product overlap in Azure</td><td>On Azure</td></tr>
+<tr><td>Bunny, KeyCDN and others</td><td>Low cost, simple</td><td>Fewer enterprise features</td><td>Budget static delivery</td></tr>
+</tbody></table></div>
+<h4>In-memory caches</h4>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Memcached</td><td>Simple, multi-threaded, efficient</td><td>No HA, persistence or data types</td><td>Large simple caches</td></tr>
+<tr><td>mcrouter (Meta)</td><td>Memcached routing, replication, pools</td><td>Extra component</td><td>Running large Memcached fleets</td></tr>
+<tr><td>Redis / Valkey</td><td>Features, HA</td><td>Single-threaded command loop</td><td>Most general cases</td></tr>
+<tr><td>Varnish</td><td>HTTP caching with VCL</td><td>HTTP only</td><td>Self-hosted page and API cache</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="c11-leak" data-title="Users see someone else's name">
+  <div class="step" data-step="start">
+    <p>Support escalates: several users say the page header greets them with a stranger's name. It started right after this morning's release, which added "Hi, {name}" to the server-rendered product page. <code>curl -I</code> on the page shows <code>Cache-Control: public, max-age=300</code> and <code>cf-cache-status: HIT</code>. What first?</p>
+    <button data-go="purge">Purge the path at the CDN, switch the route to <code>private, no-store</code>, and start the security incident process</button>
+    <button data-go="ttl">Lower max-age to 10 seconds</button>
+    <button data-go="vary">Add <code>Vary: Cookie</code> so each user gets their own copy</button>
+  </div>
+  <div class="step" data-step="ttl" data-end="bad"><p>A 10 s window still serves one user's page to everyone else in that PoP for 10 s. It is still a data leak, just a faster-rotating one, and you haven't treated it as the security incident it is.</p></div>
+  <div class="step" data-step="vary">
+    <p>Leaks stop, but the CDN hit ratio for product pages drops from 92% to 3% and origin CPU doubles: every session cookie is a separate cache entry. Also, the already-cached leaked copies are still being served until they expire. Now what?</p>
+    <button data-go="split">Purge, make the page cacheable without personal data, and fetch the name client-side from an uncached <code>/me</code> API</button>
+    <button data-go="keep">Leave it; correctness first, cost second</button>
+  </div>
+  <div class="step" data-step="keep" data-end="meh"><p>You are correct now, but you have quietly destroyed most of the value of the CDN, and you never purged the leaked copies or opened an incident. Correct, expensive and incomplete.</p></div>
+  <div class="step" data-step="purge">
+    <p>The leak stops within a minute. The incident is open. What is the lasting fix?</p>
+    <button data-go="split">Default authenticated routes to <code>private, no-store</code>; move personalisation client-side or to an uncached API; add tests that assert cache headers</button>
+    <button data-go="review">Add a line to the code review checklist</button>
+  </div>
+  <div class="step" data-step="split" data-end="good"><p>Shared page body stays cacheable at a high hit ratio, the personal bit comes from an API marked <code>private, no-store</code>, and an automated test fails the build if an authenticated endpoint ever returns a public Cache-Control. Cache headers are part of your API contract; now they are tested like one.</p></div>
+  <div class="step" data-step="review" data-end="meh"><p>Checklists help, but people miss them under pressure. Without a safe default and an automated header test, this will happen again with the next personalised feature.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>What you see</th><th>Why it happens</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Users see someone else's name in the header</td><td>Personalised page served with <code>public, max-age=300</code>; the CDN cached the first user's version</td><td>Purge the path; set <code>private, no-store</code>; start the security incident process</td><td>Default <code>private, no-store</code> on authenticated routes; personalise client-side or via an uncached API; test cache headers</td></tr>
+<tr><td>CDN hit ratio 35%, origin load high</td><td><code>utm_*</code> and <code>fbclid</code> parameters make every link a separate key</td><td>Ignore those parameters in the cache key</td><td>Allowlist the query parameters that affect the response; normalise order</td></tr>
+<tr><td>After a deploy some users get a blank page; console shows missing JS functions</td><td>Short-TTL HTML references new JS, but <code>app.js</code> (same name, long TTL) is old in some caches, or the reverse</td><td>Purge <code>app.js</code> everywhere</td><td>Fingerprinted filenames, immutable caching, and keep old assets for a while after deploy</td></tr>
+<tr><td>One of 10 Memcached nodes dies; DB load jumps ~10%+ and hot keys stampede</td><td>No replication; its keys move to other nodes and start cold</td><td>Replace the node; rate limit expensive endpoints</td><td>Replicated pools (mcrouter) or a managed service; stampede protection (leases, locks); capacity to absorb one node's misses</td></tr>
+<tr><td>Origin down 20 min and the whole site is down, even static pages</td><td><code>no-cache</code> everywhere and no <code>stale-if-error</code></td><td>Restore the origin</td><td><code>stale-if-error</code> on public pages and catalog APIs; static fallback pages at the CDN or in object storage</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Push traffic to the edge wherever correctness allows. Every request the CDN serves is one your origin never sees.</li>
+<li>Cache headers are part of your API contract. Review them like code, and test them.</li>
+<li>Prefer versioned URLs over purges. Purges are a fallback, not a strategy.</li>
+<li>Use the CDN as a resilience layer (<code>stale-if-error</code>, static fallbacks), not just a speed layer.</li>
+<li>Memcached versus Redis is a question of needs: simple and huge points to Memcached; features and HA point to Redis.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Memcached in one line</div><div>Simple, multi-threaded key-value cache; clients shard keys; no persistence or replication, so a lost node is a miss storm.</div></div>
+  <div class="fc"><div>max-age vs s-maxage</div><div><code>max-age</code> is for browsers; <code>s-maxage</code> overrides it for shared caches like CDNs.</div></div>
+  <div class="fc"><div>stale-while-revalidate</div><div>Serve the stale copy for a window while one background fetch refreshes it. Hides latency and stops stampedes.</div></div>
+  <div class="fc"><div>stale-if-error</div><div>Keep serving the last good copy while the origin is failing. Turns the CDN into a resilience layer.</div></div>
+  <div class="fc"><div>Origin shield</div><div>A mid-tier cache that all edges ask on a miss, so the origin sees one request instead of one per PoP.</div></div>
+  <div class="fc"><div>Fingerprinted assets</div><div><code>app.3f9a1c.js</code>: a new version is a new URL, so cache for a year with <code>immutable</code> and never purge.</div></div>
+  <div class="fc"><div>Never cache personal data publicly</div><div>Authenticated or <code>Set-Cookie</code> responses get <code>private, no-store</code>. Test it automatically.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Compare Redis and Memcached. When would you pick Memcached?</summary><div class="a">
+<p>Redis has rich data structures, single-threaded execution, persistence (RDB/AOF), built-in replication and failover, Cluster sharding, Lua, streams and pub/sub. Memcached stores only bytes, is multi-threaded, has no persistence or replication, and relies on client-side hashing to shard.</p>
+<p>Pick <strong>Memcached</strong> for a large, simple look-aside cache of blobs (rendered fragments, serialized objects) where you want maximum throughput per node across many cores, predictable behaviour and minimal ops, and where losing a node is acceptable because the data can be rebuilt. Plan for node loss with replicated pools (mcrouter) and stampede protection. If you need sorted sets, counters with structure, durability or HA, choose Redis.</p>
+</div></details>
+<details class="q"><summary>How does a CDN reduce latency even for content that can't be cached?</summary><div class="a">
+<p>The TCP and TLS handshakes happen with a PoP a few ms away instead of an origin 150 ms away, saving several round trips. The edge then sends the request to the origin over a persistent, already-warm connection (no new handshake, warmed-up congestion window), often on the CDN's optimised backbone rather than the public internet. CDNs also offer HTTP/2 or HTTP/3 to the client, compression, and protection (DDoS, WAF) that keeps origin load and queueing down. Edge compute can answer some requests outright, such as rejecting bad auth.</p>
+</div></details>
+<details class="q"><summary>Explain max-age, s-maxage, stale-while-revalidate and stale-if-error.</summary><div class="a">
+<ul>
+<li><code>max-age=N</code>: any cache, including the browser, may treat the response as fresh for N seconds.</li>
+<li><code>s-maxage=N</code>: overrides max-age for shared caches (CDNs, proxies) only. Common: <code>max-age=0, s-maxage=30</code> so browsers revalidate but the CDN absorbs load.</li>
+<li><code>stale-while-revalidate=N</code>: after expiry, serve the stale copy for up to N s while fetching a fresh one in the background. Users never wait and only one refresh hits the origin.</li>
+<li><code>stale-if-error=N</code>: if the origin errors or is unreachable, serve stale for up to N s. Turns the CDN into an outage buffer.</li>
+</ul>
+</div></details>
+<details class="q"><summary>How do you deploy new JavaScript without users getting a mix of old and new files?</summary><div class="a">
+<p>Fingerprint every asset with a content hash (<code>app.3f9a1c.js</code>) so each version has a unique URL, and serve them with <code>public, max-age=31536000, immutable</code>. Upload new assets before deploying the HTML that references them. The HTML itself gets a short TTL or revalidation. Keep old assets available for a while (days) so clients holding old HTML still load matching files. With this, no purge is needed and a page always loads a consistent set. The failure mode without it is same-name <code>app.js</code> with a long TTL, where some caches hold the old file and some the new.</p>
+</div></details>
+<details class="q"><summary>What is an origin shield and why does it help?</summary><div class="a">
+<p>A designated mid-tier cache, usually in a PoP near the origin, that all edge PoPs go through on a miss. Without it, each of hundreds of PoPs can miss independently, so a new or purged object generates hundreds of origin requests. With it, the edges' misses converge on the shield, which with request collapsing fetches from the origin once. Benefits: higher overall hit ratio, much less origin load and egress, and protection after purges and deploys. Cost: an extra hop on shield misses and some extra CDN fees. Names: CloudFront Origin Shield, Fastly shielding, Cloudflare Tiered Cache.</p>
+</div></details>
+<details class="q"><summary>When can you cache API responses at a CDN? What are the risks?</summary><div class="a">
+<p>When the response is identical for many users, fully determined by the URL (and an explicit set of headers), and a short staleness is acceptable: public catalogs, exchange rates, scores. Even a 1 to 5 s microcache collapses spikes dramatically.</p>
+<p><strong>Risks:</strong> caching personalised or <code>Set-Cookie</code> responses leaks data between users; forgetting a dimension (tenant, locale, currency) in the key serves the wrong variant; stale data for things that must be exact (prices at checkout); low hit ratio from unnormalised query strings; and slow invalidation. Mitigate with <code>private, no-store</code> defaults on authenticated routes, query parameter allowlists, cache tags for purges, and automated header tests.</p>
+</div></details>
+<details class="q"><summary>What is edge computing good for, and what are its limits?</summary><div class="a">
+<p><strong>Good for</strong> small, stateless, latency-sensitive logic close to users: validating JWTs or API keys and rejecting bad traffic early, redirects and header rewrites, A/B assignment, geo routing, light personalisation, and serving config or flags from edge KV stores.</p>
+<p><strong>Limits:</strong> tight CPU-time and memory budgets, restricted runtimes (no arbitrary native libraries), eventually consistent edge storage, and your primary database is far away, so anything needing strongly consistent data pays a long round trip anyway. Debugging and observability are harder across hundreds of locations. Keep edge code small and stateless and the system of record at the origin.</p>
+</div></details>
+<details class="q"><summary>A CDN's hit ratio is low. How do you investigate and improve it?</summary><div class="a">
+<p><strong>Investigate:</strong> break the hit ratio down by path, content type and status in CDN logs or analytics; look at the cache-status header and the top missed URLs. Common causes: query strings with tracking parameters (<code>utm_*</code>, <code>fbclid</code>) or unordered parameters; <code>Vary: Cookie</code> or <code>Vary: User-Agent</code>; origin sending <code>no-cache</code>, <code>private</code> or <code>Set-Cookie</code> on public content; TTLs that are too short; and a long tail of URLs spread across many PoPs.</p>
+<p><strong>Improve:</strong> allowlist and normalise query parameters; drop unnecessary Vary headers; set proper <code>s-maxage</code> with <code>stale-while-revalidate</code>; fingerprint static assets for long immutable TTLs; enable an origin shield or tiered cache; and strip cookies from static routes. Then measure origin request rate and egress, not just the ratio.</p>
+</div></details>
+</section>

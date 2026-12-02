@@ -1,0 +1,1135 @@
+<div class="callout key"><span class="lbl">In this phase</span><p>You will be able to explain what the famous public outages teach and turn those lessons into review checklists, design backups that are proven to restore, and pick and run a disaster recovery strategy that meets a stated RPO and RTO.</p></div>
+
+<div class="part-label">Chapter 65 · Lessons from Famous Public Outages</div>
+<section id="outages" data-toc="Famous public outages"><h2>Lessons from famous public outages</h2>
+
+<h3>The idea</h3>
+<p>The cheapest way to learn how big systems fail is to read how they actually failed, in the words of the engineers who fixed them. Many companies publish detailed post-incident reports, and when you read a dozen side by side the same shape keeps coming back.</p>
+<p>A <strong>routine change</strong> (a command, a config push, a permission tweak, a content update) is applied <strong>too widely, too fast</strong>. It hits a <strong>latent flaw</strong>: a missing size check, no input validation, a code path nobody exercised. A core component fails (DNS, auth, a control plane, a proxy, a storage index) and the failure <strong>cascades through hidden dependencies</strong>, often taking down the very tools needed to fix it: the status page, internal chat, logins, badge readers.</p>
+<p>Then <strong>recovery is slow</strong>: cold caches, thundering herds on restart, backlogs, and manual steps nobody had practised. In several incidents below, recovery took many times longer than the trigger.</p>
+<div class="callout tip"><span class="lbl">Accuracy note</span><p>Each incident below is summarised from the company's own published report (Knight Capital from the US SEC order). Details are simplified; durations are as reported. Read the primary sources for the full story.</p></div>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Commercial aviation became extremely safe partly because every accident is investigated and the findings are published and studied by every airline. A crash in one country changes checklists worldwide. Public postmortems do the same for software: one company's bad day becomes everyone's training material, but only if you read them.</p></div>
+
+<h3>The recurring shape</h3>
+<pre class="mermaid">
+flowchart TD
+  A["Routine change: command, config, permission, content"] --> B["Applied globally, no staged rollout"]
+  B --> C["Hits latent bug or missing guard"]
+  C --> D["Core component fails: DNS, auth, control plane, proxy"]
+  D --> E["Cascade through hidden dependencies"]
+  E --> F["Recovery tools broken too: status page, chat, dashboards"]
+  E --> G["Recovery slowed: cold start, herd, backlog"]
+  F --> H["Lessons: staging, validation, blast radius, independent tooling"]
+  G --> H
+</pre>
+
+<div class="order" data-id="outage-shape" data-title="The anatomy of a big outage">
+  <p>Put the stages of a typical large outage in the order they unfold.</p>
+  <ol>
+    <li>A routine change is made (config push, command, permission tweak)</li>
+    <li>It reaches every host or region at once, with no staged rollout</li>
+    <li>It trips a latent bug or a missing guard (no size limit, no validation)</li>
+    <li>A core shared component fails (DNS, auth, control plane, proxy)</li>
+    <li>The failure cascades through hidden dependencies, including the recovery tools</li>
+    <li>Recovery drags on: cold restarts, thundering herds, backlogs, manual steps</li>
+  </ol>
+  <div class="why"><p>The trigger is almost always mundane. What makes it big is the missing staging (blast radius), the latent flaw (no defence in depth), and the hidden dependencies (shared fate). Recovery is its own phase and often the longest one.</p></div>
+</div>
+
+<h3>The incidents</h3>
+<p>For each one: what happened, the root cause in one line, and the lesson you should carry into design reviews.</p>
+
+<h4>1. Amazon S3, us-east-1 (28 Feb 2017)</h4>
+<ul>
+  <li><strong>What happened:</strong> while debugging a billing issue, an engineer ran a command meant to remove a few servers from an S3 subsystem. A typo in the input removed a much larger set, including servers behind the index and placement subsystems. Those had to be fully restarted, which took hours because they had grown huge and hadn't been restarted at that scale for years. Many AWS services that depend on S3 broke, and the AWS status dashboard couldn't be updated at first because it also depended on S3.</li>
+  <li><strong>Root cause:</strong> an operator command with no safety limit on how much capacity it could remove.</li>
+  <li><strong>Lessons:</strong> capacity-removal tools must remove slowly and refuse to go below minimum capacity (AWS changed the tool to do both). Partition large subsystems into cells so restarts are fast. Status tooling must not depend on the system it reports on.</li>
+</ul>
+
+<h4>2. GitLab.com database (31 Jan 2017)</h4>
+<ul>
+  <li><strong>What happened:</strong> during an incident with replication lag and spam load, an engineer deleted the data directory on the <em>primary</em> database, believing they were on the secondary. On turning to restore, the team found several backup and replication mechanisms weren't working as assumed; scheduled backups had been failing silently. They restored from a staging snapshot about six hours old, losing hours of issues, merge requests and comments, and livestreamed the recovery.</li>
+  <li><strong>Root cause:</strong> a destructive command on the wrong host, plus backups nobody had ever restored.</li>
+  <li><strong>Lessons:</strong> a backup you haven't restored is a hope, not a backup. Alert on backup failures. Make destructive commands hard to run on the wrong host (hostname in the prompt, confirmations, guardrails). Practise restores.</li>
+</ul>
+
+<h4>3. GitHub (21 Oct 2018)</h4>
+<ul>
+  <li><strong>What happened:</strong> maintenance to replace failing optical equipment cut connectivity between the US East Coast network hub and the primary East Coast data centre for <strong>43 seconds</strong>. The MySQL topology manager (Orchestrator) promoted primaries in the West Coast data centre. When the link came back, some writes existed only in the East, others only in the West, and cross-country latency hurt applications. GitHub chose data integrity and ran degraded for about <strong>24 hours</strong> while restoring from backups and replaying writes.</li>
+  <li><strong>Root cause:</strong> automated cross-region failover triggered by a brief partition, causing write divergence.</li>
+  <li><strong>Lessons:</strong> cross-region automated failover must account for divergence and latency. Prefer consensus with fencing, keep cross-region automation conservative (often human-approved), and have a tested plan to reconcile diverged data.</li>
+</ul>
+
+<h4>4. Cloudflare regex (2 Jul 2019)</h4>
+<ul>
+  <li><strong>What happened:</strong> a new WAF managed rule held a regular expression that backtracked catastrophically, pinning CPU at 100% on machines serving HTTP/HTTPS worldwide. WAF rules were pushed globally at once, because speed matters when responding to threats. Traffic dropped sharply for about <strong>27 minutes</strong> until the rules were disabled globally.</li>
+  <li><strong>Root cause:</strong> a rules ("data") deployment pushed everywhere at once, containing a regex with unbounded runtime.</li>
+  <li><strong>Lessons:</strong> rules and data deployments need staged rollout too. Regex engines need runtime limits (Cloudflare moved toward engines that guarantee linear-time matching). A global kill switch must be fast. Cap CPU per request.</li>
+</ul>
+
+<h4>5. Slack (4 Jan 2021)</h4>
+<ul>
+  <li><strong>What happened:</strong> on the first working day after the holidays, a surge of returning users met a network problem: AWS Transit Gateways didn't scale fast enough for the spike. Packet loss made health checks fail, so the autoscaler removed "unhealthy" servers, and provisioning replacements was slowed by the same network problem. Capacity shrank exactly when it was most needed.</li>
+  <li><strong>Root cause:</strong> a predictable load surge on a shared network dependency, amplified by health checks and autoscaling.</li>
+  <li><strong>Lessons:</strong> health checks and autoscalers can amplify a shared-dependency failure. Plan capacity and warm-up for known surges (first Monday of the year). Your dependencies' scaling behaviour is part of your capacity plan.</li>
+</ul>
+
+<h4>6. Fastly (8 Jun 2021)</h4>
+<ul>
+  <li><strong>What happened:</strong> a May deployment introduced a bug triggerable by one specific, <em>valid</em> customer configuration. On 8 June a customer pushed such a config, and about <strong>85%</strong> of Fastly's network returned errors. Detection took about a minute; most of the network recovered within about <strong>49 minutes</strong>.</li>
+  <li><strong>Root cause:</strong> a dormant bug in widely deployed code, triggered weeks later by valid input.</li>
+  <li><strong>Lessons:</strong> dormant bugs wait for the right input. Validate customer config against edge cases, limit blast radius per customer and per config, and invest in fast detection and rollback.</li>
+</ul>
+
+<h4>7. Facebook / Meta (4 Oct 2021)</h4>
+<ul>
+  <li><strong>What happened:</strong> during routine maintenance, a command meant to assess global backbone capacity took down <em>all</em> backbone connections, disconnecting every data centre. An audit tool that should have blocked the command had a bug. As designed, the DNS servers withdrew their BGP route advertisements because they couldn't reach the data centres, so Facebook's DNS vanished from the internet. Remote access and internal tools were down too, and physical access to data centres was slowed by security controls. Recovery took about <strong>six hours</strong>, and traffic had to be restored in stages to avoid power and cache surges.</li>
+  <li><strong>Root cause:</strong> an operator command whose safety check (the audit tool) was itself broken, plus circular dependencies between infrastructure and recovery tools.</li>
+  <li><strong>Lessons:</strong> keep out-of-band access for emergencies. Test the safety checks themselves. Break circular dependencies between infrastructure and the tools needed to fix it. Plan staged recovery for load spikes on restart.</li>
+</ul>
+
+<h4>8. Roblox (28 to 31 Oct 2021)</h4>
+<ul>
+  <li><strong>What happened:</strong> a <strong>73-hour</strong> outage centred on HashiCorp Consul, used for service discovery and health checks across the platform. A newly enabled streaming feature under unusually high read/write load caused contention, and the BoltDB storage underneath had a pathological performance issue in how it managed free pages. Nearly everything depended on Consul, so everything went down. Diagnosis was slow partly because monitoring also depended on the affected infrastructure.</li>
+  <li><strong>Root cause:</strong> one giant shared coordination cluster that everything depended on, hit by a new feature plus a storage-engine pathology.</li>
+  <li><strong>Lessons:</strong> critical shared infrastructure (service discovery, coordination stores) needs extreme care, headroom and isolation. Avoid one giant cluster for everything. Keep observability out of the failure domain it observes. Plan cold starts (cache warm-up, gradual traffic).</li>
+</ul>
+
+<h4>9. AWS us-east-1 (7 Dec 2021)</h4>
+<ul>
+  <li><strong>What happened:</strong> an automated activity to scale an AWS service on the internal network triggered unexpected behaviour from a large number of clients. A surge of connection activity congested the devices between the internal network and the main AWS network. That impaired internal monitoring and DNS, slowing diagnosis, and hit control planes (some console and API functions) for several hours.</li>
+  <li><strong>Root cause:</strong> client retry and connection behaviour at scale overwhelmed network devices.</li>
+  <li><strong>Lessons:</strong> retry storms are real (see the retries chapter). Internal monitoring must survive network congestion. Control-plane dependencies on one region create broad impact.</li>
+</ul>
+
+<h4>10. CrowdStrike Falcon (19 Jul 2024)</h4>
+<ul>
+  <li><strong>What happened:</strong> a "Rapid Response Content" channel file for the Windows sensor triggered an out-of-bounds memory read in the sensor's content interpreter, crashing Windows hosts with blue screens. The sensor runs in the kernel and the update went to all online Windows hosts in a short window; Microsoft estimated about <strong>8.5 million</strong> devices were affected. Recovery often needed hands-on work per machine (boot into safe mode, delete the file), which took days for many organisations.</li>
+  <li><strong>Root cause:</strong> a content update shipped to everyone at once, unvalidated against the real interpreter, in a kernel component.</li>
+  <li><strong>Lessons:</strong> content and config updates need the same staging, validation and canaries as code. Validate inputs against the actual interpreter with bounds checks. Kernel components have a huge blast radius. Customers need control over update cadence. Plan for mass manual recovery.</li>
+</ul>
+
+<h4>11. Google Cloud (12 Jun 2025)</h4>
+<ul>
+  <li><strong>What happened:</strong> on 29 May, new code was added to Service Control (which checks API authorisation and quota across Google Cloud) without a feature flag and without proper error handling. On 12 June, a policy change with unintended blank fields was written to the regional Spanner tables Service Control reads. It replicated globally within seconds, hit the new path, threw a null pointer exception and put Service Control into crash loops in every region. A "red button" to disable the path was deployed within minutes, but larger regions (notably us-central1) took longer because restarting tasks created a herd effect on the underlying infrastructure. Google's status dashboard was initially down too.</li>
+  <li><strong>Root cause:</strong> an unflagged new code path with no error handling, triggered by bad data that replicated globally in seconds.</li>
+  <li><strong>Lessons:</strong> feature-flag every new code path. Validate data before global replication and stagger its propagation. Use randomised exponential backoff on restarts. Keep status communication on independent infrastructure.</li>
+</ul>
+
+<h4>12. AWS us-east-1, DynamoDB DNS (19 to 20 Oct 2025)</h4>
+<ul>
+  <li><strong>What happened:</strong> a latent race condition in DynamoDB's automated DNS management left an <strong>empty</strong> DNS record for <code>dynamodb.us-east-1.amazonaws.com</code>, and the automation failed to repair it. Clients, including many AWS services, couldn't resolve the endpoint, so DynamoDB calls failed for about <strong>three hours</strong>. Impact continued in waves after that: EC2 launches failed for hours (internal systems had built up bad state) and Network Load Balancer had connection errors. Full recovery came about <strong>14.5 hours</strong> after the start.</li>
+  <li><strong>Root cause:</strong> automation with concurrent writers applied a stale or empty plan to a critical DNS record.</li>
+  <li><strong>Lessons:</strong> automation managing critical records needs guards against empty or stale plans and against concurrent writers. DNS is a hidden single point of failure. Design and practise for "recovery after recovery", because dependants accumulate backlogs and bad state.</li>
+</ul>
+
+<h4>13. Cloudflare feature file (18 Nov 2025)</h4>
+<ul>
+  <li><strong>What happened:</strong> a permissions change on a ClickHouse cluster (meant to improve distributed queries) made a metadata query return duplicate rows. That query generates the Bot Management "feature file", refreshed every few minutes and pushed to every proxy. The file roughly doubled, passed a hard-coded limit in the proxy, and the proxy failed, causing widespread 5xx errors for several hours. Good and bad files were generated alternately for a while (depending on which nodes had the new permissions), so the network kept appearing to recover and fail again, which at first made engineers suspect a DDoS. Cloudflare called it its worst outage since 2019.</li>
+  <li><strong>Root cause:</strong> internally generated config, not validated at the producer, broke consumers that crashed instead of keeping the last good file.</li>
+  <li><strong>Lessons:</strong> validate generated config like user input (size and shape) before distribution. Consumers should fail safe and keep the last known good config. Permission changes can silently change query results. Flapping symptoms mislead diagnosis.</li>
+</ul>
+
+<h4>14. Dyn DNS DDoS (21 Oct 2016)</h4>
+<ul>
+  <li><strong>What happened:</strong> the managed DNS provider Dyn was hit by large DDoS attacks attributed to the Mirai IoT botnet. Many major websites were unreachable for parts of the day in affected regions, even though their own servers were healthy.</li>
+  <li><strong>Root cause:</strong> a single external DNS provider as a dependency, overwhelmed by attack traffic.</li>
+  <li><strong>Lessons:</strong> DNS is a critical dependency. Consider multiple DNS providers for critical domains, set TTLs thoughtfully, and put DDoS protection at the edge.</li>
+</ul>
+
+<h4>15. Knight Capital (1 Aug 2012)</h4>
+<ul>
+  <li><strong>What happened:</strong> deploying new trading code for a new NYSE programme, one of <strong>eight</strong> servers didn't get the new code. A repurposed flag then activated old, defunct functionality ("Power Peg") on that server, which sent millions of unintended orders in about <strong>45 minutes</strong>. The loss was about <strong>$460 million</strong> and nearly destroyed the firm.</li>
+  <li><strong>Root cause:</strong> an inconsistent deployment plus a reused flag waking up dead code.</li>
+  <li><strong>Lessons:</strong> verify deployment consistency automatically. Never repurpose old flags. Delete dead code. Have automated kill switches and clear runbooks for runaway behaviour.</li>
+</ul>
+
+<div class="quiz" data-id="out-1">
+  <p class="qq">In the S3 2017 and Google Cloud 2025 outages, why couldn't customers see an accurate status page at first?</p>
+  <ol>
+    <li>The status page was deliberately frozen to avoid panic</li>
+    <li>Traffic to the status page itself caused a DDoS</li>
+    <li data-correct>The status page depended on the infrastructure that was failing</li>
+    <li>Engineers were not allowed to update it until the root cause was known</li>
+  </ol>
+  <div class="why"><p>Both status dashboards ran on (or depended on) the affected infrastructure. It's the classic hidden dependency: the tool you need during the outage shares fate with the thing that's broken. Status pages, incident chat and responder auth belong on independent infrastructure.</p></div>
+</div>
+
+<div class="quiz" data-id="out-2">
+  <p class="qq">The Fastly 2021 and Google Cloud 2025 outages both started with code shipped weeks before. What single practice most directly limits this class of failure?</p>
+  <ol>
+    <li data-correct>Put every new risky code path behind a flag, default off, enabled gradually</li>
+    <li>Deploy code less often so fewer bugs ship</li>
+    <li>Run more unit tests on the happy path</li>
+    <li>Pin all customers to the previous version for a month</li>
+  </ol>
+  <div class="why"><p>A dormant bug sits in code that is deployed everywhere but only triggered later by specific data. A flag lets you enable the path in stages and turn it off instantly (Google's "red button"). Deploying less often doesn't change the blast radius; happy-path tests miss exactly the edge-case input that triggers it.</p></div>
+</div>
+
+<h3>Match the outage to its root-cause class</h3>
+<div class="sort" data-id="outage-class" data-title="Root-cause classes" data-bins="Operator command|Config or content push|Automation gone wrong|Load surge">
+  <p>Assign each outage to the class of trigger that started it.</p>
+  <ul>
+    <li data-bin="Operator command">Amazon S3, 2017<span class="note">A mistyped input to a capacity-removal command took out far more servers than intended.</span></li>
+    <li data-bin="Operator command">GitLab.com, 2017<span class="note">An engineer deleted the data directory on the primary, thinking it was the secondary.</span></li>
+    <li data-bin="Config or content push">Cloudflare, 2019<span class="note">A WAF rule with a backtracking regex was pushed to every machine at once.</span></li>
+    <li data-bin="Config or content push">CrowdStrike, 2024<span class="note">A content channel file crashed the kernel sensor on every Windows host that got it.</span></li>
+    <li data-bin="Automation gone wrong">GitHub, 2018<span class="note">Orchestrator promoted West Coast primaries after a 43-second partition, causing write divergence.</span></li>
+    <li data-bin="Automation gone wrong">AWS DynamoDB DNS, 2025<span class="note">A race in DNS automation left an empty record and didn't repair it.</span></li>
+    <li data-bin="Load surge">Slack, 2021<span class="note">Post-holiday traffic overwhelmed Transit Gateways; autoscaling made it worse.</span></li>
+    <li data-bin="Load surge">Dyn, 2016<span class="note">A Mirai botnet DDoS overwhelmed the DNS provider.</span></li>
+  </ul>
+</div>
+
+<h3>Worked example: turning lessons into a review checklist</h3>
+<p>Reading postmortems is only useful if it changes what you check in design reviews and change management. Map each pattern to a control and a way to verify it.</p>
+<div class="tbl"><table><thead><tr><th>Pattern in the reports</th><th>Control</th><th>How to verify</th></tr></thead><tbody>
+<tr><td>Global push of config, rules or content (Cloudflare 2019 and 2025, CrowdStrike, Google 2025)</td><td>Staged rollout for config, rules, feature files and content: canary, then region, then global, with bake time and auto rollback</td><td>Pipeline shows stages; game day pushes a bad config to canary and watches it stop</td></tr>
+<tr><td>Generated config breaks consumers (Cloudflare 2025)</td><td>Validate size, shape and schema at the producer; consumers keep last known good</td><td>Tests with oversized and malformed files; chaos test</td></tr>
+<tr><td>New code path without a flag (Google 2025)</td><td>Every risky path behind a flag, default off</td><td>PR checklist; flag inventory</td></tr>
+<tr><td>Dangerous operational commands (S3 2017, Facebook 2021, GitLab 2017)</td><td>Rate limits on capacity removal, minimum-capacity checks, dry-run by default, confirmation showing the target</td><td>Tool tests; peer review for high-risk commands</td></tr>
+<tr><td>Automation applying stale or empty state (AWS 2025)</td><td>Version checks on plans; refuse empty or drastically smaller records; single writer or compare-and-swap</td><td>Failure-injection tests on the automation</td></tr>
+<tr><td>Hidden dependency on the failing system (S3 2017, Roblox, Facebook, Google 2025)</td><td>Status pages, incident chat, responder auth and monitoring on independent infrastructure</td><td>Dependency map; "black start" exercise</td></tr>
+<tr><td>Cross-region failover divergence (GitHub 2018)</td><td>Consensus-based failover, fencing, human approval for cross-region</td><td>DR drills</td></tr>
+<tr><td>Backups not restorable (GitLab 2017)</td><td>Automated restore tests with alerts</td><td>Weekly restore job reports</td></tr>
+<tr><td>Autoscaling and health checks amplify failure (Slack 2021)</td><td>Health checks that can't remove all capacity; scaling limits; fail open</td><td>Game days that degrade a dependency</td></tr>
+<tr><td>Retry storms and herds on recovery (AWS 2021, Google 2025)</td><td>Exponential backoff with jitter; staged traffic restoration; admission control</td><td>Load tests of recovery</td></tr>
+<tr><td>Kernel or endpoint agents updated everywhere at once (CrowdStrike)</td><td>Customer-controlled update rings; N-1 policy for critical fleets</td><td>Vendor management review</td></tr>
+</tbody></table></div>
+
+<h4>Consumer side: keep the last known good config (Go)</h4>
+<pre><code>type FeatureConfig struct{ Features []Feature }
+
+const maxFeatures = 200
+
+func (s *Server) reload(raw []byte) {
+    var cfg FeatureConfig
+    if err := json.Unmarshal(raw, &amp;cfg); err != nil {
+        s.log.Error("config rejected: parse error, keeping last known good", "err", err)
+        configRejected.Inc()
+        return
+    }
+    if len(cfg.Features) == 0 || len(cfg.Features) &gt; maxFeatures {
+        s.log.Error("config rejected: feature count out of range", "count", len(cfg.Features))
+        configRejected.Inc()
+        return
+    }
+    s.current.Store(&amp;cfg) // atomic swap only after validation
+}</code></pre>
+<p>The key line is the last one: the new config replaces the old one only after it passes validation. A bad file increments a metric and logs; it never crashes the proxy. Alert on <code>configRejected</code> so humans notice.</p>
+
+<h4>Producer side: refuse to publish a suspicious file (Python)</h4>
+<pre><code>def publish_feature_file(rows):
+    features = dedupe(rows)                 # defend against duplicate rows upstream
+    if not (1 &lt;= len(features) &lt;= MAX_FEATURES):
+        raise ValueError(f"refusing to publish: {len(features)} features")
+    prev = previous_count()
+    if abs(len(features) - prev) / max(prev, 1) &gt; 0.2:
+        raise ValueError("refusing to publish: count changed by more than 20%")
+    upload_to_canary(features)              # canary PoPs first, global after bake time</code></pre>
+<p>Defence in depth: dedupe, bound the size, treat a sudden 20% swing as suspicious, and ship to canary first. Any one of these would have stopped the Cloudflare 2025 file.</p>
+
+<h4>Capacity-removal tool with guardrails (TypeScript)</h4>
+<pre><code>export async function removeHosts(cluster: string, hosts: string[], opts = { dryRun: true }) {
+  const total = await inventory.count(cluster);
+  const minHealthy = Math.ceil(total * 0.8);
+  if (total - hosts.length &lt; minHealthy)
+    throw new Error(`Refusing: would leave ${total - hosts.length}/${total} hosts`);
+  if (hosts.length &gt; 5) throw new Error("Refusing: remove at most 5 hosts per operation");
+  if (opts.dryRun) return { wouldRemove: hosts };
+  for (const h of hosts) { await drain(h); await sleep(60_000); }   // slow, observable removal
+}</code></pre>
+<p>Dry run by default, a floor of 80% capacity, at most 5 hosts per call, and a pause between removals so humans can watch. This is the S3 2017 fix, written down.</p>
+
+<div class="quiz" data-id="out-3">
+  <p class="qq">Your proxy fleet loads a feature file regenerated every 5 minutes. A new file arrives that is twice the usual size. What should the proxy do?</p>
+  <ol>
+    <li>Load it anyway; the producer is internal and trusted</li>
+    <li data-correct>Reject it, keep serving with the last known good file, and emit a metric that alerts</li>
+    <li>Crash so the orchestrator restarts it with a clean state</li>
+    <li>Truncate the file to the size limit and load the first half</li>
+  </ol>
+  <div class="why"><p>Fail safe: the consumer keeps the last validated config and makes noise. "Internal and trusted" is exactly the assumption that broke Cloudflare in 2025. Crashing turns a bad file into a global outage, and truncating silently loads a partial, possibly wrong, config.</p></div>
+</div>
+
+<h3>Where to find and learn from incidents</h3>
+<div class="tbl"><table><thead><tr><th>Resource</th><th>What it offers</th></tr></thead><tbody>
+<tr><td>Company engineering blogs and status histories (AWS Post-Event Summaries, Google Cloud Service Health, Azure status history, Cloudflare blog, GitHub blog)</td><td>Primary sources</td></tr>
+<tr><td>Dan Luu's "post-mortems" list on GitHub</td><td>Curated index of public postmortems</td></tr>
+<tr><td>The VOID (Verica Open Incident Database)</td><td>Collection and analysis of public incident reports</td></tr>
+<tr><td>Learning from Incidents community, SREcon talks, USENIX ;login:</td><td>Practices and analysis</td></tr>
+<tr><td>Google SRE books (free online)</td><td>Postmortem culture, incident management</td></tr>
+<tr><td>ThousandEyes, Catchpoint outage analyses</td><td>Independent, internet-level views of outages</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes (the patterns)</h3>
+<div class="scenario" data-id="global-config" data-title="Errors everywhere after a config push">
+  <div class="step" data-step="start">
+    <p>14:02. 5xx rate jumps from 0.1% to 38% across every PoP at once. No code deploy today. The change log shows a rules file published to all edges at 13:59. Proxy logs: <code>panic: feature count 412 exceeds limit 200</code>. Some PoPs recover at 14:06, then fail again at 14:10. What first?</p>
+    <button data-go="ddos">The flapping looks like an attack: turn on DDoS mitigation and investigate traffic</button>
+    <button data-go="kill">Hit the global kill switch: stop publishing and push the last known good file</button>
+    <button data-go="restart">Rolling-restart all proxies to clear their state</button>
+  </div>
+  <div class="step" data-step="ddos" data-end="bad"><p>Flapping is a trap. It looked like an attack to Cloudflare in 2025 too, because good and bad files were being generated alternately. You burned 30 minutes chasing traffic while every new publish cycle re-broke the fleet. The panic message and the timing next to a publish were the evidence; follow the change log first.</p></div>
+  <div class="step" data-step="restart">
+    <p>Proxies restart, load the newest file from the store, and panic again within seconds. Error rate is unchanged and the restart herd is now loading your config store. What now?</p>
+    <button data-go="kill2">Stop the publisher and pin the last known good file, then restart in waves</button>
+    <button data-go="raise">Raise the hard-coded limit to 1000 and ship a hotfix build</button>
+  </div>
+  <div class="step" data-step="raise" data-end="meh"><p>It might work, but you're shipping an emergency code change to every proxy to accommodate a file that is itself wrong (duplicate rows). It takes longer than reverting data, and you've removed a guard instead of fixing the input. Revert the data first; fix the limit and producer later.</p></div>
+  <div class="step" data-step="kill2" data-end="meh"><p>Correct in the end, but the restart round cost you time and added a herd on the config store. When a change is the obvious suspect, revert the change before restarting anything.</p></div>
+  <div class="step" data-step="kill">
+    <p>The publisher is paused and the last known good file goes out. Errors fall to baseline by 14:09. What's the lasting fix?</p>
+    <button data-go="good">Validate at the producer, make consumers keep last known good, and stage file rollout through canary PoPs</button>
+    <button data-go="manual">Require a human to approve every file before it's published</button>
+  </div>
+  <div class="step" data-step="good" data-end="good"><p>Defence in depth. The producer refuses files that are out of range or change too much; consumers reject bad input without crashing; and staged delivery limits the blast radius of anything that slips through. That's the full lesson from Cloudflare 2019 and 2025 and CrowdStrike.</p></div>
+  <div class="step" data-step="manual" data-end="meh"><p>A human glancing at a generated file every few minutes won't spot doubled rows, and it slows legitimate threat-response updates. Automated validation and staged rollout are what actually work.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Pattern</th><th>What you see</th><th>Why</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Global config push</td><td>Errors everywhere minutes after a config, rules or content change</td><td>No staged rollout for non-code; consumers crash on bad input</td><td>Global kill switch or revert; restart consumers on last known good</td><td>Staged config delivery; validation at producer and consumer; fail-safe consumers</td></tr>
+<tr><td>Dormant bug</td><td>A system that worked for weeks crashes everywhere on one input</td><td>New path shipped without a flag or edge-case tests; triggered later by data</td><td>Disable the path (flag, red button) or roll back</td><td>Flags for new paths; fuzzing and property tests for parsers; robust error handling</td></tr>
+<tr><td>Recovery outlasts the failure</td><td>Trigger fixed in an hour, degraded for many hours</td><td>Cold caches, backlogs, restart herds, dependants with bad state</td><td>Staged traffic restoration, admission control, backoff, manual cleanup</td><td>Practise cold starts; jittered restart backoff; capacity for catch-up</td></tr>
+<tr><td>Responders locked out</td><td>No tools, chat, dashboards, even building access</td><td>Tools depend on the failing infrastructure</td><td>Phone bridge, backup chat, break-glass accounts</td><td>Independent incident tooling; documented break-glass; drills</td></tr>
+<tr><td>Untested backups and failovers</td><td>The safety net fails when needed</td><td>Never exercised under realistic conditions</td><td>Use whatever works; communicate data loss honestly</td><td>Automated restore tests; regular DR drills</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="out-4">
+  <p class="qq">In the AWS October 2025 incident, DynamoDB itself recovered after about three hours, but full recovery took about 14.5 hours. What best explains the gap?</p>
+  <ol>
+    <li>Engineers waited for a change freeze to end before restoring</li>
+    <li data-correct>Dependent systems had built up backlogs and bad state that took hours to unwind</li>
+    <li>DNS TTLs of 12 hours kept clients pointing at the empty record</li>
+    <li>The DynamoDB fix had to be deployed region by region worldwide</li>
+  </ol>
+  <div class="why"><p>"Recovery after recovery": EC2 launches and NLB kept failing because internal systems depending on DynamoDB had accumulated problematic state. The trigger is often fast to fix; the dependants are not. That's why you practise cold starts and staged restoration.</p></div>
+</div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+  <li>Read postmortems regularly, yours and other people's. In design reviews ask: "Which public outage does this design resemble?"</li>
+  <li>Treat config, rules, content and permissions as code: reviewed, validated, staged and reversible.</li>
+  <li>Map dependencies honestly, including DNS, auth, service discovery and the tools you need to recover.</li>
+  <li>Design for recovery, not just prevention: cold starts, backlogs, herds and manual steps.</li>
+  <li>Limit blast radius with cells, regions, rollout rings and per-customer isolation.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>The recurring shape of big outages</div><div>A routine change, applied too widely, hits a latent flaw, then cascades through hidden dependencies; recovery is slowed by cold starts and herds.</div></div>
+  <div class="fc"><div>Config is code</div><div>Config, rules, feature files, content and permissions need staged rollout, validation and fast revert, exactly like code (Cloudflare, CrowdStrike, Google 2025).</div></div>
+  <div class="fc"><div>Dormant bug</div><div>A flaw in widely deployed code that sits idle until specific data triggers it. Feature flags let you enable new paths gradually and kill them fast.</div></div>
+  <div class="fc"><div>Last known good</div><div>A consumer that rejects bad config and keeps serving with the previous validated version, instead of crashing.</div></div>
+  <div class="fc"><div>Hidden dependency</div><div>Something your system or your recovery tooling secretly shares fate with: DNS, auth, service discovery, the status page.</div></div>
+  <div class="fc"><div>Recovery after recovery</div><div>The trigger is fixed but dependants stay broken because of backlogs, bad state and restart herds. Practise staged restoration.</div></div>
+  <div class="fc"><div>Guardrails on operator tools</div><div>Dry run by default, minimum-capacity floors, limits per operation, slow removal, confirmation that shows the target host.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Pick a public outage you know well. What was the trigger, the amplifier and the lesson?</summary><div class="a">
+  <p>Use a three-part structure. Example, Cloudflare November 2025:</p>
+  <ul>
+    <li><strong>Trigger:</strong> a ClickHouse permissions change made a metadata query return duplicate rows, doubling the Bot Management feature file.</li>
+    <li><strong>Amplifiers:</strong> the file was pushed to every proxy within minutes, with no producer-side size check; the proxy had a hard-coded limit and crashed rather than keeping the old file; good and bad files alternated, so symptoms flapped and looked like a DDoS, slowing diagnosis.</li>
+    <li><strong>Lessons:</strong> validate generated config at the producer; consumers fail safe on last known good; stage config rollout through canaries; have global kill switches; be wary of flapping signals.</li>
+  </ul>
+  <p>Close with what you would change in your own systems: for example, which of your config pipelines publish globally today.</p>
+</div></details>
+<details class="q"><summary>Why do configuration changes cause so many major outages, and how do you make them safer?</summary><div class="a">
+  <p><strong>Why:</strong> config is often treated as "just data", so it skips the code pipeline. It propagates fast (by design, for threat response or feature control), reaches every host at once, and consumers frequently trust it and crash on surprises. It is also produced by automation, so nobody reviews it.</p>
+  <p><strong>Safer:</strong></p>
+  <ul>
+    <li>Schema, size and sanity validation at the producer, including "changed too much since last time" checks.</li>
+    <li>Staged delivery: canary hosts, then a region, then global, with bake time and automatic rollback on error-rate gates.</li>
+    <li>Fail-safe consumers that keep last known good and emit metrics on rejection.</li>
+    <li>Versioning and one-step revert; a global kill switch that has itself been tested.</li>
+    <li>Review and audit for hand-written changes, just like code.</li>
+  </ul>
+  <p>Trade-off: staging slows urgent changes (security rules). Make the fast path exist but still canary for a few minutes.</p>
+</div></details>
+<details class="q"><summary>What is a "dormant bug" and how do feature flags help?</summary><div class="a">
+  <p>A dormant bug is a defect in code that is already deployed everywhere but only executes when specific input arrives, sometimes weeks later. Fastly 2021 (a valid customer config) and Google Cloud 2025 (a policy with blank fields) are examples. Because it is already on every host, the first trigger hits everything at once.</p>
+  <p>Flags help in two ways. First, the new path is off by default and enabled gradually (a few hosts, a region, then everywhere), so the first trigger hits a small slice. Second, the flag is an instant off switch, much faster than a rollback build. Add error handling so the new path fails closed for that request rather than crashing the process, and fuzz or property-test parsers for edge cases.</p>
+</div></details>
+<details class="q"><summary>Why did recovery take much longer than the root cause in several of these incidents?</summary><div class="a">
+  <ul>
+    <li><strong>Cold starts:</strong> huge subsystems not restarted in years (S3 2017), caches that start empty.</li>
+    <li><strong>Herd effects:</strong> everything restarts at once and overloads shared infrastructure (Google 2025 in us-central1, Facebook's power and cache surges).</li>
+    <li><strong>Bad state in dependants:</strong> systems that kept running while the dependency was down accumulated broken state and backlogs (AWS October 2025: EC2 launches and NLB).</li>
+    <li><strong>Responders locked out:</strong> tooling, dashboards and access depended on the broken system (Facebook, Roblox).</li>
+    <li><strong>Data repair:</strong> reconciling divergent writes takes hours (GitHub 2018).</li>
+  </ul>
+  <p>Fixes: jittered restart backoff, staged traffic restoration with admission control, capacity for catch-up, independent tooling, and practising black starts.</p>
+</div></details>
+<details class="q"><summary>How would you make sure your incident tooling works when your main infrastructure is down?</summary><div class="a">
+  <ul>
+    <li>Map every tool responders need: paging, chat, status page, dashboards, logs, runbooks, VPN or SSO, deploy tooling, secrets.</li>
+    <li>Host the critical ones on independent infrastructure: a different provider or region, a SaaS status page, a backup chat channel, a phone bridge.</li>
+    <li>Break-glass accounts that don't depend on your SSO, stored securely and tested.</li>
+    <li>Keep runbooks copied outside production (offline or another provider).</li>
+    <li>Out-of-band network access to devices (Facebook's lesson).</li>
+    <li>Run a "black start" exercise: pretend the main region and SSO are gone and try to run an incident end to end. Fix whatever breaks.</li>
+  </ul>
+</div></details>
+<details class="q"><summary>What safety features should an operational tool that removes capacity have?</summary><div class="a">
+  <ul>
+    <li>Dry run by default; the real run needs an explicit flag.</li>
+    <li>A minimum-capacity floor it refuses to go below (for example 80% healthy).</li>
+    <li>A cap on hosts per operation, and slow removal with drain and pause so humans can watch.</li>
+    <li>A confirmation that shows the exact target (cluster, region, host count), not just the command.</li>
+    <li>Input validation and typo resistance (no wildcards that expand unexpectedly).</li>
+    <li>Audit logging and peer approval for high-risk invocations.</li>
+    <li>Tests for the safety checks themselves: Facebook's audit tool had a bug that let the bad command through.</li>
+  </ul>
+</div></details>
+<details class="q"><summary>What lessons from the GitLab 2017 incident apply to your backups?</summary><div class="a">
+  <ul>
+    <li>Backups must be <strong>restored</strong> regularly and automatically, with integrity checks; otherwise you don't know they work.</li>
+    <li>Alert on backup job failures and on the <em>absence</em> of a recent successful backup; GitLab's had failed silently.</li>
+    <li>Keep more than one independent mechanism (snapshots, PITR, logical dumps) and know which ones are live.</li>
+    <li>Make destructive commands hard to run on the wrong host: hostname and role in the prompt, confirmations, separate credentials for primaries.</li>
+    <li>Measure restore time against RTO, and be honest about data loss when it happens (GitLab's transparency was widely respected).</li>
+  </ul>
+</div></details>
+<details class="q"><summary>How would you design a config distribution system to avoid a Cloudflare-2025-style outage?</summary><div class="a">
+  <p><strong>Producer:</strong> dedupe inputs; validate schema, size bounds and change magnitude against the previous version; sign and version every artifact; refuse to publish on any failure and alert.</p>
+  <p><strong>Delivery:</strong> staged rollout through canary PoPs, then a region, then global, with bake time and an automatic halt and rollback if error rates or rejection metrics move. Keep a one-click global revert to a pinned version.</p>
+  <p><strong>Consumer:</strong> validate again; never crash on bad input; keep last known good; expose metrics for config version and rejections; soft limits that log rather than hard limits that panic.</p>
+  <p><strong>Operations:</strong> a tested global kill switch for the feature that uses the config; dashboards showing which version each node runs (which makes flapping obvious); and change tracking that links upstream changes (like a permissions change) to downstream artifacts.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 66 · Backups That Restore</div>
+<section id="backups" data-toc="Backups that restore"><h2>Backups that restore</h2>
+
+<h3>The idea</h3>
+<p>A backup is only as good as your last successful restore. Teams learn this the hard way: jobs failing silently for months, snapshots that won't mount, dumps that take 30 hours to load, encryption keys that were deleted, ransomware that encrypted the backups too.</p>
+<p>A good strategy works backwards from the business: how much data can we lose (RPO) and how fast must we be back (RTO). It then combines several backup types (snapshots, logical dumps, continuous log archiving for point-in-time recovery), keeps copies <strong>off-site and immutable</strong>, protects them from the credentials that could destroy production, and, above all, <strong>tests restores automatically</strong> and times them.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A spare house key is useless if it's on the same ring as your main key, if it fits the lock you replaced last year, or if it's in a drawer inside the locked house. A useful spare is kept elsewhere, tried now and then to prove it still opens the door, and protected from the same thief. Backups are spare keys for your data.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TD
+  P[(Production DB)] --> S[Daily snapshots]
+  P --> W["Continuous WAL / binlog archive"]
+  P --> L[Weekly logical dump]
+  S & W & L --> X["Separate account and region, immutable (Object Lock)"]
+  K["KMS keys, deletion-protected"] --> R
+  X --> R["Automated restore test in a sandbox"]
+  R --> M["Report, alert on failure, track restore time vs RTO"]
+</pre>
+
+<h3>What you're protecting against</h3>
+<div class="tbl"><table><thead><tr><th>Threat</th><th>Example</th><th>What protects you</th></tr></thead><tbody>
+<tr><td>Hardware or zone failure</td><td>A disk or zone dies</td><td>Replication, snapshots in other zones</td></tr>
+<tr><td>Region failure</td><td>Regional outage</td><td>Cross-region copies</td></tr>
+<tr><td>Human error</td><td><code>DELETE</code> without <code>WHERE</code>, dropped table, bad migration</td><td>Point-in-time recovery (PITR), delayed replicas, logical backups</td></tr>
+<tr><td>Software bug or corruption</td><td>A bug writes wrong values for days</td><td>PITR with long enough retention, versioned history, audit tables</td></tr>
+<tr><td>Ransomware or malicious insider</td><td>Attacker deletes or encrypts data and backups</td><td>Immutable, isolated backups (separate account and credentials), MFA delete, air gap</td></tr>
+<tr><td>Account compromise</td><td>Cloud credentials stolen</td><td>Backups in a separate account or organisation with different admins</td></tr>
+<tr><td>Provider or vendor loss</td><td>SaaS vendor outage or data loss</td><td>Exports of the SaaS data you depend on</td></tr>
+</tbody></table></div>
+<div class="callout warn"><span class="lbl">Watch out</span><p><strong>Replication is not a backup.</strong> A <code>DROP TABLE</code> reaches every replica in milliseconds. Replicas protect against hardware loss, not against mistakes, bugs or attackers.</p></div>
+
+<div class="quiz" data-id="bk-1">
+  <p class="qq">Your Postgres primary has two synchronous replicas in other zones. A migration drops the <code>invoices</code> table. Which statement is true?</p>
+  <ol>
+    <li>Fail over to a replica; it still has the table</li>
+    <li>Synchronous replication means the drop must be confirmed by a human on each replica</li>
+    <li data-correct>The drop has already replicated; you need PITR, a delayed replica or a backup</li>
+    <li>Replicas ignore DDL, so only the primary lost the table</li>
+  </ol>
+  <div class="why"><p>Replicas faithfully apply every change, including destructive ones, and synchronous replication makes that even faster. Recovering from a logical mistake needs a copy of the past: point-in-time recovery, a deliberately delayed replica, or a backup taken before the drop.</p></div>
+</div>
+
+<h3>Backup types</h3>
+<div class="tbl"><table><thead><tr><th>Type</th><th>Examples</th><th>Strengths</th><th>Weaknesses</th></tr></thead><tbody>
+<tr><td>Storage snapshots</td><td>EBS, PD, managed-disk snapshots; managed DB automated snapshots</td><td>Fast to take and restore; whole-instance recovery</td><td>Crash-consistent only, unless coordinated with the DB</td></tr>
+<tr><td>Physical / base backups</td><td><code>pg_basebackup</code>, pgBackRest, Barman, WAL-G; Percona XtraBackup, MySQL Enterprise Backup; MongoDB snapshots, Ops Manager, Atlas</td><td>Fast for big databases; base for PITR</td><td>Tied to the DB version and engine</td></tr>
+<tr><td>Continuous log archiving (PITR)</td><td>Archived WAL, binlogs, oplog; managed PITR in RDS/Aurora, Cloud SQL, Azure, Atlas, DynamoDB</td><td>Restore to any second, e.g. just before the bad <code>DELETE</code></td><td>Replay time grows with writes since the last base backup</td></tr>
+<tr><td>Logical backups</td><td><code>pg_dump</code>, <code>mysqldump</code>, mydumper, <code>mongodump</code></td><td>Portable across versions; good for one table, one tenant, long-term archives</td><td>Slow for large databases</td></tr>
+<tr><td>Incremental / differential</td><td>pgBackRest, XtraBackup incrementals</td><td>Less time and storage</td><td>Restore needs the chain intact</td></tr>
+<tr><td>Delayed replica</td><td>MySQL <code>SOURCE_DELAY</code>, Postgres <code>recovery_min_apply_delay</code></td><td>Fast recovery from human error noticed within N hours</td><td>Useless if noticed after N hours</td></tr>
+<tr><td>Versioning and soft delete</td><td>Object storage versioning</td><td>Protects files from overwrite and delete</td><td>Costs storage; needs lifecycle rules</td></tr>
+<tr><td>Application exports</td><td>Per-tenant data exports</td><td>Granular restores, portability</td><td>You have to build and maintain them</td></tr>
+</tbody></table></div>
+
+<h4>How PITR works</h4>
+<p>Take a base backup (a full physical copy) periodically. Continuously archive every write-ahead log segment to object storage. To recover, restore the base backup, then replay the logs forward and <strong>stop at a target time</strong>, say one second before the bad statement. Your RPO for archived data is bounded by how often segments are shipped (Postgres <code>archive_timeout</code> forces a switch).</p>
+
+<div class="order" data-id="pitr-order" data-title="A point-in-time restore">
+  <p>Put the steps of recovering from a bad <code>DELETE</code> with PITR in order.</p>
+  <ol>
+    <li>Find the exact time of the bad statement from logs or audit records</li>
+    <li>Restore the most recent base backup taken before that time into a new instance</li>
+    <li>Replay archived WAL up to one second before the bad statement</li>
+    <li>Promote and start the restored instance, then verify the data</li>
+    <li>Copy the missing rows back into production, or repoint the application</li>
+  </ol>
+  <div class="why"><p>You need the target time before anything else. The base backup must predate it, WAL replay rolls it forward to just before the damage, and you verify before touching production. Restoring into a new instance (not over production) keeps every write made since the mistake.</p></div>
+</div>
+
+<h3>The 3-2-1 rule and its extensions</h3>
+<ul>
+  <li><strong>3</strong> copies of the data, on <strong>2</strong> different media or storage types, <strong>1</strong> off-site.</li>
+  <li>Modern extension <strong>3-2-1-1-0</strong>: plus <strong>1</strong> immutable or air-gapped copy, and <strong>0</strong> errors in restore verification.</li>
+</ul>
+
+<h3>Immutability and isolation</h3>
+<ul>
+  <li><strong>Object Lock / WORM:</strong> S3 Object Lock (compliance mode can't be shortened, even by root), GCS retention policies and bucket lock, Azure immutable blob storage.</li>
+  <li><strong>Vault locks:</strong> AWS Backup Vault Lock, Azure Backup immutable vaults, Google Cloud Backup and DR vaults.</li>
+  <li><strong>Separate account</strong> or project with separate admins and MFA for backup copies, so a compromised production admin can't delete them.</li>
+  <li><strong>Protect the keys.</strong> If backups are encrypted with KMS, a deleted key means unrecoverable backups. Use deletion waiting periods, separate key admins, and key replicas in the backup account or region.</li>
+</ul>
+
+<div class="quiz" data-id="bk-2">
+  <p class="qq">Attackers gained production admin credentials. Which backup setup is most likely to survive?</p>
+  <ol>
+    <li>Nightly snapshots in the same account, with a 30-day retention policy</li>
+    <li>Backups in a second region of the same account, encrypted with a KMS key</li>
+    <li data-correct>Copies in a separate account with different admins, Object Lock in compliance mode, and a protected key</li>
+    <li>Daily <code>pg_dump</code> files stored on the database server's second disk</li>
+  </ol>
+  <div class="why"><p>Ransomware crews delete backups before encrypting. Anything reachable by production credentials, including other regions of the same account, can be deleted. Isolation (separate account and admins) plus immutability (compliance-mode lock) plus key protection is what survives.</p></div>
+</div>
+
+<h3>Retention</h3>
+<ul>
+  <li>Balance recovery needs, compliance (some data must be kept for years, some must be deleted, e.g. GDPR storage limitation) and cost.</li>
+  <li>Typical layering: PITR window 7 to 35 days; daily snapshots for 30 days; weekly or monthly for 12 months; yearly archives in cold storage if required.</li>
+  <li><strong>Slow corruption</strong> can go unnoticed for weeks. Keep some backups long enough to go back before it started.</li>
+</ul>
+
+<h3>Restore testing: the part everyone skips</h3>
+<ul>
+  <li><strong>Automate it.</strong> A scheduled job restores the latest backup, plus a PITR to a random recent timestamp, into an isolated environment; runs integrity checks; records the result and duration.</li>
+  <li><strong>Checks:</strong> the database starts; row counts in expected ranges; checksums for key tables; recent data present (latest order near the backup time); app smoke tests against the copy.</li>
+  <li><strong>Time it against RTO.</strong> A 6 TB database that takes 14 hours to restore can't meet a 4-hour RTO. You'd need smaller shards, faster storage, snapshots instead of dumps, or a standby replica.</li>
+  <li><strong>Practise partial restores:</strong> one table, one tenant, one bucket prefix. That's the most common real request.</li>
+  <li><strong>Runbooks</strong> with exact commands, drilled by people other than the author.</li>
+  <li><strong>Alert</strong> on job failures, on <em>missing</em> backups (absence alerts) and on failed restore tests.</li>
+</ul>
+<div class="callout key"><span class="lbl">Key idea</span><p>Restore tests are the product. Backups are an implementation detail.</p></div>
+
+<h3>Back up everything that matters</h3>
+<p>Beyond databases: object storage, search indexes (or the ability to rebuild them), broker config and critical topics (or replay sources), secrets and KMS keys, infrastructure code and state, CI/CD config, DNS zone files, identity provider config, SaaS data (CRM, ticketing, docs), and the runbooks themselves, with a copy outside production.</p>
+<p><strong>Derived systems</strong> (search, caches, analytics) are usually best rebuilt from the source of truth, but time it. A search reindex that takes 3 days might need its own snapshots.</p>
+
+<div class="sort" data-id="bk-threat" data-title="Which protection fits?" data-bins="PITR or delayed replica|Isolated immutable copy|Cross-region copy">
+  <p>Pick the protection that best covers each threat.</p>
+  <ul>
+    <li data-bin="PITR or delayed replica">A developer runs <code>DELETE FROM orders</code> with no <code>WHERE</code><span class="note">You need the state from a few seconds before the statement.</span></li>
+    <li data-bin="PITR or delayed replica">A bad migration drops a column<span class="note">A logical mistake; replicas copied it, so you need the past.</span></li>
+    <li data-bin="Isolated immutable copy">Ransomware with production admin credentials<span class="note">Anything those credentials can reach can be deleted.</span></li>
+    <li data-bin="Isolated immutable copy">A malicious insider deletes backup buckets<span class="note">Compliance-mode Object Lock in a separate account stops even admins.</span></li>
+    <li data-bin="Cross-region copy">The whole primary region goes offline<span class="note">Copies in the same region are unreachable too.</span></li>
+    <li data-bin="Cross-region copy">A natural disaster destroys the data centre<span class="note">Geographic separation is the protection.</span></li>
+  </ul>
+</div>
+
+<h3>Worked example: PostgreSQL with PITR and automated restore tests</h3>
+<p><strong>Requirements (illustrative):</strong> orders database of 1.2 TB; RPO 5 minutes for region-level disasters; near-zero for human error within 7 days (PITR); RTO 2 hours; ransomware-resistant copies; monthly backups kept for a year.</p>
+<p><strong>Design</strong> (self-managed with pgBackRest; managed services have equivalents):</p>
+<ul>
+  <li>Continuous WAL archiving (<code>archive_mode=on</code>), async push with parallelism.</li>
+  <li>Weekly full and daily differential backups, taken from a standby so the primary isn't loaded.</li>
+  <li>Repo 1: object storage in the same region, for fast restores.</li>
+  <li>Repo 2: object storage in another region <em>and</em> a separate account, Object Lock compliance mode for 35 days. Immutable.</li>
+  <li>Retention: 4 fulls plus WAL; monthly fulls for 12 months in cold storage.</li>
+  <li>Nightly restore test: latest backup plus PITR to "now minus 1 hour" in an isolated instance, with validation queries and a duration metric.</li>
+</ul>
+<pre><code>[global]
+repo1-type=s3
+repo1-s3-bucket=acme-pgbackrest-prod
+repo1-s3-region=ap-south-1
+repo1-path=/orders
+repo1-retention-full=4
+repo1-cipher-type=aes-256-cbc
+repo2-type=s3
+repo2-s3-bucket=acme-pgbackrest-dr-locked     # separate account, Object Lock enabled
+repo2-s3-region=ap-southeast-1
+repo2-path=/orders
+repo2-retention-full=4
+process-max=8
+compress-type=zst
+archive-async=y
+
+[orders]
+pg1-path=/var/lib/postgresql/16/main
+
+# postgresql.conf
+archive_mode = on
+archive_command = 'pgbackrest --stanza=orders archive-push %p'
+archive_timeout = 60   # force a WAL switch at least every 60 s, bounding archive RPO</code></pre>
+
+<details class="try"><summary>Try it yourself first: someone ran a bad DELETE at 10:42 IST. Write the restore command, then reveal.</summary>
+<pre><code>pgbackrest --stanza=orders --delta --type=time "--target=2026-11-27 10:41:59+05:30" \
+  --target-action=promote restore
+# start PostgreSQL, verify, then repoint the app or copy the needed rows back</code></pre>
+<p>Target one second before the damage, restore into a separate data directory or instance, and promote it when replay reaches the target. Then decide: copy back only the lost rows (usually best, since it keeps everything written since) or cut over entirely.</p>
+</details>
+
+<h4>Automated restore test (Python)</h4>
+<pre><code>import subprocess, time, psycopg
+
+def restore_and_verify():
+    t0 = time.monotonic()
+    subprocess.run(["pgbackrest", "--stanza=orders", "--delta", "--type=time",
+                    f"--target={one_hour_ago_iso()}", "--target-action=promote", "restore"], check=True)
+    subprocess.run(["pg_ctl", "-D", DATA_DIR, "start", "-w"], check=True)
+    restore_seconds = time.monotonic() - t0
+    with psycopg.connect(SANDBOX_DSN) as c:
+        orders = c.execute("SELECT count(*) FROM orders").fetchone()[0]
+        latest = c.execute("SELECT max(created_at) FROM orders").fetchone()[0]
+        checksum = c.execute("SELECT md5(string_agg(id::text, ',' ORDER BY id)) FROM tenants").fetchone()[0]
+    assert orders &gt; EXPECTED_MIN_ORDERS, "row count too low"
+    assert (now() - latest).total_seconds() &lt; 2 * 3600, "restored data is too old"
+    push_metrics(restore_seconds=restore_seconds, success=1, tenants_checksum=checksum)
+
+try:
+    restore_and_verify()
+except Exception as e:
+    push_metrics(success=0)
+    page_oncall(f"Nightly restore test failed: {e}")</code></pre>
+<p>Note what it checks: the restore runs, the DB starts, the data is big enough and recent enough, a key table's checksum is recorded, and the duration is pushed as a metric so you can graph it against RTO.</p>
+
+<h4>Managed equivalents</h4>
+<pre><code># AWS RDS point-in-time restore to a new instance
+aws rds restore-db-instance-to-point-in-time --source-db-instance-identifier orders-prod \
+  --target-db-instance-identifier orders-restore-test --restore-time 2026-11-27T05:11:59Z
+# Cloud SQL
+gcloud sql instances clone orders-prod orders-restore-test --point-in-time 2026-11-27T05:11:59Z
+# MongoDB: logical dump of one tenant for a granular restore
+mongodump --uri "$MONGO_URI" --db catalog --collection products \
+  --query '{"tenantId":"t_812"}' --archive=t812.gz --gzip</code></pre>
+
+<h4>Immutable backup bucket in a separate account (Terraform)</h4>
+<pre><code>resource "aws_s3_bucket" "dr_backups" {
+  provider            = aws.backup_account
+  bucket              = "acme-pgbackrest-dr-locked"
+  object_lock_enabled = true
+}
+resource "aws_s3_bucket_object_lock_configuration" "dr" {
+  provider = aws.backup_account
+  bucket   = aws_s3_bucket.dr_backups.id
+  rule { default_retention { mode = "COMPLIANCE", days = 35 } }
+}
+resource "aws_s3_bucket_versioning" "dr" {
+  provider = aws.backup_account
+  bucket   = aws_s3_bucket.dr_backups.id
+  versioning_configuration { status = "Enabled" }
+}</code></pre>
+
+<details class="try"><summary>Try it yourself first: can this design meet the 2-hour RTO? Reveal the math.</summary>
+<p>At about 400 MB/s effective restore throughput (illustrative; depends on network, compression and disks), 1.2 TB takes about 3,000 s, roughly <strong>50 minutes</strong>. Add WAL replay since the last backup: minutes to hours depending on write volume, which daily differentials keep short. Total is about <strong>1.5 hours</strong>.</p>
+<p>That fits the 2-hour RTO, but with little margin. As the database grows, the nightly test's duration metric shows the trend before it becomes a breach.</p>
+</details>
+<!-- WIDGET-IDEA: restore-time calculator: DB size, throughput, WAL volume since last base backup, backup cadence -> restore duration vs RTO, with a line showing growth over months. -->
+
+<div class="quiz" data-id="bk-3">
+  <p class="qq">Your only backups of a 5 TB database are nightly <code>pg_dump</code> files. RTO is 4 hours. What's the most important finding?</p>
+  <ol>
+    <li>Logical dumps are fine as long as they're encrypted</li>
+    <li data-correct>A logical restore of 5 TB likely takes far longer than 4 hours, and you probably have never timed it</li>
+    <li>You should switch to weekly dumps to save storage</li>
+    <li>RTO doesn't apply to backups, only to failover</li>
+  </ol>
+  <div class="why"><p>Loading a dump means re-inserting every row and rebuilding every index; at this size it can take days. RTO absolutely applies to restores. Add physical backups or snapshots with PITR, or a standby, and measure the actual restore time.</p></div>
+</div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Scope</th><th>Strengths</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Managed DB backups and PITR (RDS/Aurora, Cloud SQL, AlloyDB, Azure Database, Atlas, DynamoDB PITR, Cosmos DB continuous backup)</td><td>Databases</td><td>Zero ops, PITR</td><td>Check retention limits and cross-region or cross-account copy options</td></tr>
+<tr><td>pgBackRest, Barman, WAL-G</td><td>PostgreSQL</td><td>Parallel, incremental, PITR, encryption, multiple repos</td><td>Self-managed Postgres</td></tr>
+<tr><td>Percona XtraBackup, mydumper</td><td>MySQL</td><td>Hot physical backups; fast logical dumps</td><td>Self-managed MySQL</td></tr>
+<tr><td>Velero</td><td>Kubernetes resources and volumes</td><td>Cluster state and PV backups</td><td>Not a database-consistent backup by itself</td></tr>
+<tr><td>AWS Backup, Azure Backup, Google Cloud Backup and DR</td><td>Multi-service</td><td>Central policies, vault lock, cross-account copies</td><td>Cloud-specific</td></tr>
+<tr><td>Restic, Borg, Kopia</td><td>Files</td><td>Deduplicated, encrypted</td><td>Servers, files, small systems</td></tr>
+<tr><td>Veeam, Rubrik, Cohesity, Druva, Commvault</td><td>Enterprise</td><td>Broad coverage, ransomware features</td><td>Cost</td></tr>
+<tr><td>SaaS backup tools</td><td>SaaS data</td><td>Back up Google Workspace, M365, Salesforce and similar</td><td>Often forgotten</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="bad-delete" data-title="DELETE without WHERE">
+  <div class="step" data-step="start">
+    <p>10:58. Support says customers' order history is empty. The audit log shows <code>DELETE FROM orders;</code> run at 10:42:07 from a developer's session. 1.8M rows gone. Orders are still being placed since then. You have pgBackRest with PITR (7-day window), a 1-hour delayed replica, and nightly snapshots. What do you do?</p>
+    <button data-go="snap">Restore last night's snapshot over the production database</button>
+    <button data-go="pitr">Restore PITR to 10:42:06 into a new instance and copy the deleted rows back</button>
+    <button data-go="failover">Fail over to the synchronous replica</button>
+  </div>
+  <div class="step" data-step="snap" data-end="bad"><p>You've thrown away everything written since midnight, including the orders placed after 10:42. Restoring over production turns a partial loss into a bigger one. Always restore to a new instance first, and use the most precise point you have.</p></div>
+  <div class="step" data-step="failover" data-end="bad"><p>The replica applied the <code>DELETE</code> within milliseconds. Failing over just moves you to another empty table and adds a failover to the incident. Replication is not a backup.</p></div>
+  <div class="step" data-step="pitr">
+    <p>The restore is running; it will take about 50 minutes. You notice the delayed replica is at 10:05 and has not applied the delete yet. Do you use it?</p>
+    <button data-go="pause">Pause apply on the delayed replica now and copy the rows from it, while the PITR continues as a fallback</button>
+    <button data-go="wait">Ignore it and wait for the PITR</button>
+  </div>
+  <div class="step" data-step="wait" data-end="meh"><p>It works, but customers wait an extra 40 minutes. Worse, if nobody pauses the delayed replica, it reaches 10:42 within the hour and applies the delete too, losing your fastest recovery path.</p></div>
+  <div class="step" data-step="pause">
+    <p>Apply paused at 10:05. You copy rows with <code>id</code> up to the 10:05 maximum; the PITR copy later fills the 10:05 to 10:42 gap. History is back. What's the follow-up?</p>
+    <button data-go="good">Blameless postmortem: remove direct write access to prod, require <code>--safe-updates</code> or reviewed scripts, and add a restore drill for single-table recovery</button>
+    <button data-go="blame">Revoke the developer's access and move on</button>
+  </div>
+  <div class="step" data-step="good" data-end="good"><p>You used the fastest safe source first, kept a precise fallback running, and fixed the system rather than the person: guardrails on destructive statements, no ad-hoc writes to production, and a practised partial-restore runbook.</p></div>
+  <div class="step" data-step="blame" data-end="meh"><p>The next person with the same access makes the same mistake. The weakness is the system that let an unreviewed <code>DELETE</code> reach production, not one developer.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Incident</th><th>What you see</th><th>Why</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Backups silently failing</td><td>The latest backup is 4 months old</td><td>Job broke after a credential rotation; failures logged, not alerted</td><td>Use the newest usable source (replicas, old backups plus logs); communicate data loss</td><td>Alerts on failure and on "no successful backup in 26 hours"; automated restore tests</td></tr>
+<tr><td>Restore far slower than RTO</td><td>A 5 TB logical dump would take about 2 days</td><td>Only logical backups; never timed</td><td>Restore from storage snapshots if any; prioritise critical tables</td><td>Physical backups or snapshots, PITR, sharding, warm standby, measured restore times</td></tr>
+<tr><td>Ransomware deleted backups</td><td>Snapshots and buckets deleted before encryption</td><td>Backups in the same account, deletable by the same roles</td><td>Hunt for surviving copies (other accounts, offline media, vendor copies)</td><td>Separate account and credentials, compliance-mode lock, MFA, alerts on deletion attempts</td></tr>
+<tr><td>Restored DB inconsistent</td><td>Multi-volume snapshot won't start or is corrupt</td><td>Volumes snapshotted at slightly different times (crash-inconsistent)</td><td>Use database-native backups or PITR</td><td>Application-consistent backups: DB tools, coordinated snapshots, filesystem freeze, verified by tests</td></tr>
+<tr><td>Encryption key deleted</td><td>Restores fail with access denied or decryption errors</td><td>A cleanup script scheduled deletion of an "unused" KMS key</td><td>If inside the pending-deletion window, cancel deletion now</td><td>Key inventory and tags, deletion waiting periods, separate key admins, alerts on scheduling, tests that restore old backups</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="bk-4">
+  <p class="qq">Which alert would have caught the "backups silently failing for 4 months" incident within a day?</p>
+  <ol>
+    <li>An alert when the backup job logs an error line</li>
+    <li data-correct>An absence alert: no successful backup recorded in the last 26 hours</li>
+    <li>An alert when backup storage usage grows faster than expected</li>
+    <li>A weekly email listing all backup files</li>
+  </ol>
+  <div class="why"><p>Errors can be swallowed, logs unread, and a job that never starts logs nothing at all. Alerting on the <em>absence</em> of success (26 hours gives a daily job a little slack) catches every failure mode. Storage growth would actually slow down, not speed up, when backups stop.</p></div>
+</div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+  <li>Start from RPO, RTO and threats, then choose backup types, not the other way round.</li>
+  <li>Restore tests are the product. Automate, measure, alert.</li>
+  <li>Keep at least one copy isolated and immutable, out of reach of production credentials.</li>
+  <li>Plan granular restores (a table, a tenant, a file); they are the most frequent real need.</li>
+  <li>Include everything you'd need to rebuild: data, keys, configs, IaC state, runbooks, SaaS data.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Replication vs backup</div><div>Replication copies mistakes instantly. Backups give you the past, which is what you need after human error, bugs and attacks.</div></div>
+  <div class="fc"><div>PITR</div><div>Restore a base backup, then replay archived logs to a precise moment, such as one second before the bad statement.</div></div>
+  <div class="fc"><div>3-2-1-1-0</div><div>3 copies, 2 media, 1 off-site, 1 immutable or air-gapped, 0 restore-verification errors.</div></div>
+  <div class="fc"><div>Delayed replica</div><div>A replica that applies changes N hours late, giving a fast escape from human error noticed within N hours.</div></div>
+  <div class="fc"><div>Compliance-mode Object Lock</div><div>Write-once retention that nobody, not even the root account, can shorten. Defeats ransomware that steals admin credentials.</div></div>
+  <div class="fc"><div>Absence alert</div><div>Page when no successful backup has been recorded in, say, 26 hours. Catches jobs that fail silently or never start.</div></div>
+  <div class="fc"><div>Restore test</div><div>A scheduled, automated restore into a sandbox with integrity checks and a timed duration compared against RTO.</div></div>
+  <div class="fc"><div>Crash-consistent snapshot</div><div>A disk snapshot taken without coordinating with the DB. Multi-volume ones may not restore cleanly; prefer DB-native backups.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Why isn't replication a substitute for backups?</summary><div class="a">
+  <p>Replication keeps copies in sync with the present. That protects against losing hardware, a zone or a region, but every logical change replicates too: a <code>DROP TABLE</code>, a bad migration, a bug writing wrong values, ransomware encryption. Within milliseconds every replica has the same damage.</p>
+  <p>Backups preserve the past: a set of independent points in time you can go back to. You need both. Replication for availability (low RTO), backups and PITR for recoverability from mistakes. A delayed replica sits in between: replication with a deliberate lag.</p>
+</div></details>
+<details class="q"><summary>What is point-in-time recovery and how does it work?</summary><div class="a">
+  <p>PITR restores a database to any chosen moment within a retention window. Mechanism: take periodic base backups (physical copies), continuously archive the transaction log (Postgres WAL, MySQL binlog, Mongo oplog) to durable storage. To recover, restore the latest base backup before the target time, replay logs forward and stop at the target, then promote.</p>
+  <p>Practical points: restore into a new instance, not over production; restore time is base restore plus replay, so frequent differentials keep replay short; <code>archive_timeout</code> bounds how stale the archive can be; managed services (RDS, Cloud SQL, Atlas, DynamoDB) provide it with a retention window you must check.</p>
+</div></details>
+<details class="q"><summary>Explain the 3-2-1 backup rule and its modern extensions.</summary><div class="a">
+  <p>3-2-1: keep three copies of data, on two different media or storage types, with one off-site. It ensures no single failure (a disk, a storage system, a site) loses everything.</p>
+  <p>3-2-1-1-0 adds: one copy immutable or air-gapped (so ransomware or a compromised admin can't delete it), and zero errors in restore verification (backups are proven by automated restore tests). In cloud terms: primary data, a same-region backup repo, a cross-region separate-account repo with Object Lock compliance mode, and a nightly restore test.</p>
+</div></details>
+<details class="q"><summary>How would you protect backups from ransomware?</summary><div class="a">
+  <ul>
+    <li><strong>Isolation:</strong> copies in a separate account or organisation with different admins, MFA and no trust from production roles.</li>
+    <li><strong>Immutability:</strong> S3 Object Lock compliance mode, Backup Vault Lock, GCS bucket lock, Azure immutable storage; retention long enough to predate a quiet intrusion.</li>
+    <li><strong>Keys:</strong> encryption keys that production can't delete; deletion waiting periods; key replicas in the backup account.</li>
+    <li><strong>Detection:</strong> alerts on backup deletion attempts, lifecycle-policy changes and key-deletion scheduling.</li>
+    <li><strong>Verification:</strong> restore tests from the isolated copy, so you know it works and how long it takes.</li>
+    <li>Optionally an offline or air-gapped copy for the most critical data.</li>
+  </ul>
+</div></details>
+<details class="q"><summary>How do you test that backups actually restore?</summary><div class="a">
+  <p>Automate it as a scheduled job, not a quarterly manual exercise:</p>
+  <ul>
+    <li>Restore the latest backup, and a PITR to a random recent timestamp, into an isolated environment.</li>
+    <li>Verify: the DB starts; row counts in expected ranges; checksums on key tables; the newest record is close to the backup time; app smoke tests pass.</li>
+    <li>Record duration as a metric and compare it to RTO over time.</li>
+    <li>Page on failure, and alert on missing backups.</li>
+    <li>Periodically restore from the oldest retained and from the isolated copy, to exercise old keys and the cross-account path.</li>
+    <li>Drill partial restores (one table, one tenant) and have someone other than the author run the runbook.</li>
+  </ul>
+</div></details>
+<details class="q"><summary>A developer ran DELETE FROM orders without a WHERE 20 minutes ago. How do you recover?</summary><div class="a">
+  <ol>
+    <li>Stop the bleeding: confirm scope; if possible put affected features in read-only or show a banner; don't make more writes that complicate recovery. If there's a delayed replica, <strong>pause its apply</strong> immediately.</li>
+    <li>Find the exact time from the audit or statement log.</li>
+    <li>Restore with PITR to one second before, into a <strong>new</strong> instance (not over production, which would lose the 20 minutes of legitimate writes since).</li>
+    <li>Use the fastest source first: the delayed replica if it hasn't reached that time; PITR as a precise fallback.</li>
+    <li>Copy back the deleted rows (e.g. <code>INSERT ... SELECT</code> from the restored copy via <code>postgres_fdw</code> or a dump of the table), handling any conflicts with rows created since.</li>
+    <li>Verify counts and spot-check, communicate, then run a blameless postmortem: guardrails on ad-hoc production writes, reviewed scripts, and a practised table-level restore.</li>
+  </ol>
+</div></details>
+<details class="q"><summary>How do RPO and RTO influence backup design?</summary><div class="a">
+  <p><strong>RPO</strong> sets the frequency of capture. Nightly backups mean up to 24 hours of loss; continuous log archiving brings it down to seconds or minutes (bounded by archive shipping, e.g. <code>archive_timeout=60</code>). For a region loss, RPO also depends on how quickly copies leave the region.</p>
+  <p><strong>RTO</strong> sets the restore method. Logical dumps are slow at scale; snapshots and physical backups are faster; PITR replay time depends on writes since the last base backup; if even that is too slow, you need a standby replica or smaller shards. Measure the actual restore duration and compare it to RTO continuously.</p>
+  <p>Both also drive retention (how far back), location (cross-region for region-level RPO) and cost.</p>
+</div></details>
+<details class="q"><summary>What non-database assets need backups or recovery plans?</summary><div class="a">
+  <p>Object storage (versioning, replication); search indexes (or a timed rebuild path); message broker configuration and critical topics (or replay sources); secrets and KMS keys; infrastructure code and Terraform state; CI/CD configuration; DNS zone files; identity provider configuration; SaaS data such as CRM, ticketing and docs; Kubernetes cluster state (Velero, GitOps); and the runbooks themselves, kept outside the production infrastructure they describe.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 67 · RPO, RTO and the Four DR Strategies</div>
+<section id="dr-strategies" data-toc="RPO, RTO, DR strategies"><h2>RPO, RTO and the four DR strategies</h2>
+
+<h3>The idea</h3>
+<p>Disaster recovery (DR) is how you bring a system back after a major failure: a region outage, a data-centre fire, ransomware, a catastrophic operator mistake. Two numbers define what "back" means.</p>
+<ul>
+  <li><strong>RPO (Recovery Point Objective):</strong> how much data you can afford to lose, measured in time. "At most 5 minutes of orders."</li>
+  <li><strong>RTO (Recovery Time Objective):</strong> how long you can afford to be down. "Back within 1 hour."</li>
+</ul>
+<p>Lower RPO and RTO cost more. The industry describes four strategies along that cost curve: <strong>backup and restore, pilot light, warm standby</strong> and <strong>multi-site active-active</strong>. Choosing between them is a business decision informed by engineering: what each hour of downtime and each minute of lost data actually costs, per system.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A restaurant's fire plan.</p>
+<ul>
+  <li><strong>Backup and restore:</strong> recipes and supplier list stored off-site. After a fire you rent a new place, buy equipment and reopen in weeks.</li>
+  <li><strong>Pilot light:</strong> a small second kitchen with gas connected and basics in the fridge, but no staff. You bring staff in and fire up the stoves in days.</li>
+  <li><strong>Warm standby:</strong> a second small restaurant serving a few customers every day. You add tables and staff in hours.</li>
+  <li><strong>Active-active:</strong> two full restaurants serving every day. If one burns, the other absorbs its customers in minutes, a little crowded.</li>
+</ul></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TD
+  BIA["Business impact analysis: cost of downtime and data loss"] --> T["Tier systems 0 to 3"]
+  T --> O["Set RPO and RTO per tier"]
+  O --> S1["Backup and restore: hours to days, lowest cost"]
+  O --> S2["Pilot light: tens of minutes to hours"]
+  O --> S3["Warm standby: minutes"]
+  O --> S4["Active-active: near zero, highest cost"]
+  S1 & S2 & S3 & S4 --> R["Runbooks and automation"]
+  R --> D["Regular drills measuring actual RPO and RTO"]
+</pre>
+
+<h3>RPO and RTO, precisely</h3>
+<ul>
+  <li><strong>RPO</strong> is the maximum age of data you'll lose, measured backwards from the failure. Async replication with up to 30 s lag means a region-loss RPO of at least 30 s. Nightly backups only means up to 24 hours.</li>
+  <li><strong>RTO</strong> is the maximum time from failure (or from the decision to fail over) until service is acceptable again. It must include detection, deciding, executing failover, DNS and client propagation, cache warming and verification.</li>
+  <li><strong>MTTR</strong> (mean time to recovery) is an observed average, not a target. <strong>MTD</strong> (maximum tolerable downtime) is the business limit beyond which damage is unacceptable. <strong>WRT</strong> (work recovery time) is catching up on backlogs after systems are back.</li>
+  <li>Define <strong>degraded modes</strong>: the RTO for "read-only" can be shorter than for "fully functional".</li>
+</ul>
+
+<div class="quiz" data-id="dr-1">
+  <p class="qq">Your orders DB replicates asynchronously to another region with lag that peaks at 40 s. You also take nightly snapshots. What is your realistic RPO for a full region loss?</p>
+  <ol>
+    <li>Zero, because replication is continuous</li>
+    <li data-correct>Up to about 40 s, the replication lag at the moment of failure</li>
+    <li>24 hours, because only snapshots count as backups</li>
+    <li>It depends on how fast you can fail over</li>
+  </ol>
+  <div class="why"><p>Writes not yet shipped when the region dies are lost, so RPO equals the lag at that moment, and you should plan for the peak, not the average. Snapshots matter for corruption but aren't your best copy for a region loss. Failover speed is RTO, not RPO.</p></div>
+</div>
+
+<h3>Business impact analysis (BIA)</h3>
+<p>For each system, list: revenue impact per hour, contractual SLAs and penalties, regulatory obligations, reputational impact, upstream and downstream dependencies, and data criticality. Then tier the systems.</p>
+<div class="tbl"><table><thead><tr><th>Tier</th><th>Example</th><th>RPO</th><th>RTO</th></tr></thead><tbody>
+<tr><td>0</td><td>Payments, order placement, authentication</td><td>about 0 to 1 min</td><td>under 15 min</td></tr>
+<tr><td>1</td><td>Invoice processing, supplier portal</td><td>under 15 min</td><td>under 1 to 4 h</td></tr>
+<tr><td>2</td><td>Analytics dashboards, reporting</td><td>under 24 h</td><td>under 24 h</td></tr>
+<tr><td>3</td><td>Internal tools, dev environments</td><td>under 1 week</td><td>days</td></tr>
+</tbody></table></div>
+<p>Numbers are examples; your BIA decides.</p>
+<div class="callout warn"><span class="lbl">Watch out</span><p>A Tier 0 service that depends on a Tier 2 auth service effectively has Tier 2 DR. Your DR is only as good as your weakest dependency's.</p></div>
+
+<h3>The four strategies</h3>
+<p>The names come from AWS's disaster recovery whitepaper and Well-Architected reliability guidance; Google Cloud and Azure describe similar ideas.</p>
+<div class="tbl"><table><thead><tr><th>Strategy</th><th>What's running in DR</th><th>Recovery steps</th><th>RPO</th><th>RTO</th><th>Cost</th><th>Fits</th></tr></thead><tbody>
+<tr><td><strong>Backup and restore</strong></td><td>Nothing. Data backed up to another region or account; infra defined as code.</td><td>Provision from IaC, restore data, deploy apps, switch DNS</td><td>Minutes to hours (backup frequency, log archive lag)</td><td>Hours to days</td><td>$ (storage only)</td><td>Tier 2 to 3; also the foundation for every other strategy</td></tr>
+<tr><td><strong>Pilot light</strong></td><td>Core data continuously replicated (DB replica, object replication). Networking, IAM, images ready; app tier off or scaled to zero.</td><td>Promote replica, scale up or deploy app tier, switch traffic</td><td>Seconds to minutes (replication lag)</td><td>Tens of minutes to hours</td><td>$$</td><td>Tier 1</td></tr>
+<tr><td><strong>Warm standby</strong></td><td>A scaled-down but fully working copy of production, possibly serving a little real or synthetic traffic</td><td>Promote data stores, scale out, shift traffic</td><td>Seconds to minutes</td><td>Minutes</td><td>$$$</td><td>Tier 0 to 1 where active-active is too complex</td></tr>
+<tr><td><strong>Multi-site active-active</strong></td><td>Two or more regions serving production at once, data replicated, routing by latency with health-based failover</td><td>Routing removes the failed region; others absorb load (must be sized for it)</td><td>Near zero (depends on sync/consensus vs async)</td><td>Near zero to minutes</td><td>$$$$ plus engineering complexity</td><td>Tier 0 at scale, global users</td></tr>
+</tbody></table></div>
+<p>Illustrative monthly cost as a share of production: backup and restore about 5%, pilot light about 15%, warm standby 30 to 50%, active-active 100% or more. The BIA should justify each tier's spend.</p>
+
+<div class="widget" data-widget="dr" data-title="Pick a DR strategy from RPO and RTO"><p>Slide RPO and RTO down for a Tier 0 payments service, then up for an analytics dashboard. Watch the strategy and cost change, and notice how steeply cost rises near zero.</p></div>
+
+<div class="quiz" data-id="dr-2">
+  <p class="qq">An invoice-processing pipeline needs RPO under 15 minutes and RTO under 4 hours. Budget is tight. Which strategy fits best?</p>
+  <ol>
+    <li>Backup and restore with nightly backups</li>
+    <li data-correct>Pilot light: replicate queue and uploads continuously, keep workers scaled to zero in DR</li>
+    <li>Warm standby at 30% capacity</li>
+    <li>Active-active across two regions</li>
+  </ol>
+  <div class="why"><p>Continuous replication meets the 15-minute RPO, and a few hours is plenty of time to deploy and scale workers. Nightly backups miss the RPO badly. Warm standby and active-active would meet it but cost far more than this tier justifies.</p></div>
+</div>
+
+<div class="sort" data-id="tier-strategy" data-title="Match the system to a DR strategy" data-bins="Backup and restore|Pilot light|Warm standby|Active-active">
+  <p>Using the example tiers above, choose the most cost-sensible strategy for each system.</p>
+  <ul>
+    <li data-bin="Backup and restore">Internal wiki and dev environments<span class="note">Tier 3: days of RTO are fine, so pay only for storage.</span></li>
+    <li data-bin="Backup and restore">Analytics dashboards rebuilt from CDC<span class="note">Tier 2: a 24-hour RPO and RTO; restore and rebuild is enough.</span></li>
+    <li data-bin="Pilot light">OCR invoice workers<span class="note">Tier 1: replicate data, keep compute at zero, deploy on failover.</span></li>
+    <li data-bin="Pilot light">Supplier portal<span class="note">Tier 1: minutes of RPO, a few hours of RTO.</span></li>
+    <li data-bin="Warm standby">Order placement for a single-country business<span class="note">Tier 0 with a 30-minute RTO; a running scaled-down copy is simpler than active-active.</span></li>
+    <li data-bin="Active-active">Login for a global consumer app with users on every continent<span class="note">Tier 0 at large scale and global latency needs justify full multi-site.</span></li>
+  </ul>
+</div>
+
+<h3>What usually limits RTO</h3>
+<ul>
+  <li><strong>Detection and decision time.</strong> Humans debating whether to fail over often takes 15 to 60 minutes. Pre-agree criteria and who decides.</li>
+  <li><strong>Data promotion.</strong> Promoting replicas, catching up logs, verifying consistency.</li>
+  <li><strong>Capacity.</strong> During a big regional event everyone fails over at once; the DR region may lack quota or instances. Reserve capacity or stay warm.</li>
+  <li><strong>Dependencies.</strong> Partner IP allowlists for the old region, DNS TTLs, certificates, secrets not replicated, hard-coded endpoints, region-specific config.</li>
+  <li><strong>Control-plane dependencies.</strong> CI/CD, IaC state, secrets manager or identity living in the failed region. Keep them multi-region or independent.</li>
+  <li><strong>Cold caches and backlogs</strong> after failover.</li>
+</ul>
+
+<h3>Failover and failback</h3>
+<ul>
+  <li><strong>Failover</strong> switches to DR. <strong>Failback</strong> returns to the primary later, and is often harder: data written in DR must replicate back, and it's practised less. Plan and drill both.</li>
+  <li>Decide the <strong>source of truth</strong> during and after failover to avoid split-brain.</li>
+  <li>Automate the mechanics, but keep a human approval for the big cross-region switch.</li>
+</ul>
+
+<div class="quiz" data-id="dr-3">
+  <p class="qq">After a successful failover to DR and three days of running there, you fail back by pointing apps at the old primary DB again. What goes wrong?</p>
+  <ol>
+    <li>Nothing, as long as the old primary is healthy</li>
+    <li>DNS TTLs prevent clients from reaching the primary for 72 hours</li>
+    <li data-correct>Three days of writes made in DR are missing from the old primary</li>
+    <li>The old primary will automatically resync from DR on startup</li>
+  </ol>
+  <div class="why"><p>The old primary stopped at the failover moment. Unless you set up reverse replication from DR and verify it has caught up before a controlled cutover, every order placed in DR disappears. Databases don't automatically resync in reverse; that's what the failback runbook is for.</p></div>
+</div>
+
+<h3>DR by component</h3>
+<div class="tbl"><table><thead><tr><th>Component</th><th>Typical DR mechanism</th></tr></thead><tbody>
+<tr><td>Relational DB</td><td>Cross-region async replica promoted on failover; managed global DBs (Aurora Global Database, Cloud SQL cross-region replicas, Azure geo-replication); backups copied cross-region</td></tr>
+<tr><td>NoSQL</td><td>DynamoDB global tables, Cosmos DB multi-region, Cassandra multi-DC, MongoDB members in other regions</td></tr>
+<tr><td>Object storage</td><td>Cross-region replication; dual or multi-region buckets</td></tr>
+<tr><td>Kafka</td><td>MirrorMaker 2, Cluster Linking, managed replication (offset translation matters)</td></tr>
+<tr><td>Redis</td><td>Managed cross-region replication, or rebuild as a cache</td></tr>
+<tr><td>Kubernetes workloads</td><td>GitOps to a DR cluster; Velero for cluster resources</td></tr>
+<tr><td>Secrets and keys</td><td>Multi-region secrets and multi-region KMS keys</td></tr>
+<tr><td>DNS and traffic</td><td>Health-checked failover routing, global load balancers</td></tr>
+<tr><td>CI/CD and IaC state</td><td>Multi-region state buckets; the ability to deploy from DR</td></tr>
+</tbody></table></div>
+
+<h3>Worked example: DR plan for an ordering platform</h3>
+<p><strong>BIA outcome (illustrative):</strong></p>
+<ul>
+  <li>Order placement and payments: Tier 0, RPO 1 min or less, RTO 30 min or less.</li>
+  <li>Invoice processing (OCR pipeline): Tier 1, RPO 15 min, RTO 4 h.</li>
+  <li>Analytics dashboards: Tier 2, RPO 24 h, RTO 24 h.</li>
+</ul>
+<p><strong>Strategy per tier:</strong></p>
+<ul>
+  <li><strong>Tier 0, warm standby:</strong> app tier running at 20% capacity in a second region; Postgres cross-region replica (typical lag under 5 s); Redis rebuilt from the DB on failover; Kafka topics mirrored; object storage and secrets replicated; global LB with health checks; payment provider configured for both regions' callbacks.</li>
+  <li><strong>Tier 1, pilot light:</strong> OCR workers scaled to zero in DR; queue and uploads replicated; deploy via GitOps on failover.</li>
+  <li><strong>Tier 2, backup and restore:</strong> ClickHouse backups to cross-region storage; rebuild from CDC and backups.</li>
+</ul>
+<p><strong>Failover criteria (pre-agreed):</strong> the primary region is unavailable, or Tier 0 SLO burn exceeds 20x for 15 minutes with no credible provider ETA. The incident commander and an engineering director approve.</p>
+
+<div class="order" data-id="failover-runbook" data-title="Tier 0 failover runbook">
+  <p>Put the Tier 0 failover steps in the right order.</p>
+  <ol>
+    <li>Declare SEV1, assign an incident commander, open the bridge</li>
+    <li>Confirm scope: provider status, synthetic checks from 3 locations, dashboards</li>
+    <li>Decide against the written criteria; the IC records the time</li>
+    <li>Freeze writes in the primary if reachable (read-only flag) to limit divergence</li>
+    <li>Promote the DR replica and record the last applied LSN</li>
+    <li>Scale the DR app tier to full and point consumers at DR Kafka</li>
+    <li>Shift traffic to DR and verify with a synthetic order and payment callback</li>
+  </ol>
+  <div class="why"><p>Organise people before acting; confirm before deciding; decide before touching data. Freezing writes in the primary first limits how much diverges. Promote data before scaling apps that need it, and only move traffic once DR can serve. Verification with a real end-to-end order closes the loop (target T+30).</p></div>
+</div>
+
+<p>Runbook commands (abbreviated):</p>
+<pre><code>./dr/promote-db.sh orders-dr                    # records last applied LSN = data-loss boundary
+./dr/scale.sh tier0 --region dr --replicas full
+# verify translated consumer offsets on DR Kafka, then:
+# global LB: primary weight 0 / DR 100 (or DNS failover record)
+# afterwards: reconcile writes stranded in primary (compare LSN boundary), plan failback</code></pre>
+
+<h4>DNS failover with health checks (Terraform, Route 53)</h4>
+<pre><code>resource "aws_route53_health_check" "primary" {
+  fqdn              = "api-primary.example.com"
+  type              = "HTTPS"
+  resource_path     = "/healthz/deep"
+  failure_threshold = 3
+  request_interval  = 10
+}
+resource "aws_route53_record" "api_primary" {
+  zone_id         = var.zone_id
+  name            = "api.example.com"
+  type            = "A"
+  set_identifier  = "primary"
+  failover_routing_policy { type = "PRIMARY" }
+  health_check_id = aws_route53_health_check.primary.id
+  alias { name = var.primary_lb_dns, zone_id = var.primary_lb_zone, evaluate_target_health = true }
+}
+resource "aws_route53_record" "api_dr" {
+  zone_id        = var.zone_id
+  name           = "api.example.com"
+  type           = "A"
+  set_identifier = "dr"
+  failover_routing_policy { type = "SECONDARY" }
+  alias { name = var.dr_lb_dns, zone_id = var.dr_lb_zone, evaluate_target_health = true }
+}</code></pre>
+<div class="callout tip"><span class="lbl">Tip</span><p>Many teams keep the <em>decision</em> manual but the <em>mechanism</em> automated: for example, a health check that reads a "failover switch" flag, so flipping one value moves traffic.</p></div>
+
+<h4>Replication lag as RPO exposure (Prometheus)</h4>
+<pre><code>- alert: DRReplicaLagExceedsRPO
+  expr: pg_replication_lag_seconds{instance=~"orders-dr.*"} &gt; 45
+  for: 5m
+  labels: { severity: page }
+  annotations: { summary: "DR replica lag {{ $value }}s threatens 60s RPO" }</code></pre>
+
+<h4>Weekly DR readiness check (Python)</h4>
+<pre><code>CHECKS = [
+    ("db replica lag &lt; 30s",            lambda: replica_lag("orders-dr") &lt; 30),
+    ("dr app tier healthy",             lambda: http_ok("https://api-dr.internal/healthz")),
+    ("secrets replicated",              lambda: secret_versions_match("prod/orders/db", ["primary", "dr"])),
+    ("kms multi-region key usable",     lambda: kms_decrypt_test(region="dr")),
+    ("images present in dr registry",   lambda: image_exists("dr", current_digest("orders"))),
+    ("vCPU quota headroom in dr",       lambda: quota_headroom("dr", "vcpu") &gt; 400),
+    ("partner allowlists include dr",   lambda: partner_allowlist_ok("dr")),
+]
+failures = [name for name, check in CHECKS if not check()]
+report(failures)</code></pre>
+<p>Each check maps to a real way failovers fail: lag (RPO), secrets, keys, images, quota and partners.</p>
+
+<div class="widget" data-widget="nines" data-title="What an RTO costs in availability"><p>Try 99.9% and 99.99%: one 30-minute failover uses most of a 99.99% year's budget of about 52 minutes. Then chain dependencies to see why a Tier 0 service on a weaker auth service inherits the weaker number.</p></div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Category</th><th>Options</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Managed DR orchestration</td><td>AWS Elastic Disaster Recovery, Azure Site Recovery, Google Cloud Backup and DR</td><td>Server and VM replication and failover</td></tr>
+<tr><td>Database DR</td><td>Aurora Global Database, RDS and Cloud SQL cross-region replicas, AlloyDB secondary clusters, Spanner multi-region, Azure SQL failover groups, Cosmos DB, DynamoDB global tables</td><td>Know each one's RPO and RTO characteristics</td></tr>
+<tr><td>Traffic failover</td><td>Route 53, Cloud DNS routing policies, Azure Traffic Manager and Front Door, Cloudflare Load Balancing, global anycast LBs</td><td>Health checks and TTLs</td></tr>
+<tr><td>Kubernetes</td><td>GitOps (Argo CD, Flux) multi-cluster, Velero, multi-cluster meshes</td><td>Rebuild clusters from code</td></tr>
+<tr><td>Testing</td><td>Game days, AWS Fault Injection Service, Azure Chaos Studio, Gremlin</td><td>Prove RTO and RPO</td></tr>
+<tr><td>Business continuity planning</td><td>ISO 22301 practices, BIA templates</td><td>Organisation-wide continuity</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="region-failover" data-title="The primary region goes dark">
+  <div class="step" data-step="start">
+    <p>09:12. Synthetic checks from three locations fail for the primary region. The provider status page says "investigating elevated errors" with no ETA. Tier 0 SLO burn rate is 35x. DR replica lag was 4 s at 09:11. Your criteria say: fail over if burn exceeds 20x for 15 minutes with no credible ETA. It's 09:18. What do you do?</p>
+    <button data-go="now">Fail over immediately; every minute counts</button>
+    <button data-go="prep">Declare SEV1, name an IC, pre-stage DR (scale app tier, check quotas and secrets) while the 15-minute clock runs</button>
+    <button data-go="wait">Wait for the provider's update before doing anything</button>
+  </div>
+  <div class="step" data-step="wait" data-end="bad"><p>This is the "nobody could decide" incident. Provider ETAs come late. Without preparation, you start a 30-minute failover at 10:15 and blow the RTO. Criteria exist so you don't have to debate; use the waiting time to get ready.</p></div>
+  <div class="step" data-step="now">
+    <p>You promote the DR replica at 09:19. At 09:24 the primary recovers by itself, and apps there have been accepting some writes the whole time. Now two databases have diverged.</p>
+    <button data-go="reconcile">Freeze the old primary, treat DR as the source of truth, reconcile stranded writes using the LSN boundary</button>
+    <button data-go="flipback">Switch traffic back to the primary, since it's healthy again</button>
+  </div>
+  <div class="step" data-step="flipback" data-end="bad"><p>Now writes made in DR for five minutes are stranded too, and you've flipped twice. This is the GitHub 2018 pattern: a short blip plus hasty failover equals hours of data reconciliation. Decide the source of truth and stick to it.</p></div>
+  <div class="step" data-step="reconcile" data-end="meh"><p>You recovered, but skipping the criteria and the write freeze cost you a messy reconciliation. A few minutes of waiting and freezing primary writes first would have avoided the divergence.</p></div>
+  <div class="step" data-step="prep">
+    <p>09:33: the 15-minute threshold passes, still no ETA. DR is scaled and ready. The primary DB is still reachable over the backbone. Next?</p>
+    <button data-go="freeze">Set the primary to read-only via flag, promote DR (record the LSN), shift traffic, verify with a synthetic order</button>
+    <button data-go="dnsonly">Just flip DNS to DR; the replica will catch up on its own</button>
+  </div>
+  <div class="step" data-step="dnsonly" data-end="bad"><p>The DR replica is still a read-only replica; it won't accept writes until promoted, so every order fails. And without freezing the primary, any client still on cached DNS keeps writing there, creating divergence.</p></div>
+  <div class="step" data-step="freeze">
+    <p>09:51: traffic is on DR, synthetic orders pass. Then payment callbacks start failing with 403s from the payment provider. What now?</p>
+    <button data-go="good">Use the pre-registered DR egress IPs; if they're missing, route egress through the fixed NAT IPs and call the partner, then add a readiness check</button>
+    <button data-go="disable">Disable payment callbacks until the primary returns</button>
+  </div>
+  <div class="step" data-step="disable" data-end="meh"><p>Orders "succeed" but payments never confirm, creating a reconciliation mess and possibly shipping unpaid orders. Fix the allowlist instead, and degrade gracefully (hold orders as pending) only if you must.</p></div>
+  <div class="step" data-step="good" data-end="good"><p>Criteria-driven decision, prepared during the wait, writes frozen to bound divergence, data promoted before traffic moved, end-to-end verification, and a fast fix for the partner allowlist. The postmortem adds "partner allowlists include DR" to the weekly readiness check and plans a drilled failback.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Incident</th><th>What you see</th><th>Why</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>DR region can't scale</td><td>Failover starts but instances won't launch</td><td>Quotas sized for standby; capacity scarce as everyone fails over</td><td>Request quota increases; prioritise Tier 0; alternative instance types</td><td>Pre-raised quotas, capacity reservations, warm standby sized for minimum viable load, instance flexibility</td></tr>
+<tr><td>Secrets missing in DR</td><td>DR pods crash: can't read DB credentials</td><td>Secrets manager not replicated; single-region KMS key</td><td>Create secrets from a break-glass vault</td><td>Replicated secrets, multi-region keys, weekly readiness checks</td></tr>
+<tr><td>Failback lost data</td><td>Orders placed during DR are missing after return</td><td>Failback reused the old primary without replicating DR writes back</td><td>Recover writes from the DR DB and reconcile</td><td>Failback runbook (reverse replication, verification, controlled cutover); drills include failback</td></tr>
+<tr><td>Partners reject DR traffic</td><td>Payment callbacks and supplier calls fail</td><td>Partners allowlisted only primary egress IPs; region-specific webhook URLs</td><td>Emergency allowlisting; route egress through fixed IPs</td><td>Register DR IPs and URLs in advance; region-agnostic hostnames</td></tr>
+<tr><td>Nobody could decide</td><td>2 hours of debate; RTO missed</td><td>No pre-agreed criteria or authority; fear of making it worse</td><td>Escalate to a named decision-maker</td><td>Written criteria, named roles, regular drills</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="dr-4">
+  <p class="qq">Your DR runbook takes 12 minutes to execute in drills, yet real failovers have taken 70 minutes. What's the most likely biggest contributor?</p>
+  <ol>
+    <li>DNS propagation</li>
+    <li data-correct>Time spent detecting and deciding whether to fail over</li>
+    <li>Replica promotion speed</li>
+    <li>Cache warming</li>
+  </ol>
+  <div class="why"><p>In practice, humans deciding often takes 15 to 60 minutes. Drills usually start the clock at "we've decided", hiding it. Pre-agreed criteria and named authority shrink it. The other items are real but usually minutes each.</p></div>
+</div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+  <li>DR is a business decision: drive RPO and RTO from a BIA, tier systems and spend accordingly.</li>
+  <li>Your effective DR is your weakest dependency's DR. Map dependencies, including tooling and partners.</li>
+  <li>Automate the mechanics; keep the decision explicit with pre-agreed criteria and authority.</li>
+  <li>Drill regularly, measure actual RPO and RTO, and include failback.</li>
+  <li>Backups stay essential even with active-active: corruption and ransomware replicate.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>RPO</div><div>How much data you can lose, measured in time back from the failure. Set by backup frequency or replication lag.</div></div>
+  <div class="fc"><div>RTO</div><div>How long you can be down, from failure or decision until service is acceptable. Includes detection, decision, execution and verification.</div></div>
+  <div class="fc"><div>MTTR vs RTO</div><div>MTTR is an observed average; RTO is a target you design for.</div></div>
+  <div class="fc"><div>Pilot light</div><div>Data replicated continuously; compute off or tiny. Recover by promoting and scaling up: tens of minutes to hours.</div></div>
+  <div class="fc"><div>Warm standby</div><div>A scaled-down, fully working copy of production running in DR. Recover by scaling out and shifting traffic: minutes.</div></div>
+  <div class="fc"><div>Failback</div><div>Returning to the primary. Often harder than failover because DR-period writes must be replicated back and verified.</div></div>
+  <div class="fc"><div>What really limits RTO</div><div>Decision time, capacity and quotas, missing secrets and allowlists, control-plane dependencies, cold caches.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Define RPO and RTO. How do they differ from MTTR?</summary><div class="a">
+  <p><strong>RPO</strong> is the maximum acceptable data loss, expressed as time before the failure ("we can lose at most 1 minute of orders"). <strong>RTO</strong> is the maximum acceptable time to restore service ("back within 30 minutes"), counting detection, decision, execution, propagation and verification.</p>
+  <p>Both are <em>objectives</em> set per system from business impact. <strong>MTTR</strong> is a <em>measurement</em>: the average time it actually took to recover across incidents. You compare MTTR (and drill results) against RTO to see whether you meet it. Related: MTD is the business's absolute limit; WRT is catch-up time after systems return.</p>
+</div></details>
+<details class="q"><summary>Describe the four DR strategies and when you'd choose each.</summary><div class="a">
+  <ul>
+    <li><strong>Backup and restore:</strong> only data copies and IaC in DR. RPO hours, RTO hours to days, cheapest. For Tier 2 to 3, and as the base layer for everything (corruption and ransomware protection).</li>
+    <li><strong>Pilot light:</strong> data continuously replicated, minimal infra ready, compute off. RPO seconds to minutes, RTO tens of minutes to hours. Tier 1.</li>
+    <li><strong>Warm standby:</strong> a scaled-down full copy running. RPO seconds to minutes, RTO minutes. Tier 0 to 1 when active-active is too complex.</li>
+    <li><strong>Active-active:</strong> multiple regions serving. RPO near zero, RTO near zero to minutes, highest cost and complexity (consistency, conflicts, routing). Tier 0 at large scale with global users.</li>
+  </ul>
+  <p>Choose per system from the BIA, mindful of dependencies; most companies use a mix.</p>
+</div></details>
+<details class="q"><summary>How do you decide RPO/RTO for a system?</summary><div class="a">
+  <p>Run a business impact analysis with the business, not just engineering: revenue lost per hour, SLA penalties, regulatory obligations, reputational damage, and the cost of lost data (can it be re-entered? reconstructed from partners?). Find the MTD. Then tier systems and set RPO and RTO comfortably inside it.</p>
+  <p>Check dependencies: a Tier 0 service's dependencies must be Tier 0 too. Price the strategies that meet each target and let the business confirm the trade-off. Define degraded modes (read-only within 5 minutes, full service within 30). Revisit as the business grows.</p>
+</div></details>
+<details class="q"><summary>What commonly makes real failovers take longer than planned?</summary><div class="a">
+  <ul>
+    <li>Detection and decision: debate without criteria, often 15 to 60 minutes.</li>
+    <li>DR capacity: quotas sized for standby, scarce instances when everyone fails over.</li>
+    <li>Missing dependencies: secrets or KMS keys not replicated, images missing from the DR registry, partner allowlists, certificates, hard-coded endpoints.</li>
+    <li>Control plane in the failed region: CI/CD, IaC state, identity, secrets manager.</li>
+    <li>Data promotion and verification; Kafka offset translation.</li>
+    <li>DNS TTLs and client caching; cold caches and backlogs afterwards.</li>
+    <li>Runbooks nobody has executed recently.</li>
+  </ul>
+  <p>Fixes: written criteria, weekly readiness checks, pre-raised quotas, regular drills timed from the first alert.</p>
+</div></details>
+<details class="q"><summary>Why is failback often harder than failover?</summary><div class="a">
+  <p>Failover moves from a known state to a replica that was kept current by design. Failback has to move back to an old primary that is now stale: every write made in DR must be replicated in reverse and verified, which needs setting up replication in the other direction, often from scratch. You must also reconcile writes that were stranded in the primary at failover. It's done rarely, so runbooks are less practised, and there's pressure to "just switch back". Plan it as a controlled cutover with reverse replication, a write freeze, verification and its own drills.</p>
+</div></details>
+<details class="q"><summary>How does asynchronous replication affect RPO?</summary><div class="a">
+  <p>With async replication the primary acknowledges writes before the replica has them, so at the moment of a failure the replica is behind by the current lag. Those writes are lost on failover: RPO equals the lag at failure time. Lag varies, spiking under bulk jobs or network trouble, so plan for peak, not average, and alert when lag approaches the RPO (for example page at 45 s against a 60 s RPO). Record the last applied position (LSN) at promotion so you know exactly what was lost and can reconcile later. Synchronous or consensus replication gives RPO near zero at the cost of write latency.</p>
+</div></details>
+<details class="q"><summary>Design a DR plan for a payments service with RPO 1 minute and RTO 15 minutes.</summary><div class="a">
+  <p><strong>Strategy:</strong> warm standby at minimum (or active-active if already multi-region). 15 minutes rules out pilot light.</p>
+  <ul>
+    <li><strong>Data:</strong> cross-region replica (Aurora Global Database or equivalent) with lag well under 60 s; alert at about 45 s. Consider synchronous or consensus storage for the ledger if RPO must be near zero. Idempotency keys so retried payments after failover don't double-charge.</li>
+    <li><strong>Compute:</strong> app tier running in DR at a minimum viable size, pre-raised quotas and capacity reservations to scale to 100%.</li>
+    <li><strong>Dependencies:</strong> replicated secrets, multi-region KMS keys, images in the DR registry, payment-provider callbacks and allowlists registered for DR egress IPs, region-agnostic hostnames.</li>
+    <li><strong>Traffic:</strong> global LB or health-checked DNS with low TTL; a one-switch mechanism.</li>
+    <li><strong>Decision:</strong> written criteria (e.g. burn rate above threshold for 5 minutes), a named approver, automated runbook: freeze writes, promote, scale, shift, verify with a synthetic payment.</li>
+    <li><strong>Proof:</strong> weekly readiness checks, quarterly drills timed from first alert, failback drills, and reconciliation of stranded writes via the LSN boundary.</li>
+  </ul>
+</div></details>
+<details class="q"><summary>How would you continuously verify that your DR region is ready?</summary><div class="a">
+  <ul>
+    <li>A scheduled readiness check (weekly or daily) that tests: replica lag, DR app health, secrets versions match, KMS decrypt works in DR, current image digests exist in the DR registry, quota headroom, partner allowlists include DR egress.</li>
+    <li>Synthetic traffic through DR continuously (warm standby can serve a slice of real or synthetic traffic), with alerts.</li>
+    <li>Alerts on replication lag against RPO.</li>
+    <li>Config drift detection between regions (IaC plans should show no diff).</li>
+    <li>Regular game days and region-evacuation drills that measure actual RPO and RTO, including failback.</li>
+  </ul>
+</div></details>
+</section>

@@ -1,0 +1,1363 @@
+<div class="callout key"><span class="lbl">In this phase</span><p>You will be able to secure traffic from the edge to the database, manage secrets and encryption keys safely, harden the path from commit to production, and turn compliance requirements (SOC 2, GDPR, PCI DSS) into engineering controls that produce their own evidence.</p></div>
+
+<div class="part-label">Chapter 48 · TLS, mTLS, Zero Trust, WAF and DDoS</div>
+<section id="traffic-protection" data-toc="TLS, mTLS, zero trust, WAF, DDoS"><h2>TLS, mTLS, Zero Trust, WAF and DDoS Protection</h2>
+
+<h3>The idea</h3>
+<p>This chapter is about protecting traffic on the way in, and between your own services. Five pieces work together:</p>
+<ul>
+  <li><strong>TLS</strong> encrypts a connection and proves the server's identity.</li>
+  <li><strong>mTLS</strong> (mutual TLS) makes both sides present certificates, so services can prove who they are to each other.</li>
+  <li><strong>Zero trust</strong> drops the idea that the internal network is safe. Every request is authenticated, authorised and encrypted, wherever it comes from.</li>
+  <li>A <strong>WAF</strong> (web application firewall) inspects HTTP requests at the edge and blocks known attack patterns and abusive clients.</li>
+  <li><strong>DDoS protection</strong> absorbs floods of traffic meant to knock you offline.</li>
+</ul>
+<p>Together they are the network-facing layers of defence in depth: no single layer has to be perfect.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A secure office campus. TLS is a sealed, tamper-evident envelope with a verified company seal. mTLS is two companies swapping documents where <em>both</em> must show verified seals. The old perimeter model was a guarded gate: once inside, you could walk into any building. Zero trust puts a badge reader on every door and logs each use, even for staff. The WAF is the security desk inspecting packages. DDoS protection is crowd control for a mob deliberately blocking the entrance.</p></div>
+
+<h3>How the layers connect</h3>
+<pre class="mermaid">
+flowchart TD
+  U[Users and bots] --> E["Anycast edge: DDoS scrubbing L3/L4"]
+  E --> W["WAF, bot management, rate limits L7"]
+  W --> L["Load balancer: TLS termination, HSTS"]
+  L --> G["Ingress or API gateway: authN, coarse authZ"]
+  G -->|mTLS| A[Service A]
+  A -->|"mTLS plus authz policy"| B[Service B]
+  B -->|"TLS, IAM auth"| D[(Database)]
+  CA["Internal CA or mesh: cert-manager, SPIRE, Istio"] -.short-lived certs.-> A
+  CA -.short-lived certs.-> B
+</pre>
+
+<h3>TLS in production</h3>
+<p>Chapter 2 covered the handshake. The operational checklist is:</p>
+<ul>
+  <li><strong>Versions:</strong> TLS 1.2 minimum, prefer 1.3. Disable SSL 3.0 and TLS 1.0/1.1.</li>
+  <li><strong>Ciphers:</strong> AEAD ciphers (AES-GCM, ChaCha20-Poly1305) with forward secrecy (ECDHE). Mozilla's "intermediate" server-side profile is a sensible default.</li>
+  <li><strong>Certificates:</strong> public CA for public endpoints (Let's Encrypt via ACME, or a cloud certificate manager), internal CA for internal services. Automate issue and renewal, and monitor expiry.</li>
+  <li><strong>HSTS</strong> (<code>Strict-Transport-Security</code>) forces browsers onto HTTPS. Consider preload once tested.</li>
+  <li><strong>Certificate Transparency:</strong> public CAs log every certificate. Watch the logs (crt.sh, Cert Spotter) for certificates you did not request.</li>
+  <li><strong>OCSP stapling</strong> serves revocation status. Revocation on the web is imperfect, so short-lived certificates help.</li>
+  <li><strong>Validate certificates in clients.</strong> Never ship <code>verify=False</code>, <code>InsecureSkipVerify: true</code> or <code>NODE_TLS_REJECT_UNAUTHORIZED=0</code> outside local tests.</li>
+  <li><strong>Key protection:</strong> keep private keys in KMS/HSM-backed services where you can. Cloud load balancers do this for you.</li>
+</ul>
+
+<div class="quiz" data-id="tls-1">
+  <p class="qq">A teammate adds <code>InsecureSkipVerify: true</code> to a payment client because a partner's certificate expired. What is the real damage?</p>
+  <ol>
+    <li>Traffic stops being encrypted</li>
+    <li data-correct>Traffic is still encrypted, but the client no longer checks who it is talking to, so a man in the middle can impersonate the partner</li>
+    <li>Only the handshake gets slower</li>
+  </ol>
+  <div class="why"><p>Skipping verification keeps the encryption but throws away authentication. You may be sending card data, encrypted, straight to an attacker. The right fix is to get the partner to renew, or to pin their CA, never to disable checks.</p></div>
+</div>
+
+<h3>mTLS and workload identity</h3>
+<p>In mTLS the server also asks for a client certificate and verifies it against a trusted CA. Each side now knows the other's identity from the certificate.</p>
+<p>The certificate should represent a <em>service</em>, not a host. <strong>SPIFFE</strong> (a CNCF standard) names identities such as <code>spiffe://acme.example/ns/prod/sa/checkout</code> and carries them in X.509 certificates called SVIDs. <strong>SPIRE</strong> issues and rotates them. Service meshes (Istio, Linkerd, Consul) do the same automatically.</p>
+<div class="tbl"><table><thead><tr><th>Why mTLS</th><th>What it buys you</th></tr></thead><tbody>
+<tr><td>Encryption inside the network</td><td>Protects against sniffing and compromised network devices</td></tr>
+<tr><td>Strong service authentication</td><td>No shared API keys to leak</td></tr>
+<tr><td>Authorisation by identity</td><td>"Only <code>checkout</code> may call <code>payments</code>"</td></tr>
+</tbody></table></div>
+<p>Operational points: use short-lived certificates (hours to days) with automatic rotation, which removes the need for revocation lists. Plan trust-bundle and CA rotation. Expect to debug "unknown CA", "expired" and "wrong SAN" errors, so keep good tooling and logs.</p>
+<div class="callout warn"><span class="lbl">Watch out</span><p>mTLS proves <em>which service</em> is calling. It does not say <em>which user</em> the call is for. Propagate end-user identity (for example a JWT) alongside, and still authorise at the application level.</p></div>
+
+<div class="quiz" data-id="tls-2">
+  <p class="qq">What does mTLS give you that plain TLS does not?</p>
+  <ol>
+    <li>Stronger encryption</li>
+    <li>Protection against DDoS</li>
+    <li data-correct>The server can cryptographically verify the client's identity, enabling per-service authorisation</li>
+  </ol>
+  <div class="why"><p>The cipher strength is the same. The difference is the extra client certificate: the server learns who is calling without a shared secret. It does nothing for volumetric floods.</p></div>
+</div>
+
+<h3>Zero trust</h3>
+<p>The idea was popularised by Forrester (John Kindervag, 2010) and Google's BeyondCorp papers (from 2014), and formalised in NIST SP 800-207 (2020). Core principles:</p>
+<ol>
+  <li>Never trust, always verify. Being inside the VPN or VPC grants nothing.</li>
+  <li>Strong identity for users, devices and workloads.</li>
+  <li>Least privilege, with per-request authorisation using context (identity, device posture, location, risk).</li>
+  <li>Encrypt everywhere (TLS and mTLS).</li>
+  <li>Assume breach: segment networks, limit blast radius, monitor continuously.</li>
+</ol>
+<div class="tbl"><table><thead><tr><th>Who reaches what</th><th>Building blocks</th></tr></thead><tbody>
+<tr><td>Users to internal apps</td><td>Identity-aware proxies instead of VPNs (Google IAP, Cloudflare Access, Zscaler Private Access, Tailscale, Pomerium, Teleport) with SSO, MFA and device checks</td></tr>
+<tr><td>Service to service</td><td>mTLS plus mesh authorisation policies, Kubernetes NetworkPolicy or Cilium, workload identity for cloud APIs</td></tr>
+<tr><td>Admin access</td><td>Just-in-time, audited, short-lived credentials. No standing SSH keys: SSM Session Manager, IAP TCP forwarding, Teleport, Boundary</td></tr>
+<tr><td>Network</td><td>Microsegmentation: default-deny rules, allow only required flows</td></tr>
+</tbody></table></div>
+<div class="callout tip"><span class="lbl">Tip</span><p>Zero trust is a journey, not a product. Start with identity-aware access for internal tools, then mTLS for your most sensitive services.</p></div>
+
+<div class="quiz" data-id="zt-1">
+  <p class="qq">Your company still uses a VPN where anyone connected can reach every internal tool. Best first step toward zero trust?</p>
+  <ol>
+    <li data-correct>Put the highest-risk internal apps behind an identity-aware proxy with SSO, MFA and device checks</li>
+    <li>Buy a zero trust product and switch off the VPN on Friday</li>
+    <li>Move the VPN concentrator to a different subnet</li>
+  </ol>
+  <div class="why"><p>It is incremental: pick a few sensitive apps, put identity and device context in front of them, and expand. A big-bang switch breaks workflows, and relocating the VPN keeps the same implicit trust.</p></div>
+</div>
+
+<h3>WAF</h3>
+<p>A WAF inspects HTTP(S) requests at the edge or load balancer. It typically offers:</p>
+<ul>
+  <li><strong>Managed rule sets:</strong> OWASP Core Rule Set (ModSecurity/Coraza) and vendor rules (AWS Managed Rules, Cloudflare, Cloud Armor, Azure) for SQLi, XSS, file inclusion and known CVE patterns.</li>
+  <li><strong>Rate-based rules</strong> and geo/IP reputation blocking.</li>
+  <li><strong>Bot management:</strong> tell humans, good bots (search engines) and bad bots (scrapers, credential stuffing) apart using fingerprints, behaviour and challenges.</li>
+  <li><strong>Virtual patching:</strong> block the exploit pattern for a new vulnerability while you patch.</li>
+  <li><strong>API protection:</strong> schema validation against OpenAPI and JWT validation at the edge.</li>
+</ul>
+<div class="callout warn"><span class="lbl">Watch out</span><p>A WAF does not understand your business logic (it will not stop an IDOR, where a user changes an ID to see someone else's record). It can produce false positives that block real users, and it can be bypassed with encoding tricks. Run new rules in count/log mode first, then block. It is defence in depth, not a substitute for secure code.</p></div>
+
+<div class="quiz" data-id="waf-1">
+  <p class="qq">Which problem is a WAF least able to fix?</p>
+  <ol>
+    <li>A newly disclosed exploit pattern while you prepare a patch</li>
+    <li data-correct>A broken-authorisation bug where <code>/orders/123</code> lets any logged-in user read another customer's order</li>
+    <li>A scraper hammering your login page</li>
+  </ol>
+  <div class="why"><p>That request looks perfectly legitimate: valid session, valid URL. Only application code knows that user A must not see order 123. Virtual patching and bot or rate rules are exactly what a WAF is for.</p></div>
+</div>
+
+<h3>DDoS attacks and defences</h3>
+<div class="tbl"><table><thead><tr><th>Type</th><th>What it does</th><th>Example</th></tr></thead><tbody>
+<tr><td>Volumetric (L3/L4)</td><td>Saturates bandwidth with floods or amplification/reflection (DNS, NTP, memcached, CLDAP)</td><td>2016 Mirai IoT botnet, including the attack on DNS provider Dyn</td></tr>
+<tr><td>Protocol (L4)</td><td>Exhausts connection tables: SYN floods, fragmented packets</td><td>SYN flood on a load balancer</td></tr>
+<tr><td>Application (L7)</td><td>Floods that look like real HTTP requests aimed at expensive endpoints (search, login, reports). Hardest to tell from real traffic</td><td>HTTP/2 Rapid Reset (CVE-2023-44487, Oct 2023)</td></tr>
+</tbody></table></div>
+<p>Defences, from the outside in:</p>
+<ul>
+  <li><strong>Anycast edge networks</strong> (Cloudflare, AWS Shield with CloudFront/Global Accelerator, Cloud Armor, Azure DDoS Protection, Akamai) spread attack traffic across many data centres and scrub it.</li>
+  <li><strong>Hide the origin:</strong> only accept traffic from the CDN/LB (IP allowlists, private origins, authenticated origin pulls) and keep origin IPs secret.</li>
+  <li><strong>Cache aggressively</strong> so floods hit the CDN, not the origin.</li>
+  <li><strong>Rate limits, bot challenges and load shedding</strong> for L7 (Chapters 28 and 38).</li>
+  <li><strong>Autoscaling</strong> absorbs some load but can explode your bill, so pair it with caps and cost alerts.</li>
+  <li><strong>Make expensive endpoints cheap or protected:</strong> caching, CAPTCHAs/turnstiles on login and signup, pagination limits.</li>
+  <li><strong>Runbooks and contacts:</strong> know how to reach your provider's response team (for example AWS Shield Response Team with Shield Advanced).</li>
+</ul>
+
+<div class="widget" data-widget="ratelimit" data-title="Rate limits at the edge"><p>Click to send requests and trigger bursts. Compare how a token bucket, a fixed window and a sliding window treat the same traffic, the way a per-IP login limit would.</p></div>
+
+<div class="quiz" data-id="ddos-1">
+  <p class="qq">Origin CPU is at 100% but your CDN dashboard shows normal traffic. What most likely happened?</p>
+  <ol>
+    <li>The CDN is caching too much</li>
+    <li data-correct>Attackers found the origin IP and are hitting it directly, bypassing the edge</li>
+    <li>The WAF is in count mode</li>
+  </ol>
+  <div class="why"><p>If the traffic never passes the CDN it will not show there. Origin IPs leak through old DNS records and email headers. Lock the origin to CDN ranges or use authenticated origin pulls.</p></div>
+</div>
+
+<div class="quiz" data-id="ddos-2">
+  <p class="qq">Why is an L7 flood harder to stop than a volumetric one?</p>
+  <ol>
+    <li>It uses more bandwidth</li>
+    <li data-correct>Each request looks legitimate, so you need behaviour, bot and cost-aware defences, not just capacity</li>
+    <li>It cannot be cached</li>
+  </ol>
+  <div class="why"><p>Volumetric floods are absorbed by raw edge capacity. L7 traffic is a small number of valid-looking requests aimed at costly endpoints, so you must tell humans from bots and make those endpoints cheap or limited.</p></div>
+</div>
+
+<h3>Worked example: securing an API platform</h3>
+<p>An illustrative setup. Goals: public API and web app, internal services on Kubernetes, light PCI needs for payment metadata, protection from L7 floods and credential stuffing.</p>
+<details class="try"><summary>Try it yourself first: what would you put at the edge, the load balancer and inside the cluster?</summary>
+<h4>Edge</h4>
+<ul>
+  <li>CDN/WAF with managed rules for SQLi/XSS, in <em>count</em> mode for 2 weeks, then block.</li>
+  <li>Rate limit of 300 requests/min per IP on <code>/login</code>, and a bot challenge on signup.</li>
+  <li>Origin accepts traffic only from the CDN (authenticated origin pulls or a private origin).</li>
+</ul>
+<h4>Load balancer TLS policy (nginx, "intermediate" style)</h4>
+<pre><code>ssl_protocols TLSv1.2 TLSv1.3;
+ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+ssl_prefer_server_ciphers off;
+ssl_session_timeout 1d;
+ssl_stapling on; ssl_stapling_verify on;
+add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;</code></pre>
+<h4>Inside the cluster</h4>
+<p>Istio or Linkerd with STRICT mTLS, an authorisation policy so only <code>checkout</code> can call <code>payments</code>, and default-deny NetworkPolicies:</p>
+<pre><code>apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: default-deny, namespace: prod }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: allow-checkout-to-payments, namespace: prod }
+spec:
+  podSelector: { matchLabels: { app: payments } }
+  ingress:
+  - from: [{ podSelector: { matchLabels: { app: checkout } } }]
+    ports: [{ port: 8443, protocol: TCP }]</code></pre>
+<p>After a default-deny, remember to allow DNS egress and any required external egress explicitly.</p>
+<h4>mTLS client in Go (no mesh), for a partner that requires client certificates</h4>
+<pre><code>cert, _ := tls.LoadX509KeyPair("/certs/client.crt", "/certs/client.key")
+caPool := x509.NewCertPool()
+caPool.AppendCertsFromPEM(mustRead("/certs/partner-ca.pem"))
+client := &amp;http.Client{Timeout: 10 * time.Second, Transport: &amp;http.Transport{
+  TLSClientConfig: &amp;tls.Config{
+    Certificates: []tls.Certificate{cert}, RootCAs: caPool, MinVersion: tls.VersionTLS12}}}</code></pre>
+<h4>mTLS server in Node.js</h4>
+<pre><code>import https from "node:https";
+https.createServer({
+  key: fs.readFileSync("server.key"), cert: fs.readFileSync("server.crt"),
+  ca: fs.readFileSync("internal-ca.pem"), requestCert: true, rejectUnauthorized: true,
+  minVersion: "TLSv1.2",
+}, (req, res) =&gt; {
+  const peer = (req.socket as any).getPeerCertificate();
+  const spiffeId = peer.subjectaltname;  // e.g. "URI:spiffe://acme/ns/prod/sa/checkout"
+  if (!String(spiffeId).includes("/sa/checkout")) { res.writeHead(403).end(); return; }
+  res.end("ok");
+}).listen(8443);</code></pre>
+<h4>cert-manager issuing a short-lived internal certificate</h4>
+<pre><code>apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: { name: payments-tls, namespace: prod }
+spec:
+  secretName: payments-tls
+  duration: 72h
+  renewBefore: 24h
+  dnsNames: [payments.prod.svc.cluster.local]
+  issuerRef: { name: internal-ca, kind: ClusterIssuer }</code></pre>
+<h4>AWS WAF rate-based rule (excerpt)</h4>
+<pre><code>{
+  "Name": "login-rate-limit", "Priority": 1,
+  "Statement": { "RateBasedStatement": { "Limit": 300, "AggregateKeyType": "IP",
+    "ScopeDownStatement": { "ByteMatchStatement": { "FieldToMatch": { "UriPath": {} },
+      "PositionalConstraint": "STARTS_WITH", "SearchString": "/login",
+      "TextTransformations": [{ "Priority": 0, "Type": "NONE" }] } } } },
+  "Action": { "Block": {} },
+  "VisibilityConfig": { "SampledRequestsEnabled": true, "CloudWatchMetricsEnabled": true,
+    "MetricName": "login-rate-limit" }
+}</code></pre>
+<p>AWS rate-based rules evaluate over a time window. Check current documentation for the supported window sizes.</p>
+<h4>Testing your TLS configuration</h4>
+<pre><code>openssl s_client -connect api.example.com:443 -tls1_1 &lt;/dev/null   # should fail
+nmap --script ssl-enum-ciphers -p 443 api.example.com
+testssl.sh api.example.com</code></pre>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Area</th><th>Options</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Public certificates</td><td>Let's Encrypt (ACME), ZeroSSL, ACM, Google Certificate Manager, Azure Key Vault certificates</td><td>Automate renewal</td></tr>
+<tr><td>Internal PKI / workload identity</td><td>cert-manager, SPIFFE/SPIRE, Vault PKI, AWS Private CA, Google CA Service, step-ca, service meshes</td><td>Short-lived certs</td></tr>
+<tr><td>Zero-trust access</td><td>Google IAP, Cloudflare Access, Zscaler, Tailscale, Pomerium, Teleport, Boundary, AWS Verified Access</td><td>Replace VPN for internal apps</td></tr>
+<tr><td>WAF</td><td>Cloudflare, AWS WAF, Cloud Armor, Azure WAF, Akamai, Fastly, ModSecurity/Coraza + OWASP CRS</td><td>Count mode before block</td></tr>
+<tr><td>DDoS</td><td>Cloudflare, AWS Shield (Standard/Advanced), Cloud Armor, Azure DDoS Protection, Akamai Prolexic</td><td>Edge absorption, response teams</td></tr>
+<tr><td>Network policy</td><td>Kubernetes NetworkPolicy (Calico, Cilium), cloud security groups</td><td>Default deny</td></tr>
+<tr><td>TLS testing</td><td>testssl.sh, SSL Labs, sslyze, nmap scripts</td><td>Run in CI for public endpoints</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="tbl"><table><thead><tr><th>Incident</th><th>You see</th><th>Cause</th><th>Fix now / for good</th></tr></thead><tbody>
+<tr><td>Internal CA expired</td><td>All service calls fail with "unknown authority" or "certificate has expired"</td><td>Root/intermediate CA issued years ago, nobody tracked it</td><td>New CA, distribute trust bundle, reissue leaves / Inventory and alert on CA expiry, planned rotation with overlapping bundles, drills</td></tr>
+<tr><td>WAF blocks real customers</td><td>Invoice uploads with supplier names fail with 403</td><td>New SQLi rule matched text like "O'Brien &amp; Sons - Select Foods"</td><td>Scoped exclusion for that field/path / Count before block, monitor blocks by path, regression tests with realistic data</td></tr>
+<tr><td>Origin attacked directly</td><td>Origin overloaded, CDN metrics normal</td><td>Origin IP leaked via old DNS or email headers</td><td>Firewall origin to CDN ranges, change IP / Private origins or authenticated pulls, scan for leaks</td></tr>
+<tr><td>L7 flood on search</td><td>Search p99 20 s, DB CPU 100%, thousands of residential IPs</td><td>Botnet sends uncached expensive queries</td><td>Managed challenge, tighter limits, cache, shed load / Bot management, per-user limits, query cost limits, capped autoscaling, provider engagement</td></tr>
+<tr><td>TLS verify disabled</td><td>Review finds <code>verify=False</code> in a payment client</td><td>"Temporary" workaround never reverted</td><td>Re-enable, pin partner CA / Lint/SAST bans, tests that fail on bad certs, monitor partner expiry</td></tr>
+</tbody></table></div>
+
+<div class="scenario" data-id="sc-ddos-search" data-title="Search is melting at 3 p.m.">
+  <div class="step" data-step="start">
+    <p>Search p99 is 20 s and the database CPU is at 100%. Logs show tens of thousands of distinct residential IPs sending unique, uncached search queries. Your CDN is in front and the origin is only reachable through it. What do you do first?</p>
+    <button data-go="scale">Autoscale the app and database as far as they go</button>
+    <button data-go="challenge">Enable a managed bot challenge on search, tighten rate limits, serve cached results where possible</button>
+    <button data-go="blockips">Block the offending IPs one by one in the firewall</button>
+  </div>
+  <div class="step" data-step="scale" data-end="bad"><p>Spending money to serve attackers. Unique expensive queries scale with capacity, so the database stays saturated and the cloud bill balloons. Autoscaling must be capped and paired with filtering, not used instead of it.</p></div>
+  <div class="step" data-step="blockips" data-end="meh"><p>Residential botnet IPs rotate constantly, so a hand-maintained blocklist is always behind and may hit real users on shared IPs. Some relief, no durable fix.</p></div>
+  <div class="step" data-step="challenge">
+    <p>Latency drops to 1.5 s as bots fail the challenge. The incident is under control. What do you do for the long term?</p>
+    <button data-go="permanent">Add bot management, per-user limits for logged-in search, query cost limits, capped autoscaling, and engage the provider's DDoS team for the next one</button>
+    <button data-go="remove">Remove the challenge and assume it is over</button>
+  </div>
+  <div class="step" data-step="permanent" data-end="good"><p>Layered defence: make the expensive endpoint cheap and limited, tell humans from bots, cap cost, and have a rehearsed provider contact. This closes the class of problem.</p></div>
+  <div class="step" data-step="remove" data-end="bad"><p>The attacker returns the next day and finds the same hole. Without permanent limits and bot controls the endpoint is still an unpaid amplifier.</p></div>
+</div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><ul>
+<li>Encrypt everything in transit and automate certificates. Expired certificates are a self-inflicted outage class with a known fix.</li>
+<li>Move from network trust to identity trust: workload identity, mTLS, authorisation policies and segmentation.</li>
+<li>Use the edge as a shield: CDN, WAF, DDoS protection, private origins, caching.</li>
+<li>Roll out WAF rules carefully (count mode, scoped exclusions). They do not fix logic bugs.</li>
+<li>Prepare for DDoS before it happens: provider contracts, runbooks, rate limits, load shedding, cost guardrails.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Minimum TLS posture</div><div>TLS 1.2+ (prefer 1.3), AEAD ciphers with ECDHE forward secrecy, HSTS, and an automated certificate lifecycle.</div></div>
+  <div class="fc"><div>mTLS</div><div>Both sides present certificates. Gives encryption plus service authentication, and enables "only checkout may call payments".</div></div>
+  <div class="fc"><div>SPIFFE / SPIRE</div><div>SPIFFE names workload identities (spiffe://.../sa/checkout) in X.509 SVIDs. SPIRE or a mesh issues and rotates them as short-lived certs.</div></div>
+  <div class="fc"><div>Zero trust</div><div>No implicit trust from network location. Verify identity, device and context on every request, and assume breach.</div></div>
+  <div class="fc"><div>WAF limits</div><div>Blind to business logic (IDOR), can false-positive, can be bypassed by encoding. Use count mode first. Defence in depth only.</div></div>
+  <div class="fc"><div>L3/L4 vs L7 DDoS</div><div>Volumetric floods are absorbed by anycast capacity. L7 floods look legitimate, so need bot defence, caching, limits and shedding.</div></div>
+  <div class="fc"><div>Protecting the origin</div><div>Accept traffic only from the CDN (IP allowlists, authenticated origin pulls, private origin) and keep the origin IP out of DNS and headers.</div></div>
+</div>
+
+<div class="order" data-id="order-tls-rollout" data-title="Rolling out a WAF rule safely">
+  <p>Put the steps of introducing a new managed WAF rule set in order.</p>
+  <ol><li>Enable the rule set in count/log mode</li><li>Review logged matches by path and field with real traffic</li><li>Add scoped exclusions for false positives</li><li>Switch the rules to block mode</li><li>Keep monitoring blocks by path and add regression tests with realistic data</li></ol>
+  <div class="why"><p>Observing before enforcing is what stops you from blocking paying customers (the "O'Brien &amp; Sons" incident). Exclusions are scoped to the field and path, not global, and monitoring continues after enforcement.</p></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>1. What does mTLS provide that regular TLS doesn't?</summary><div class="a">
+  <p>Regular TLS authenticates only the server to the client. With mTLS the server also requests and verifies a client certificate, so both sides know who the other is.</p>
+  <p>That gives encryption inside the network, strong service authentication with no shared API keys, and authorisation by workload identity ("only checkout may call payments"). Trade-offs: you need a CA and automated, short-lived certificates, plus tooling to debug unknown-CA, expiry and SAN errors. It identifies the calling service, not the end user, so you still propagate user identity (such as a JWT) and authorise in the app.</p>
+</div></details>
+<details class="q"><summary>2. Explain zero trust and how you'd start adopting it in a company with a VPN.</summary><div class="a">
+  <p>Zero trust means network location grants no trust: every request is authenticated, authorised with context (identity, device posture, risk), and encrypted, with segmentation and monitoring assuming a breach.</p>
+  <p>Starting point: do not rip out the VPN. Put the most sensitive internal apps behind an identity-aware proxy (IAP, Cloudflare Access, Tailscale, Pomerium) with SSO, MFA and device checks. Replace standing SSH access with just-in-time, audited access (SSM, Teleport). Then add mTLS and authorisation policies for the most sensitive services, and default-deny network policies. Expand app by app and retire the VPN last.</p>
+</div></details>
+<details class="q"><summary>3. How do SPIFFE identities work with service meshes?</summary><div class="a">
+  <p>SPIFFE defines a workload identity as a URI, such as <code>spiffe://acme.example/ns/prod/sa/checkout</code>, embedded in an X.509 certificate (an SVID). SPIRE attests the workload (for example via its Kubernetes service account) and issues short-lived SVIDs, rotating them automatically.</p>
+  <p>Meshes like Istio, Linkerd and Consul do the same job natively: the sidecar or node proxy holds the cert, does mTLS on the app's behalf, and authorisation policies match on the SPIFFE identity. So no app code handles certificates, and policies read as service names instead of IP addresses.</p>
+</div></details>
+<details class="q"><summary>4. What are the limitations of a WAF?</summary><div class="a">
+  <p>It does not understand business logic, so it will not stop IDOR or broken authorisation. It can produce false positives that block real users (a SQLi rule matching a supplier name), and it can be bypassed with encoding tricks or by attacks that look like valid traffic.</p>
+  <p>Mitigate by running rules in count mode before blocking, using scoped exclusions, monitoring blocks by path, and treating the WAF as one layer. It complements secure code and does not replace it. It is excellent for virtual patching, rate limits and bot control.</p>
+</div></details>
+<details class="q"><summary>5. Compare volumetric and application-layer DDoS attacks and their defences.</summary><div class="a">
+  <p>Volumetric (L3/L4) attacks saturate bandwidth with UDP floods or reflection and amplification (DNS, NTP, memcached). Defence is raw capacity and scrubbing: an anycast edge network that spreads and filters traffic before it reaches you.</p>
+  <p>Application-layer (L7) attacks send legitimate-looking requests at expensive endpoints such as search or login, so they are harder to separate from users. Defence is bot management and challenges, rate limits, caching, cheaper endpoints, load shedding and capped autoscaling. In both cases keep the origin private and have a provider response runbook.</p>
+</div></details>
+<details class="q"><summary>6. How do you prevent attackers from bypassing your CDN to hit the origin?</summary><div class="a">
+  <p>Make the origin unreachable except through the CDN: firewall it to the CDN's IP ranges, use authenticated origin pulls (mTLS or a shared header secret from the CDN), or use a private origin via the cloud provider's native integration. Keep the origin IP out of DNS history and email headers, rotate it if it leaked, and scan for exposed origins periodically.</p>
+</div></details>
+<details class="q"><summary>7. How would you manage certificate rotation for hundreds of services?</summary><div class="a">
+  <p>Do not do it by hand. Use an internal CA with automation: cert-manager, SPIRE or a mesh issuing short-lived certificates (hours to days) that renew well before expiry, plus ACME or cloud managers for public certificates. Short lifetimes make revocation lists mostly unnecessary.</p>
+  <p>Also: inventory every cert and CA with expiry alerts, plan CA rotation with overlapping trust bundles, test renewals with drills, and monitor the failure case (renewal jobs failing) not just expiry dates.</p>
+</div></details>
+<details class="q"><summary>8. Why should you never disable TLS verification, and what should you do instead when a partner's certificate is broken?</summary><div class="a">
+  <p>Disabling verification keeps encryption but removes authentication, so anyone who can intercept traffic can impersonate the partner and read or alter what you send. "Temporary" workarounds tend to stay forever.</p>
+  <p>Instead: ask the partner to fix or renew the certificate, pin their CA in a trust store if their chain is private, and set a monitoring alert for their certificate expiry. Add lint/SAST rules that ban verification bypass and tests that fail on invalid certificates.</p>
+</div></details>
+</section>
+
+
+<div class="part-label">Chapter 49 · Secrets, Encryption and KMS</div>
+<section id="secrets-kms" data-toc="Secrets, encryption, KMS"><h2>Secrets, Encryption and KMS</h2>
+
+<h3>The idea</h3>
+<p>Secrets are the keys to your kingdom: database passwords, API keys, signing keys, TLS private keys, OAuth client secrets, webhook secrets. They must never live in source code, container images or chat. They belong in a <strong>secrets manager</strong>, delivered to workloads at runtime with least privilege, and rotated automatically.</p>
+<p>Encryption protects data <em>in transit</em> (TLS) and <em>at rest</em> (disks, databases, backups, object storage). A <strong>KMS</strong> (Key Management Service) holds the master keys, often inside hardware security modules (HSMs). It performs cryptographic operations without ever letting the key leave, so you control and audit who can decrypt what.</p>
+<p>The technique that makes this scale is <strong>envelope encryption</strong>. Even better than managing secrets well is removing them with <strong>workload identity</strong>.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A bank does not hand every teller a vault key. The master key sits in a guarded room (KMS/HSM). Each safe-deposit box has its own small key (a data key), and those small keys are kept in a box only the master key opens (envelope encryption). Every use of the master key is written in a log (audit). Keys are changed on a schedule (rotation). Staff prove who they are with a badge, not a password they carry (workload identity).</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant S as Service (workload identity)
+  participant SM as Secrets manager
+  participant K as KMS (HSM-backed)
+  participant D as Database
+  S->>SM: get secret db/orders (IAM role)
+  SM->>K: decrypt stored secret
+  K-->>SM: plaintext (audit logged)
+  SM-->>S: short-lived or rotating credentials
+  S->>D: connect with TLS
+  S->>K: GenerateDataKey(tenant key)
+  K-->>S: plaintext DEK + encrypted DEK
+  S->>D: store ciphertext + encrypted DEK
+</pre>
+
+<h3>Where secrets leak</h3>
+<ul>
+  <li>Committed to Git. Deleting the file later does not help, because history keeps it, even in a private repo.</li>
+  <li>Baked into container images or front-end bundles.</li>
+  <li>Printed in logs, error messages, CI output and crash dumps.</li>
+  <li>Pasted into chat, email or tickets.</li>
+  <li>Plain environment variables. Acceptable as a delivery mechanism from a secrets manager in many setups, but easy to leak via debug endpoints, child processes and <code>/proc</code>.</li>
+  <li>Long-lived cloud access keys on laptops.</li>
+</ul>
+<p>Public leaks are common: yearly reports count millions, and bots scan public repos for cloud keys within minutes.</p>
+
+<div class="quiz" data-id="sec-1">
+  <p class="qq">A developer commits an API key by mistake, notices, and pushes a commit deleting the file. What is the right response?</p>
+  <ol>
+    <li>Nothing more: the key is gone from the current code</li>
+    <li data-correct>Treat the key as compromised: revoke and rotate it, then clean up</li>
+    <li>Make the repository private</li>
+  </ol>
+  <div class="why"><p>Git history keeps the old commit, and clones, forks and scanners may already have it. Only revoking makes the key useless. Making the repo private does not undo exposure that already happened.</p></div>
+</div>
+
+<h3>Secrets management principles</h3>
+<ol>
+  <li><strong>Centralise</strong> in a secrets manager: Vault, AWS Secrets Manager or SSM Parameter Store, Google Secret Manager, Azure Key Vault, Doppler, Infisical, 1Password Secrets Automation.</li>
+  <li><strong>Authenticate workloads with identity, not secrets</strong>: IAM roles (IRSA, EKS Pod Identity), GCP Workload Identity, Azure Managed Identity, Kubernetes service account tokens, SPIFFE. This avoids the <em>secret zero</em> problem: what secret do you use to fetch secrets?</li>
+  <li><strong>Least privilege</strong>: each service reads only its own secrets.</li>
+  <li><strong>Short-lived and dynamic secrets</strong>: Vault's database engine creates per-service DB users with TTLs; RDS IAM auth and Cloud SQL IAM auth issue short-lived tokens.</li>
+  <li><strong>Automatic rotation</strong> for static secrets, with overlap windows so running services do not break.</li>
+  <li><strong>Audit</strong> every access.</li>
+  <li><strong>Scan and block</strong>: pre-commit hooks and push protection (Gitleaks, TruffleHog, GitHub secret scanning); scan images and logs.</li>
+  <li><strong>Revoke fast</strong>: keep a runbook for leaked secrets.</li>
+</ol>
+
+<div class="quiz" data-id="sec-2">
+  <p class="qq">What does "secret zero" refer to?</p>
+  <ol>
+    <li>A secret with a value of zero bytes</li>
+    <li>The first secret that was ever rotated</li>
+    <li data-correct>The initial credential a workload needs to authenticate to the secrets manager in the first place</li>
+  </ol>
+  <div class="why"><p>If you store a token in the app to fetch other secrets, you have just moved the problem. Workload identity (a role or service account the platform vouches for) removes that bootstrap secret.</p></div>
+</div>
+
+<h3>Delivering secrets to applications</h3>
+<div class="tbl"><table><thead><tr><th>Method</th><th>How</th><th>Pros</th><th>Cons</th></tr></thead><tbody>
+<tr><td>SDK call at startup/runtime</td><td>App calls the secrets manager API with its identity</td><td>Fresh values, supports rotation</td><td>Code dependency; handle caching and outages</td></tr>
+<tr><td>Sidecar/agent rendering files</td><td>Vault Agent or Secrets Store CSI Driver mounts secrets as files</td><td>No code change; rotation via file reload</td><td>Extra component; apps must reload</td></tr>
+<tr><td>Kubernetes Secrets synced from a manager</td><td>External Secrets Operator syncs into K8s Secrets</td><td>Native consumption (env/volume)</td><td>K8s Secrets are base64, not encrypted by default: enable etcd encryption (ideally a KMS provider) and RBAC</td></tr>
+<tr><td>Env vars injected at deploy</td><td>CI/CD or platform injects</td><td>Simple</td><td>Rotation needs restart; leak risk via env dumps</td></tr>
+<tr><td>Encrypted in Git (SOPS, Sealed Secrets)</td><td>Ciphertext committed, decrypted in cluster/CI with KMS keys</td><td>GitOps-friendly</td><td>Key management for decryption; rotation workflow</td></tr>
+</tbody></table></div>
+
+<h3>Encryption at rest: the layers</h3>
+<ul>
+  <li><strong>Disk/volume</strong> (EBS, Persistent Disk, Managed Disks, LUKS): protects against stolen disks; transparent to apps.</li>
+  <li><strong>Database/storage service</strong> (RDS, Cloud SQL, S3 SSE, GCS): usually on by default with provider keys. Use customer-managed keys (CMKs) for control, separation of duties and crypto-shredding.</li>
+  <li><strong>TDE</strong> (Transparent Data Encryption) in SQL Server, Oracle and some PostgreSQL/MySQL distributions.</li>
+  <li><strong>Application/field-level</strong>: encrypt sensitive fields (bank accounts, national IDs, health data) before storing. Protects against DB admins, leaked backups and SQL injection reading columns. Cost: you cannot easily query, sort or index encrypted fields. Use deterministic encryption or <em>blind indexes</em> for equality lookups, carefully, and you own key management.</li>
+  <li><strong>Client-side (end-to-end)</strong>: only the client holds the keys.</li>
+</ul>
+
+<div class="quiz" data-id="sec-3">
+  <p class="qq">An attacker uses SQL injection to read the <code>suppliers</code> table. Which protection still keeps bank account numbers unreadable?</p>
+  <ol>
+    <li>Disk encryption on the database volume</li>
+    <li data-correct>Application-level (field) encryption with keys the database never sees</li>
+    <li>Encrypted database backups</li>
+  </ol>
+  <div class="why"><p>Disk and storage-service encryption is transparent: the running database decrypts for any valid query, including an injected one. Only encryption done before the data reaches the database, with keys it cannot use, protects the column.</p></div>
+</div>
+
+<h3>Envelope encryption</h3>
+<p>Encrypting large data directly with a KMS key is impractical: KMS calls are rate-limited, have payload size limits and add latency. So:</p>
+<ol>
+  <li>Ask KMS for a <strong>data encryption key (DEK)</strong> under a <strong>key encryption key (KEK/CMK)</strong>. KMS returns the DEK in plaintext and encrypted.</li>
+  <li>Encrypt the data locally with the plaintext DEK (AES-256-GCM).</li>
+  <li>Store the encrypted DEK next to the ciphertext, and erase the plaintext DEK from memory.</li>
+  <li>To decrypt: send the encrypted DEK to KMS, get the plaintext DEK back (if authorised), and decrypt locally.</li>
+</ol>
+<p>Benefits: KMS handles only small keys; master keys never leave the HSM; data access is governed by KMS policy and audited; rotating the KEK does not force re-encrypting all data (KMS keeps old versions; re-wrap DEKs lazily); and <strong>crypto-shredding</strong>: delete the key and everything encrypted under it is unreadable, which helps tenant offboarding and some deletion requirements.</p>
+<p>Caching DEKs (for example AWS Encryption SDK data key caching) cuts KMS calls but lengthens key exposure. Cap the age and message count.</p>
+
+<div class="order" data-id="sec-env-order" data-title="Envelope encryption flow">
+  <p>Put the steps of encrypting a record with envelope encryption in order.</p>
+  <ol><li>Ask KMS to generate a data key under the master key</li><li>Receive the plaintext DEK and the encrypted DEK</li><li>Encrypt the data locally with the plaintext DEK</li><li>Erase the plaintext DEK from memory</li><li>Store the ciphertext together with the encrypted DEK</li></ol>
+  <div class="why"><p>The plaintext key exists only briefly in memory. What persists is ciphertext plus a DEK that only KMS can unwrap, so access is controlled and audited at KMS, not at the database.</p></div>
+</div>
+
+<h3>Choosing algorithms (and not inventing them)</h3>
+<ul>
+  <li><strong>Symmetric:</strong> AES-256-GCM or ChaCha20-Poly1305 (authenticated: confidentiality plus integrity). Never ECB. Never reuse a nonce with the same key in GCM.</li>
+  <li><strong>Signatures:</strong> Ed25519, ECDSA P-256, RSA-PSS (at least 2048-bit, commonly 3072+).</li>
+  <li><strong>Key exchange:</strong> ECDHE (X25519) in TLS.</li>
+  <li><strong>Hashing:</strong> SHA-256/SHA-3 for integrity; HMAC-SHA256 for message authentication; Argon2id, scrypt or bcrypt for passwords.</li>
+  <li><strong>Randomness:</strong> the OS CSPRNG (<code>crypto.randomBytes</code>, <code>secrets</code>, <code>crypto/rand</code>, <code>SecureRandom</code>).</li>
+  <li><strong>Libraries:</strong> libsodium/NaCl, Google Tink, AWS Encryption SDK, language standard libraries. Do not compose primitives yourself.</li>
+  <li><strong>Post-quantum:</strong> NIST published its first standards in August 2024 (FIPS 203 ML-KEM, 204 ML-DSA, 205 SLH-DSA), and hybrid post-quantum key exchange is rolling out in TLS. Track provider roadmaps and prioritise <em>crypto-agility</em>: being able to swap algorithms.</li>
+</ul>
+
+<h3>Key management lifecycle</h3>
+<p>Generate, store (HSM/KMS), distribute (never in plaintext outside secure channels), use (least privilege), rotate (yearly for KEKs is common; KMS can automate it), revoke or disable, then destroy (with a waiting period to prevent accidents). Document key ownership and separation of duties: people who manage keys are not the people who access data.</p>
+
+<div class="quiz" data-id="sec-4">
+  <p class="qq">Why does envelope encryption call KMS to protect small keys instead of encrypting the bulk data in KMS?</p>
+  <ol>
+    <li>KMS cannot perform AES</li>
+    <li data-correct>KMS has payload limits, rate limits and latency, so bulk data is encrypted locally and only the small DEK goes through KMS</li>
+    <li>Local encryption is more secure than HSM encryption</li>
+  </ol>
+  <div class="why"><p>KMS does perform encryption, but sending every payload through it would throttle you and add latency. The local DEK approach keeps the master key protected while data processing stays fast.</p></div>
+</div>
+
+<div class="widget" data-widget="latency" data-title="Why KMS calls per request hurt"><p>Compare a local memory or CPU operation with a network round trip. A KMS decrypt per request adds a network call to every request, which is why DEK caching and per-batch decryption exist.</p></div>
+
+<h3>Worked example: field-level encryption of supplier bank details</h3>
+<p><em>Illustrative.</em> Requirement: supplier bank account numbers are encrypted at the application level with per-tenant keys; only the payments service can decrypt; access is audited; an offboarded tenant's data becomes unreadable.</p>
+<details class="try"><summary>Try it yourself first: sketch the design, then reveal</summary>
+<ul>
+  <li>One KMS key per tenant (or per tier; watch KMS key quotas and cost). An alternative is one KEK with a per-tenant encryption context.</li>
+  <li>Key policy: only the payments service IAM role may call <code>kms:Decrypt</code>, and the call must carry the encryption context <code>{tenant_id, purpose: "bank-account"}</code>. This binds ciphertext to its tenant, so ciphertexts cannot be swapped between tenants.</li>
+  <li>Store <code>ciphertext</code>, <code>encrypted_dek</code>, <code>key_id</code>, <code>alg</code>, and a <strong>blind index</strong> (an HMAC of the normalised account number using a separate secret) for duplicate detection.</li>
+  <li>Offboarding: schedule key deletion (after the waiting period the data is crypto-shredded).</li>
+</ul>
+<p>Python with AWS KMS and the <code>cryptography</code> library:</p>
+<pre><code>import base64, hmac, hashlib, os, boto3
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+kms = boto3.client("kms")
+
+def encrypt_bank_account(tenant_id, account_no, key_id):
+    ctx = {"tenant_id": tenant_id, "purpose": "bank-account"}
+    dk = kms.generate_data_key(KeyId=key_id, KeySpec="AES_256", EncryptionContext=ctx)
+    nonce = os.urandom(12)
+    aad = f"{tenant_id}:bank-account".encode()
+    ct = AESGCM(dk["Plaintext"]).encrypt(nonce, account_no.encode(), aad)
+    del dk["Plaintext"]                      # don't keep the plaintext key around
+    return {"ciphertext": base64.b64encode(nonce + ct).decode(),
+            "encrypted_dek": base64.b64encode(dk["CiphertextBlob"]).decode(),
+            "key_id": key_id, "alg": "AES-256-GCM",
+            "blind_index": hmac.new(BLIND_INDEX_KEY, account_no.replace(" ", "").encode(),
+                                    hashlib.sha256).hexdigest()}
+
+def decrypt_bank_account(tenant_id, rec):
+    ctx = {"tenant_id": tenant_id, "purpose": "bank-account"}
+    dek = kms.decrypt(CiphertextBlob=base64.b64decode(rec["encrypted_dek"]),
+                      EncryptionContext=ctx)["Plaintext"]
+    raw = base64.b64decode(rec["ciphertext"])
+    return AESGCM(dek).decrypt(raw[:12], raw[12:], f"{tenant_id}:bank-account".encode()).decode()</code></pre>
+<p>Node.js with the AWS Encryption SDK, which wraps the same envelope pattern:</p>
+<pre><code>import { KmsKeyringNode, buildClient, CommitmentPolicy } from "@aws-crypto/client-node";
+const { encrypt, decrypt } = buildClient(CommitmentPolicy.REQUIRE_ENCRYPT_REQUIRE_DECRYPT);
+const keyring = new KmsKeyringNode({ generatorKeyId: process.env.TENANT_KEY_ARN });
+
+const { result } = await encrypt(keyring, Buffer.from(accountNo), {
+  encryptionContext: { tenant_id: tenantId, purpose: "bank-account" } });
+const { plaintext, messageHeader } = await decrypt(keyring, result);
+if (messageHeader.encryptionContext.tenant_id !== tenantId) throw new Error("context mismatch");</code></pre>
+<p>Fetching a secret with workload identity (Go, GCP Secret Manager). No key file exists, because the pod's identity is used:</p>
+<pre><code>client, _ := secretmanager.NewClient(ctx)
+resp, err := client.AccessSecretVersion(ctx, &amp;secretmanagerpb.AccessSecretVersionRequest{
+    Name: "projects/acme-prod/secrets/orders-db-password/versions/latest"})
+if err != nil { log.Fatal(err) }
+dbPassword := string(resp.Payload.Data)</code></pre>
+<p>Vault dynamic database credentials (a unique short-lived DB user per read):</p>
+<pre><code>vault write database/roles/orders-app db_name=orders \
+  creation_statements="CREATE ROLE \"{{name}}\" WITH LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}'; GRANT orders_rw TO \"{{name}}\";" \
+  default_ttl=1h max_ttl=24h
+vault read database/creds/orders-app      # unique username/password valid for 1 hour</code></pre>
+<p>External Secrets Operator syncing from a cloud manager into Kubernetes:</p>
+<pre><code>apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata: { name: orders-db, namespace: prod }
+spec:
+  refreshInterval: 1h
+  secretStoreRef: { name: aws-secrets, kind: ClusterSecretStore }
+  target: { name: orders-db }
+  data:
+  - secretKey: password
+    remoteRef: { key: prod/orders/db, property: password }</code></pre>
+<p>Pre-commit secret scanning:</p>
+<pre><code># .pre-commit-config.yaml
+repos:
+- repo: https://github.com/gitleaks/gitleaks
+  rev: v8.21.2
+  hooks: [{ id: gitleaks }]</code></pre>
+</details>
+
+<div class="quiz" data-id="sec-5">
+  <p class="qq">What does binding ciphertext with an encryption context (AAD) protect against?</p>
+  <ol>
+    <li>Brute-forcing the AES key</li>
+    <li data-correct>Copying one tenant's valid ciphertext into another tenant's record and having it decrypt</li>
+    <li>Loss of the KMS key</li>
+  </ol>
+  <div class="why"><p>The context is authenticated, not secret. Decryption fails unless the same context is supplied, so ciphertext cannot be moved to a different tenant or purpose. It also appears in audit logs, which helps investigation.</p></div>
+</div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>HashiCorp Vault (OSS/Enterprise/HCP)</td><td>Dynamic secrets, PKI, transit encryption-as-a-service, many auth methods</td><td>Serious to operate (HA, unsealing, upgrades); recent versions are BSL licensed (OpenBao is an open-source fork)</td><td>Multi-cloud, dynamic secrets, PKI</td></tr>
+<tr><td>AWS Secrets Manager / SSM Parameter Store + KMS</td><td>Managed, rotation Lambdas, IAM integration</td><td>AWS-only; per-secret cost (Secrets Manager)</td><td>On AWS</td></tr>
+<tr><td>Google Secret Manager + Cloud KMS</td><td>Managed, IAM, versions, CMEK</td><td>GCP-only</td><td>On GCP</td></tr>
+<tr><td>Azure Key Vault (+ Managed HSM)</td><td>Secrets, keys, certificates together</td><td>Azure-only; throttling limits</td><td>On Azure</td></tr>
+<tr><td>Doppler / Infisical / 1Password Secrets Automation</td><td>Developer-friendly, multi-environment sync</td><td>Another vendor in the trust chain</td><td>Small and medium teams, many environments</td></tr>
+<tr><td>SOPS / Sealed Secrets</td><td>Encrypted secrets in Git for GitOps</td><td>Rotation and key distribution workflows</td><td>GitOps with Argo CD or Flux</td></tr>
+<tr><td>External Secrets Operator / Secrets Store CSI Driver</td><td>Bridge managers to Kubernetes</td><td>Kubernetes-specific</td><td>Kubernetes workloads</td></tr>
+<tr><td>Cloud KMS / HSMs (AWS KMS and CloudHSM, Cloud KMS/HSM, Azure Managed HSM)</td><td>Keys never leave the hardware boundary; audit</td><td>Quotas, latency, per-key and per-operation cost</td><td>Envelope encryption, signing</td></tr>
+<tr><td>Tink, libsodium, AWS Encryption SDK</td><td>Safe high-level crypto APIs</td><td>Learning their abstractions</td><td>Application-level encryption</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="sc-leaked-key" data-title="Cloud keys in a public repo">
+  <div class="step" data-step="start">
+    <p>Monday 09:10. The cloud bill alarm fires: GPU instances are running in three regions nobody uses. The provider emails that an access key was found in a public GitHub fork. The key belongs to a developer's long-lived IAM user and was in a committed <code>.env</code>. What do you do first?</p>
+    <button data-go="delete">Delete the file from the repo and force-push</button>
+    <button data-go="revoke">Deactivate the key now, then contain and investigate</button>
+    <button data-go="email">Email the developer to ask what happened before touching anything</button>
+  </div>
+  <div class="step" data-step="delete" data-end="bad"><p>The key is still valid, and forks, caches and scanners already have it. The miners keep running and the bill keeps growing while you tidy history. Revocation must come first; history cleanup is secondary.</p></div>
+  <div class="step" data-step="email" data-end="meh"><p>You will need the developer's input, but waiting on a reply while a live key is being used burns money and exposes data. Revoke first (it takes seconds), then talk.</p></div>
+  <div class="step" data-step="revoke">
+    <p>The key is deactivated and new launches stop. Now what?</p>
+    <button data-go="audit">Terminate rogue resources, read the audit log (CloudTrail) for everything the key did, check for new users, roles or keys it created</button>
+    <button data-go="rotate-only">Issue the developer a new long-lived key and close the ticket</button>
+  </div>
+  <div class="step" data-step="audit">
+    <p>The log shows the attacker also created an IAM user and read two S3 buckets. You remove the persistence and note the data exposure. What is the lasting fix?</p>
+    <button data-go="durable">SSO with short-lived credentials for humans, workload identity for services, push protection, region-restriction policies and billing anomaly alerts</button>
+    <button data-go="training">Remind everyone not to commit secrets</button>
+  </div>
+  <div class="step" data-step="durable" data-end="good"><p>Correct. Containment came first, scope was established from audit logs (including persistence the attacker added), and the structural fix removes long-lived keys entirely and adds guardrails that catch the next mistake automatically.</p></div>
+  <div class="step" data-step="training" data-end="meh"><p>Reminders do not scale; people will slip again. Automated controls (no long-lived keys, push protection, org policies) make the mistake harmless or impossible.</p></div>
+  <div class="step" data-step="rotate-only" data-end="bad"><p>You skipped the audit. Any IAM users, roles, keys or exfiltrated data the attacker created are still there, and a fresh long-lived key repeats the root cause.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Auth errors for 30 minutes after automatic password rotation</td><td>Services cached the old password at startup; rotation invalidated it at once</td><td>Restart services</td><td>Dual-credential rotation (two users or overlapping validity), re-read secrets on auth failure, or dynamic secrets with leases</td></tr>
+<tr><td>KMS throttling errors and latency spikes at peak</td><td>A KMS decrypt on every request</td><td>Request a quota increase; add caching</td><td>Bounded data key caching, decrypt once per session or batch, design to avoid per-request KMS round trips</td></tr>
+<tr><td>Full payment API keys visible in request logs</td><td>HTTP client debug logging on in production, printing headers</td><td>Purge or restrict logs; rotate keys</td><td>Redaction filters for known secret fields and headers, secret scanning on log pipelines, debug logging off by default</td></tr>
+<tr><td>Backups cannot be restored after a KMS key was deleted</td><td>Key scheduled for deletion with no inventory of what it protects; no approval step</td><td>None: destroyed keys mean unrecoverable data (accidental crypto-shredding)</td><td>Disable before delete, long waiting periods, alerts on scheduled deletion, owner and data tags on keys, separation of duties</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="sec-6">
+  <p class="qq">You schedule a password rotation. Which design avoids an outage for services holding the old password?</p>
+  <ol>
+    <li>Rotate at 3 a.m. when traffic is low</li>
+    <li data-correct>Keep the old and new credentials valid at the same time for an overlap window, and have apps re-read on auth failure</li>
+    <li>Restart every service immediately after rotating</li>
+  </ol>
+  <div class="why"><p>Timing only shrinks the blast radius; restarts still cause a gap. Overlapping validity means every service continues to work while it picks up the new value, and dynamic secrets with leases avoid the problem entirely.</p></div>
+</div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+  <li>The best secret is no secret: prefer workload identity and short-lived credentials over static keys.</li>
+  <li>Centralise, apply least privilege, audit and rotate, and design rotation so it never disrupts.</li>
+  <li>Use envelope encryption with KMS for application-level encryption, bind ciphertext with encryption context, and plan key lifecycle and quotas.</li>
+  <li>Classify data to decide what needs field-level encryption versus platform encryption at rest.</li>
+  <li>Use high-level crypto libraries and keep crypto-agility in mind.</li>
+  <li>Rehearse leaked-secret response so revocation takes minutes, not days.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Secret zero</div><div>The first credential needed to reach the secrets manager. Workload identity removes it because the platform vouches for the workload.</div></div>
+  <div class="fc"><div>Envelope encryption</div><div>KMS protects small data keys (DEKs under a KEK); data is encrypted locally and stored with its encrypted DEK.</div></div>
+  <div class="fc"><div>Crypto-shredding</div><div>Destroying the key so all data encrypted under it becomes unreadable. Useful for tenant offboarding, dangerous by accident.</div></div>
+  <div class="fc"><div>Encryption context</div><div>Authenticated, non-secret metadata (tenant, purpose) bound to ciphertext. Wrong context means decryption fails, and it shows in audit logs.</div></div>
+  <div class="fc"><div>Safe rotation</div><div>Overlapping validity, re-read on auth failure, or dynamic secrets with leases, so running services never break.</div></div>
+  <div class="fc"><div>Field-level encryption</div><div>Encrypt sensitive columns in the app so DB admins, leaked backups and SQL injection see only ciphertext. Costs queryability.</div></div>
+  <div class="fc"><div>Crypto-agility</div><div>Ability to swap algorithms (for example toward post-quantum) without redesigning the system.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>1. Where do secrets commonly leak, and how do you prevent each?</summary><div class="a">
+  <p>Common leaks: Git history (even private repos), container images and front-end bundles, logs and CI output, chat and tickets, plain environment variables, and long-lived keys on laptops.</p>
+  <p>Prevention: a central secrets manager with runtime delivery; pre-commit and push-protection scanning (Gitleaks, TruffleHog, GitHub secret scanning); image and log scanning; redaction in logging; SSO with short-lived credentials for humans and workload identity for services. Back it up with a fast revocation runbook, since some leaks will still happen.</p>
+</div></details>
+<details class="q"><summary>2. What is the "secret zero" problem and how does workload identity solve it?</summary><div class="a">
+  <p>To fetch secrets you must authenticate, which seems to require a secret. If you bake a token into the app or image, you have just relocated the leak risk.</p>
+  <p>Workload identity (IAM roles for service accounts, GCP Workload Identity, Azure Managed Identity, SPIFFE) lets the platform attest who the workload is and issue short-lived credentials, so no bootstrap secret is stored anywhere.</p>
+</div></details>
+<details class="q"><summary>3. Explain envelope encryption and why it is used with KMS.</summary><div class="a">
+  <p>KMS generates a data encryption key under a master key (KEK) and returns it both in plaintext and encrypted. The app encrypts data locally with AES-256-GCM, discards the plaintext key and stores the encrypted DEK with the ciphertext. To decrypt, KMS unwraps the DEK if the caller is authorised.</p>
+  <p>It is used because KMS has size, rate and latency limits, and because it keeps master keys inside the HSM while giving centralised access control and audit. It also makes KEK rotation cheap and enables crypto-shredding.</p>
+</div></details>
+<details class="q"><summary>4. How would you rotate a database password without downtime?</summary><div class="a">
+  <p>Use an overlap. Either alternate between two users (create B, switch apps to B, then rotate A) or keep old and new passwords valid for a window. Apps should re-read the secret from the manager when authentication fails and not cache it forever.</p>
+  <p>Better: dynamic secrets (Vault database engine, IAM database auth) where each service gets short-lived credentials with leases, so rotation is continuous and nothing long-lived exists. Test rotation in staging and alert on auth failures after rotation.</p>
+</div></details>
+<details class="q"><summary>5. When would you use field-level encryption rather than relying on database encryption at rest?</summary><div class="a">
+  <p>When the threat includes anyone or anything that can query the database: DBAs, SQL injection, leaked backups or replicas, or when different tenants need separate keys and access controls. Storage-level encryption only protects stolen disks.</p>
+  <p>Use it for the most sensitive fields (bank accounts, national IDs, health data). Accept the trade-offs: no easy sorting, indexing or searching (use blind indexes for equality), and the app owns key handling. Classify data so you apply it only where justified.</p>
+</div></details>
+<details class="q"><summary>6. What is encryption context (additional authenticated data) and why is it useful?</summary><div class="a">
+  <p>It is non-secret key-value metadata (such as tenant ID and purpose) that is cryptographically bound to the ciphertext. Decryption must supply the same context or it fails.</p>
+  <p>Benefits: ciphertext cannot be swapped between tenants or contexts, KMS policies can require specific contexts, and the context appears in audit logs, which makes investigations easier.</p>
+</div></details>
+<details class="q"><summary>7. What is crypto-shredding?</summary><div class="a">
+  <p>Making data permanently unreadable by destroying the key that encrypts it, instead of finding and deleting every copy (including backups). With per-tenant keys, deleting a tenant's key shreds all of that tenant's data.</p>
+  <p>It is useful for offboarding and some deletion obligations. The same property makes accidental key deletion catastrophic, so use disabling first, long waiting periods, alerts and ownership tags.</p>
+</div></details>
+<details class="q"><summary>8. Why shouldn't you implement your own encryption scheme?</summary><div class="a">
+  <p>Cryptography fails through subtle details: nonce reuse in GCM, ECB mode, missing authentication, bad randomness, padding oracles, key handling. Even experts rely on peer review and years of scrutiny.</p>
+  <p>Use vetted high-level libraries (Tink, libsodium, AWS Encryption SDK) with authenticated encryption defaults, the OS CSPRNG and standard algorithms, and design for crypto-agility so you can upgrade later.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 50 · Software Supply Chain Security</div>
+<section id="supply-chain" data-toc="Software supply chain"><h2>Software Supply Chain Security</h2>
+
+<h3>The idea</h3>
+<p>Most of what you ship is code you did not write: open-source packages, base images, build tools, CI actions, compilers and cloud services. The <strong>software supply chain</strong> is everything that goes into producing and delivering your software. Attackers target it because compromising one popular package or build system reaches thousands of victims at once.</p>
+<p>Defence has five parts: know what is in your software (<strong>SBOMs</strong>), keep dependencies patched and trustworthy, harden the build pipeline, <strong>sign</strong> artifacts and record <strong>provenance</strong> (how and where they were built), and <strong>verify</strong> all of it before deployment. SLSA gives a maturity ladder; Sigstore, Dependabot/Renovate, Trivy and Kyverno make it practical.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A restaurant is not safe just because its own kitchen is clean. Ingredients come from farms and distributors. Good restaurants know their suppliers, check delivery seals (signatures), keep labels and lot numbers (SBOM) to find everything hit by a recall (a CVE), store food properly (hardened build) and refuse deliveries with broken seals (admission control). One bad batch can poison many restaurants, just like one malicious package.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart LR
+  C["Commit: reviewed, signed"] --> B["CI build: pinned actions, isolated runner, OIDC"]
+  D["Dependencies and base images"] --> B
+  B --> S["Scan + SBOM"]
+  S --> G["Sign + attest provenance"]
+  G --> R["Registry"]
+  R --> A["Admission controller verifies"]
+  A --> RT["Runtime: monitor, new CVE alerts via SBOM"]
+</pre>
+
+<h3>Real attacks that shaped the field</h3>
+<p>All of these are publicly documented. Each one teaches a defence.</p>
+<div class="tbl"><table><thead><tr><th>Incident</th><th>What happened</th><th>Lesson</th></tr></thead><tbody>
+<tr><td>event-stream (2018)</td><td>A maintainer handed a popular npm package to a stranger, who added a malicious dependency aimed at a cryptocurrency wallet app</td><td>Maintainer trust is a dependency; vet and watch ownership changes</td></tr>
+<tr><td>SolarWinds (disclosed Dec 2020)</td><td>The build system of Orion was compromised and a backdoor was inserted into signed updates sent to thousands of customers</td><td>A signature proves origin, not safety; the build system itself must be hardened</td></tr>
+<tr><td>Codecov (2021)</td><td>The Bash Uploader script was modified to send customers' CI environment variables (secrets) out</td><td>Do not run unpinned scripts in CI with secrets in scope</td></tr>
+<tr><td>ua-parser-js (Oct 2021)</td><td>A hijacked maintainer account published versions with cryptominers and password stealers</td><td>Lockfiles, cooldowns before new versions, malicious-package detection</td></tr>
+<tr><td>Log4Shell (Dec 2021)</td><td>A critical vulnerability (not malice) in Log4j 2, deep in countless dependency trees</td><td>You must know what you run: SBOMs</td></tr>
+<tr><td>xz Utils (CVE-2024-3094, Mar 2024)</td><td>A long social-engineering campaign got a malicious co-maintainer in, who added an obfuscated backdoor affecting SSH on some Linux distributions. A Microsoft engineer noticed a small latency regression and caught it before most stable releases</td><td>Maintainer burnout is a security risk; defence in depth and luck both matter</td></tr>
+<tr><td>tj-actions/changed-files (Mar 2025, CVE-2025-30066)</td><td>A popular GitHub Action was compromised to dump CI secrets into build logs. Workflows using the tag were hit; those pinned to a known-good commit SHA were not</td><td>Pin actions to full SHAs</td></tr>
+</tbody></table></div>
+<p>Recurring patterns: compromised maintainer accounts, <strong>typosquatting</strong> (<code>reqeusts</code> for <code>requests</code>), <strong>dependency confusion</strong> (a public package with the same name as your internal one wins resolution, shown by Alex Birsan in 2021), malicious install scripts, compromised CI/CD, and plain vulnerable code.</p>
+
+<div class="quiz" data-id="sc-1">
+  <p class="qq">Why were workflows pinned to a commit SHA safe in the tj-actions/changed-files compromise while those using a tag were not?</p>
+  <ol>
+    <li>SHAs are encrypted</li>
+    <li data-correct>Tags are mutable pointers that an attacker with write access can move to malicious code; a commit SHA is immutable content</li>
+    <li>GitHub blocks all SHA-pinned actions from logging secrets</li>
+  </ol>
+  <div class="why"><p>A tag like <code>v4</code> can be re-pointed to a new commit, so every workflow using it silently ran the attacker's code. A full commit SHA identifies exact content, so the compromise did not reach those workflows until someone changed the pin.</p></div>
+</div>
+
+<h3>Know what you run: SBOMs</h3>
+<p>A <strong>Software Bill of Materials</strong> lists every component in an artifact: name, version, supplier, hashes and licences.</p>
+<ul>
+  <li><strong>Formats:</strong> SPDX (Linux Foundation, ISO/IEC 5962) and CycloneDX (OWASP).</li>
+  <li><strong>Generate at build time</strong> for each artifact (image, binary) with Syft, Trivy, CycloneDX plugins, <code>docker buildx --sbom</code> or the GitHub dependency graph export.</li>
+  <li><strong>Store</strong> SBOMs with the artifact (as registry attestations) and in a searchable inventory such as Dependency-Track or GUAC.</li>
+  <li><strong>Use:</strong> when a CVE drops, ask "which running services include log4j-core below 2.17.1?" and get the answer in minutes instead of weeks.</li>
+  <li><strong>VEX</strong> (Vulnerability Exploitability eXchange) says whether a known CVE actually affects your product (for example, the vulnerable function is never called), reducing noise.</li>
+</ul>
+<p>US Executive Order 14028 (May 2021) pushed SBOMs and secure development for software sold to the US government, which sped up adoption.</p>
+
+<div class="quiz" data-id="sc-2">
+  <p class="qq">A critical CVE lands in a common library. What makes "are we affected?" a ten-minute question and not a two-week one?</p>
+  <ol>
+    <li>Running a vulnerability scanner on a developer laptop</li>
+    <li>Asking each team to grep their repositories</li>
+    <li data-correct>An SBOM stored per built artifact and a searchable inventory of what is running</li>
+  </ol>
+  <div class="why"><p>Source repos do not tell you what was built and deployed (transitive dependencies, base image layers, old images still running). A per-artifact SBOM inventory can be queried across everything in production.</p></div>
+</div>
+
+<h3>Manage dependencies</h3>
+<ul>
+  <li><strong>Commit lockfiles</strong> (<code>package-lock.json</code>, <code>pnpm-lock.yaml</code>, <code>poetry.lock</code>, <code>go.sum</code>, <code>Cargo.lock</code>, Gradle/Maven lock or verification metadata) for reproducible installs with integrity hashes.</li>
+  <li><strong>Automate updates</strong> (Dependabot, Renovate) with grouping, schedules and auto-merge for low-risk patches that pass tests.</li>
+  <li><strong>Scan (SCA):</strong> <code>npm audit</code>, <code>pip-audit</code>, <code>govulncheck</code> (reachability-aware), OWASP Dependency-Check, Snyk, Trivy, Grype, OSV-Scanner (uses OSV.dev).</li>
+  <li><strong>Patch SLAs</strong> by severity and exploitability (for example critical and actively exploited: days; high: weeks). Prioritise with EPSS (exploit prediction) and CISA's Known Exploited Vulnerabilities (KEV) catalog, not CVSS alone.</li>
+  <li><strong>Vet new dependencies:</strong> maintenance activity, number of maintainers, popularity, OpenSSF Scorecard, licence, transitive count. Ask "do we really need a package for this?"</li>
+  <li><strong>Defend against confusion and typosquatting:</strong> scoped internal packages, registries configured so internal names resolve only internally, a proxy registry (Artifactory, Nexus, GitHub Packages, CodeArtifact, Artifact Registry) with allowlists.</li>
+  <li><strong>Install scripts:</strong> disable lifecycle scripts by default (<code>npm ci --ignore-scripts</code>, pnpm build-script restrictions) and allow them explicitly.</li>
+  <li><strong>Minimise:</strong> fewer dependencies, smaller base images (distroless, Alpine, Wolfi/Chainguard), no build tools in runtime images.</li>
+</ul>
+
+<div class="quiz" data-id="sc-3">
+  <p class="qq">Your internal package <code>acme-utils</code> is unscoped. A researcher publishes <code>acme-utils</code> version 99.0.0 to the public registry. Which setup stops your build pulling it?</p>
+  <ol>
+    <li>Always install the highest available version</li>
+    <li data-correct>Use a scoped name (<code>@acme/utils</code>) mapped to the internal registry, or a proxy that blocks public packages with internal names</li>
+    <li>Delete the lockfile so resolution is fresh each time</li>
+  </ol>
+  <div class="why"><p>Dependency confusion works because resolvers prefer a higher version from the public registry. Namespacing and registry rules mean the internal name can only resolve internally. Option 1 is the vulnerable behaviour; option 3 removes the integrity pins that help.</p></div>
+</div>
+
+<h3>Harden the build (CI/CD)</h3>
+<ul>
+  <li><strong>Source integrity:</strong> branch protection, required reviews (CODEOWNERS), signed commits or tags where useful, no direct pushes to main.</li>
+  <li><strong>Pin third-party actions and plugins</strong> to full commit SHAs, not tags.</li>
+  <li><strong>Least-privilege CI tokens:</strong> for GitHub Actions, set <code>permissions:</code> read-only by default and raise per job.</li>
+  <li><strong>No long-lived cloud credentials in CI:</strong> use OIDC federation (GitHub/GitLab OIDC to AWS IAM roles, GCP Workload Identity Federation or Azure federated credentials) for short-lived credentials.</li>
+  <li><strong>Isolate builds:</strong> ephemeral runners; keep untrusted fork PRs on separate runners with no secrets (misusing <code>pull_request_target</code> is a classic risk).</li>
+  <li><strong>Protect the pipeline definition:</strong> CI config changes need review; restrict who can trigger deploy workflows.</li>
+  <li><strong>Reproducible or hermetic builds</strong> where feasible (Bazel, Nix, ko, Buildpacks) so outputs can be verified.</li>
+</ul>
+
+<div class="quiz" data-id="sc-4">
+  <p class="qq">What is the main benefit of authenticating CI to your cloud with OIDC federation instead of stored access keys?</p>
+  <ol>
+    <li data-correct>There is no long-lived secret to leak; the job exchanges its signed identity token for short-lived credentials, restricted by repo and branch</li>
+    <li>It makes builds faster</li>
+    <li>It removes the need for IAM roles</li>
+  </ol>
+  <div class="why"><p>With OIDC the cloud trusts the CI provider's token and the role's trust policy limits who can assume it. Compromised logs or runners yield credentials that expire quickly, instead of a permanent key.</p></div>
+</div>
+
+<h3>Sign and attest</h3>
+<p><strong>Signing</strong> proves who produced an artifact and that it was not changed. <strong>Sigstore</strong> (a Linux Foundation / OpenSSF project) makes it practical:</p>
+<ul>
+  <li><code>cosign</code> signs container images and blobs.</li>
+  <li><strong>Keyless signing</strong> uses short-lived certificates tied to an OIDC identity (such as the CI workflow identity), issued by <strong>Fulcio</strong>, with signatures recorded in the <strong>Rekor</strong> transparency log. There is no private key to steal or rotate.</li>
+  <li>npm, PyPI and Maven Central have added Sigstore-based provenance and attestations for packages.</li>
+</ul>
+<p><strong>Provenance attestations</strong> (in-toto format) record how an artifact was built: source repo and commit, builder identity, build instructions and materials. <strong>SLSA</strong> (Supply-chain Levels for Software Artifacts) v1.0 Build track:</p>
+<div class="tbl"><table><thead><tr><th>Level</th><th>Meaning</th></tr></thead><tbody>
+<tr><td>L1</td><td>Provenance exists</td></tr>
+<tr><td>L2</td><td>Signed provenance from a hosted build platform</td></tr>
+<tr><td>L3</td><td>Hardened, isolated build platform with non-forgeable provenance</td></tr>
+</tbody></table></div>
+<p>GitHub offers artifact attestations (<code>actions/attest-build-provenance</code>) and the <code>slsa-github-generator</code>.</p>
+
+<h3>Verify before deploy, and at runtime</h3>
+<ul>
+  <li><strong>Admission control</strong> in Kubernetes (Kyverno, Sigstore policy-controller, OPA Gatekeeper, Ratify): reject images not signed by your CI identity, lacking provenance from your repo, carrying critical vulnerabilities or coming from unapproved registries.</li>
+  <li><strong>Registry policies:</strong> immutable tags, scan on push (ECR, Artifact Registry, ACR, Harbor), retention rules.</li>
+  <li><strong>Deploy by digest</strong> (<code>image@sha256:...</code>), not mutable tags.</li>
+  <li><strong>Runtime:</strong> rescan deployed SBOMs as new vulnerability data appears; use Falco, Tetragon or cloud workload protection to spot shells in containers and unexpected connections; limit blast radius with read-only filesystems, non-root users, dropped capabilities, network policies and scoped IAM.</li>
+</ul>
+
+<div class="order" data-id="sc-pipeline-order" data-title="A secured release pipeline">
+  <p>Put the stages of a secured release in order.</p>
+  <ol><li>Reviewed commit merged to a protected branch</li><li>CI builds on an ephemeral runner with pinned actions</li><li>Scan the image and generate the SBOM</li><li>Sign the image by digest and attest provenance</li><li>Admission controller verifies signature and policy at deploy</li><li>Runtime monitoring and continuous SBOM rescans</li></ol>
+  <div class="why"><p>Trust is built up in layers: source integrity, then a hardened build, then evidence (SBOM, signature, provenance) attached to the exact digest, then enforcement at the cluster door, then ongoing watching as new CVEs appear.</p></div>
+</div>
+
+<div class="quiz" data-id="sc-5">
+  <p class="qq">An admission policy verifies a cosign signature on an image. What additional check makes the policy meaningful?</p>
+  <ol>
+    <li>That the image has at least one signature from anyone</li>
+    <li data-correct>That the signature's certificate identity and issuer match your CI workflow, not just any valid signer</li>
+    <li>That the tag is <code>latest</code></li>
+  </ol>
+  <div class="why"><p>Anyone can sign an image with Sigstore. The value comes from requiring the specific identity (repo, workflow, branch) and issuer you trust. That is the keyless subject and issuer match in the Kyverno policy below.</p></div>
+</div>
+
+<h3>Worked example: securing a GitHub Actions pipeline end to end</h3>
+<p><em>Illustrative.</em> Goal: build a Node.js service image, generate an SBOM, scan, sign keylessly, attest provenance, push by digest, and let only verified images run in the production cluster.</p>
+<details class="try"><summary>Try it yourself first: list the controls you would add, then reveal the pipeline</summary>
+<pre><code># .github/workflows/release.yml
+name: release
+on: { push: { branches: [main] } }
+permissions: { contents: read }                     # least privilege by default
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions: { contents: read, packages: write, id-token: write, attestations: write }
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683   # pinned by SHA (example)
+    - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # pinned by SHA (example)
+      with: { node-version: 22 }
+    - run: npm ci --ignore-scripts                  # lockfile install, no lifecycle scripts
+    - run: npm test
+    - name: Build image
+      id: build
+      run: |
+        docker build -t ghcr.io/acme/orders:${{ github.sha }} .
+        docker push ghcr.io/acme/orders:${{ github.sha }}
+        echo "digest=$(docker inspect --format='{{index .RepoDigests 0}}' ghcr.io/acme/orders:${{ github.sha }} | cut -d@ -f2)" &gt;&gt; "$GITHUB_OUTPUT"
+    - name: SBOM + vulnerability gate
+      run: |
+        syft ghcr.io/acme/orders@${{ steps.build.outputs.digest }} -o cyclonedx-json &gt; sbom.json
+        trivy image --exit-code 1 --severity CRITICAL --ignore-unfixed ghcr.io/acme/orders@${{ steps.build.outputs.digest }}
+    - name: Sign (keyless) and attest
+      run: |
+        cosign sign --yes ghcr.io/acme/orders@${{ steps.build.outputs.digest }}
+        cosign attest --yes --type cyclonedx --predicate sbom.json ghcr.io/acme/orders@${{ steps.build.outputs.digest }}
+    - uses: actions/attest-build-provenance@v2     # pin by SHA in real pipelines
+      with: { subject-name: ghcr.io/acme/orders, subject-digest: "${{ steps.build.outputs.digest }}", push-to-registry: true }</code></pre>
+<p>The SHAs are placeholders. Use Renovate or pinact to pin and update actions by SHA.</p>
+<p>Cloud access via OIDC instead of stored keys (AWS):</p>
+<pre><code>- uses: aws-actions/configure-aws-credentials@&lt;pinned-sha&gt;
+  with:
+    role-to-assume: arn:aws:iam::123456789012:role/gha-deploy-orders   # trust policy restricts repo + branch
+    aws-region: ap-south-1</code></pre>
+<p>Kyverno policy: only signed images from our CI identity.</p>
+<pre><code>apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata: { name: verify-signed-images }
+spec:
+  validationFailureAction: Enforce
+  webhookTimeoutSeconds: 15
+  rules:
+  - name: require-cosign-keyless
+    match: { any: [{ resources: { kinds: [Pod], namespaces: [prod] } }] }
+    verifyImages:
+    - imageReferences: ["ghcr.io/acme/*"]
+      mutateDigest: true                       # pin to digest at admission
+      attestors:
+      - entries:
+        - keyless:
+            subject: "https://github.com/acme/orders/.github/workflows/release.yml@refs/heads/main"
+            issuer: "https://token.actions.githubusercontent.com"
+            rekor: { url: https://rekor.sigstore.dev }</code></pre>
+<p>Verifying manually:</p>
+<pre><code>cosign verify ghcr.io/acme/orders@sha256:... \
+  --certificate-identity "https://github.com/acme/orders/.github/workflows/release.yml@refs/heads/main" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify oci://ghcr.io/acme/orders@sha256:... --owner acme</code></pre>
+<p>Renovate: pin action digests, auto-merge low-risk updates, group SDK updates:</p>
+<pre><code>{
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "packageRules": [
+    { "matchUpdateTypes": ["patch", "pin", "digest"], "automerge": true },
+    { "matchPackagePatterns": ["^@aws-sdk/"], "groupName": "aws sdk" }
+  ],
+  "vulnerabilityAlerts": { "labels": ["security"], "schedule": ["at any time"] }
+}</code></pre>
+<p>Dependency confusion guard for npm: the internal scope always resolves internally.</p>
+<pre><code># .npmrc
+@acme:registry=https://npm.internal.acme.example/
+registry=https://registry.npmjs.org/</code></pre>
+<p>Python hash-checked installs, and Go reachability-aware scanning:</p>
+<pre><code>pip-compile --generate-hashes requirements.in -o requirements.txt
+pip install --require-hashes -r requirements.txt
+pip-audit -r requirements.txt
+
+govulncheck ./...      # reports vulnerabilities in functions your code actually calls</code></pre>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Area</th><th>Tools</th><th>Notes</th></tr></thead><tbody>
+<tr><td>SBOM generation</td><td>Syft, Trivy, CycloneDX plugins (Maven, Gradle, npm), SPDX tools, Docker BuildKit SBOM</td><td>Generate per artifact at build</td></tr>
+<tr><td>SBOM management</td><td>OWASP Dependency-Track, GUAC, Anchore, Snyk, JFrog Xray</td><td>Query "where is component X?"</td></tr>
+<tr><td>SCA / vulnerability scanning</td><td>Dependabot, Renovate, Snyk, Trivy, Grype, OSV-Scanner, govulncheck, pip-audit, npm audit, OWASP Dependency-Check</td><td>Combine with KEV/EPSS prioritisation</td></tr>
+<tr><td>Signing and provenance</td><td>Sigstore (cosign, Fulcio, Rekor), Notation (Notary v2), SLSA GitHub generator, GitHub artifact attestations, in-toto</td><td>Keyless signing ties artifacts to CI identity</td></tr>
+<tr><td>Admission control</td><td>Kyverno, Sigstore policy-controller, OPA Gatekeeper, Ratify, GKE Binary Authorization</td><td>Enforce signatures and policies</td></tr>
+<tr><td>Registries</td><td>Artifactory, Nexus, Harbor, GitHub Packages, ECR, Artifact Registry, ACR, CodeArtifact</td><td>Proxy upstreams, scan, immutable tags</td></tr>
+<tr><td>Repo health</td><td>OpenSSF Scorecard, Socket.dev (malicious package detection), deps.dev</td><td>Evaluate dependencies before adopting</td></tr>
+<tr><td>Hardened images</td><td>Distroless, Chainguard/Wolfi, Docker Hardened Images, Alpine/Debian slim</td><td>Fewer packages, fewer CVEs</td></tr>
+<tr><td>Runtime</td><td>Falco, Tetragon, cloud workload protection</td><td>Detect compromise at runtime</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="sc-action-compromise" data-title="A CI action was compromised">
+  <div class="step" data-step="start">
+    <p>A security advisory says a popular GitHub Action your release workflow uses (referenced as <code>@v3</code>) was modified to print secrets into logs. Your public build logs from the last two days contain long base64 strings. What do you do first?</p>
+    <button data-go="pin">Change the workflow to pin the action to a SHA and move on</button>
+    <button data-go="rotate">Treat every secret that workflow could access as exposed: rotate them, remove the logs, and check audit trails</button>
+    <button data-go="wait">Wait for the maintainer to publish a fixed version</button>
+  </div>
+  <div class="step" data-step="pin" data-end="meh"><p>Pinning is the right long-term fix, but the secrets already printed are still valid and public. Rotation comes first; pin as part of the structural fix.</p></div>
+  <div class="step" data-step="wait" data-end="bad"><p>Every hour the leaked tokens stay valid, anyone reading your public logs can use them. A fixed action does not undo exposure.</p></div>
+  <div class="step" data-step="rotate">
+    <p>Secrets are rotated and logs deleted. The cloud audit trail shows no misuse. What is the lasting fix?</p>
+    <button data-go="structural">Pin actions by SHA with Renovate, replace stored cloud keys with OIDC, make workflow permissions read-only by default, and subscribe to advisories for actions you use</button>
+    <button data-go="ban">Stop using third-party actions entirely</button>
+  </div>
+  <div class="step" data-step="structural" data-end="good"><p>Correct. You contained first, verified misuse, then fixed the cause: mutable tags and too many secrets reachable from CI. Fewer, short-lived secrets plus pinned actions limit the damage of the next compromise.</p></div>
+  <div class="step" data-step="ban" data-end="meh"><p>Too blunt and unlikely to hold; you would reimplement common steps badly. Pin, minimise permissions and review high-risk actions instead.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Build runners connect to an unknown domain; a dependency's new patch version has an obfuscated postinstall script</td><td>Floating version ranges and lifecycle scripts enabled</td><td>Pin to last known-good, rebuild, rotate credentials reachable from runners</td><td>Lockfiles, <code>--ignore-scripts</code> by default, malicious-package detection, a cooldown before adopting new releases (Renovate <code>minimumReleaseAge</code>), a blocking registry proxy</td></tr>
+<tr><td>"Are we affected?" takes two weeks</td><td>No SBOM inventory; ad hoc image builds</td><td>Scan all running images (registry scanners, Trivy on cluster workloads)</td><td>SBOM per artifact as an attestation plus central inventory, continuous rescans, patch SLAs</td></tr>
+<tr><td>Build pulled <code>acme-utils</code> from the public registry and ran its install script</td><td>Unscoped internal names; resolver preferred the higher public version</td><td>Remove the package, rotate secrets, rebuild</td><td>Scoped packages, registry configuration, a proxy that blocks public packages with internal names, claim your namespaces on public registries</td></tr>
+<tr><td>A locally built "hotfix" image with debug tools and an old base was deployed to production</td><td>No admission policy; cluster credentials too broad</td><td>Roll back to a signed release</td><td>Admission controller requiring CI signatures, an audited break-glass procedure, least-privilege cluster access</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="sc-6">
+  <p class="qq">You have 40 findings from a scan. Which approach to prioritising is best?</p>
+  <ol>
+    <li>Sort by CVSS score and fix from the top</li>
+    <li data-correct>Put actively exploited issues (CISA KEV, high EPSS) that are reachable in your code and internet-exposed first, then use severity</li>
+    <li>Fix the ones in the oldest libraries first</li>
+  </ol>
+  <div class="why"><p>CVSS measures theoretical severity, not likelihood. KEV and EPSS capture real-world exploitation, and reachability and exposure capture whether it matters to you. VEX statements can then close the non-affecting ones.</p></div>
+</div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+  <li>Treat dependencies and pipelines as attack surface. Most of the code you ship is not yours.</li>
+  <li>Inventory first: an SBOM for every artifact and a fast way to query them.</li>
+  <li>Harden CI/CD like production: least privilege, OIDC, pinned actions, isolated runners, reviewed pipeline changes.</li>
+  <li>Sign, attest and verify: keyless signing, provenance and admission control close the loop.</li>
+  <li>Prioritise patching by exploitability, automate updates and keep images minimal.</li>
+  <li>Evaluate new dependencies like hiring: track record, maintainers, necessity.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>SBOM</div><div>A machine-readable list of every component in an artifact (SPDX or CycloneDX). Lets you answer "are we affected?" in minutes.</div></div>
+  <div class="fc"><div>Dependency confusion</div><div>A public package with your internal package's name and a higher version wins resolution. Prevent with scopes and registry rules.</div></div>
+  <div class="fc"><div>Pin by SHA</div><div>Reference actions and images by immutable commit or digest, because tags can be moved.</div></div>
+  <div class="fc"><div>Keyless signing</div><div>Cosign signs with a short-lived cert tied to the CI's OIDC identity (Fulcio), logged in Rekor. No long-lived key to steal.</div></div>
+  <div class="fc"><div>SLSA build levels</div><div>L1 provenance exists; L2 signed provenance from a hosted platform; L3 hardened, isolated build with non-forgeable provenance.</div></div>
+  <div class="fc"><div>Admission control</div><div>A cluster gate (Kyverno, Gatekeeper, policy-controller) that rejects images not signed by your CI identity or breaking policy.</div></div>
+  <div class="fc"><div>KEV and EPSS</div><div>Real-world exploitation signals used to prioritise patching above raw CVSS.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>1. What is a software supply chain attack? Give two real examples and what they teach.</summary><div class="a">
+  <p>It targets the things you depend on and the way software is built or delivered (packages, maintainers, registries, CI, updates) so one compromise reaches many victims.</p>
+  <p>Examples: SolarWinds (2020), where a compromised build system put a backdoor into signed updates, teaches that signatures prove origin, not safety, so the build must be hardened. tj-actions/changed-files (2025), where a mutable-tag action dumped CI secrets, teaches pinning to SHAs and minimising secrets in CI. xz Utils (2024) teaches that maintainer trust is an attack surface.</p>
+</div></details>
+<details class="q"><summary>2. What's an SBOM and how does it help during a critical CVE response?</summary><div class="a">
+  <p>A Software Bill of Materials is an inventory of components, versions, suppliers, hashes and licences in an artifact, in SPDX or CycloneDX form. Generate it per artifact at build, store it as an attestation and index it centrally (Dependency-Track, GUAC).</p>
+  <p>When a CVE such as Log4Shell appears, you query the inventory for the affected component and version, find which running services include it, and start patching in minutes. VEX statements then mark where it is not exploitable to cut noise.</p>
+</div></details>
+<details class="q"><summary>3. Why pin CI actions to commit SHAs instead of tags?</summary><div class="a">
+  <p>Tags are mutable: whoever controls the action's repo (or compromises it) can move a tag to malicious code, and every workflow using it runs that code with your secrets. A full commit SHA is immutable content.</p>
+  <p>Pair it with Renovate or pinact to keep SHAs updated, least-privilege <code>permissions:</code>, and OIDC instead of stored cloud keys, so even a bad action has little to steal.</p>
+</div></details>
+<details class="q"><summary>4. Explain keyless signing with Sigstore.</summary><div class="a">
+  <p>Instead of a long-lived private key, the CI job presents its OIDC identity token to Fulcio, which issues a short-lived certificate binding a key pair to that identity (for example the workflow path and branch). Cosign signs the image digest, and the signature and certificate are recorded in the Rekor transparency log.</p>
+  <p>Verifiers check the signature plus the identity and issuer match their expected CI workflow, and that the log entry exists. No key storage or rotation, and signatures are tied to who built the artifact.</p>
+</div></details>
+<details class="q"><summary>5. What is SLSA, and what do its build levels mean?</summary><div class="a">
+  <p>SLSA (Supply-chain Levels for Software Artifacts) is a framework of increasing guarantees about how an artifact was built. In the v1.0 Build track: L1 provenance exists; L2 provenance is signed and produced by a hosted build platform; L3 the build platform is hardened and isolated so provenance cannot be forged by the build's own steps.</p>
+  <p>Provenance (in-toto attestations) records source repo and commit, builder identity and build instructions, so consumers can verify that an artifact came from where it claims.</p>
+</div></details>
+<details class="q"><summary>6. How do you prevent dependency confusion attacks?</summary><div class="a">
+  <p>Use scoped or namespaced internal packages (<code>@acme/...</code>) and configure the package manager so that scope resolves only from the internal registry. Put an internal proxy in front that blocks public packages with internal names, and claim your namespaces on public registries.</p>
+  <p>Add lockfiles with integrity hashes, hash-checked installs (<code>pip --require-hashes</code>), and disable install scripts by default so a slip does less damage.</p>
+</div></details>
+<details class="q"><summary>7. How would you enforce that only images built by your CI can run in production?</summary><div class="a">
+  <p>Sign images keylessly in CI by digest, with provenance attestations. In the cluster, an admission controller (Kyverno, Sigstore policy-controller, Gatekeeper with Ratify) verifies that each image is signed by the exact CI workflow identity and issuer, comes from approved registries and passes policy, and mutates references to digests.</p>
+  <p>Also restrict who can deploy (least-privilege cluster access), make registry tags immutable, and provide an audited break-glass path so emergencies do not push people to bypass the system.</p>
+</div></details>
+<details class="q"><summary>8. How do you prioritise which vulnerabilities to fix first?</summary><div class="a">
+  <p>Start with actively exploited issues (CISA KEV, high EPSS), then consider whether the vulnerable code is reachable (govulncheck, VEX), whether the service is internet-facing and what data it holds. CVSS is an input, not the order.</p>
+  <p>Define patch SLAs by that combined risk (for example exploited and critical: days; high: weeks), automate low-risk updates with Dependabot or Renovate, and track time-to-remediate as a metric.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 51 · SOC 2, GDPR and PCI DSS for Engineers</div>
+<section id="compliance" data-toc="SOC 2, GDPR, PCI DSS"><h2>SOC 2, GDPR and PCI DSS for Engineers</h2>
+
+<h3>The idea</h3>
+<p>Compliance frameworks turn "be secure and respect privacy" into specific, auditable requirements. Three come up constantly:</p>
+<ul>
+  <li><strong>SOC 2</strong> is an audit report, common in B2B SaaS sales. It shows that a company's controls for security (and optionally availability, processing integrity, confidentiality and privacy) are designed well and actually operate over time.</li>
+  <li><strong>GDPR</strong> is the EU's data protection law. It governs how personal data of people in the EU is collected, used, stored and deleted, with individual rights and heavy penalties.</li>
+  <li><strong>PCI DSS</strong> is the payment card industry's security standard for anyone storing, processing or transmitting card data.</li>
+</ul>
+<p>Engineers do not need to be lawyers, but they build the systems that make compliance real: access control, audit logs, encryption, data maps, retention and deletion, change management and evidence. Designing for compliance early is far cheaper than retrofitting.</p>
+<div class="callout warn"><span class="lbl">Watch out</span><p>This is a technical overview, not legal advice. Involve legal and compliance for your actual obligations.</p></div>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A restaurant needs a food safety certificate (SOC 2: an inspector checks your processes over time), must follow consumer-protection law on what it does with customers' information (GDPR), and must follow the card network's rules for its payment terminals (PCI DSS). The chef does not write the laws, but daily habits such as labelling, temperature logs and hand-washing records are what pass inspection. Engineering practices are those habits.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TD
+  R["Requirements: SOC 2 criteria, GDPR articles, PCI DSS requirements"] --> C["Controls: policies + technical controls"]
+  C --> A["Access: SSO, MFA, least privilege"]
+  C --> M["Change management: PR review, CI/CD"]
+  C --> L["Logging and monitoring"]
+  C --> D["Data protection: encryption, retention, deletion"]
+  A & M & L & D --> E["Evidence: automated collection"]
+  E --> X["Auditor, assessor or regulator"]
+</pre>
+
+<h3>SOC 2</h3>
+<ul>
+  <li>Defined by the AICPA using the <strong>Trust Services Criteria</strong>: Security (required, the "common criteria"), plus optional Availability, Processing Integrity, Confidentiality and Privacy.</li>
+  <li><strong>Type I:</strong> controls are suitably <em>designed</em> at a point in time.</li>
+  <li><strong>Type II:</strong> controls <em>operated effectively</em> over a period, commonly 3 to 12 months. Customers usually ask for Type II.</li>
+  <li>It is not a certification with a fixed checklist: you define controls that meet the criteria and an independent CPA firm tests them.</li>
+</ul>
+
+<div class="quiz" data-id="comp-1">
+  <p class="qq">A customer asks for your SOC 2 report and says they want proof that controls worked during the past year. Which do you give them?</p>
+  <ol>
+    <li>Type I, because it covers the design of every control</li>
+    <li data-correct>Type II, because it tests operating effectiveness across an observation period</li>
+    <li>A SOC 2 certificate issued by the AICPA</li>
+  </ol>
+  <div class="why"><p>Type I is a snapshot of design at one date. Type II samples evidence over months, which is what the customer wants. SOC 2 is an attestation report by a CPA firm, not a certificate with a fixed checklist.</p></div>
+</div>
+
+<h4>What auditors typically test</h4>
+<ul>
+  <li><strong>Access:</strong> SSO with MFA for production; joiner/mover/leaver process; quarterly access reviews; least privilege; removal of access within a defined time after offboarding.</li>
+  <li><strong>Change management:</strong> code review before merge; CI tests; separation between who writes and who approves or deploys (or compensating controls); tracked deployments; an emergency change process.</li>
+  <li><strong>Infrastructure security:</strong> encryption in transit and at rest; vulnerability scanning and patch SLAs; hardened configs; network segmentation; endpoint protection on laptops.</li>
+  <li><strong>Logging and monitoring:</strong> audit logs for admin actions and production access; alerting; log retention.</li>
+  <li><strong>Availability:</strong> tested backups (restore drills), DR plans, monitoring, capacity management, incident response.</li>
+  <li><strong>Vendor management:</strong> subprocessor inventory, security reviews, contracts.</li>
+  <li>Risk assessment, policies and security awareness training.</li>
+</ul>
+<p>The engineering trick is to make controls automatic and evidence-producing: branch protection that enforces reviews (evidence is repo settings plus PR history), IaC that enforces encryption (policy check results), SSO plus SCIM for access (IdP logs), scheduled restore tests with recorded results.</p>
+
+<h3>GDPR</h3>
+<p>In force since May 2018. It applies to organisations processing personal data of people in the EU, including non-EU companies that offer goods or services to, or monitor, people there. The UK has its own UK GDPR. Similar laws exist elsewhere: India's DPDP Act 2023, Brazil's LGPD, California's CCPA/CPRA.</p>
+<h4>Key concepts</h4>
+<ul>
+  <li><strong>Personal data:</strong> any information relating to an identified or identifiable person: names, emails, phone numbers, IP addresses, device IDs, location, even pseudonymous IDs if they can be linked back.</li>
+  <li><strong>Special categories:</strong> health, biometrics, religion and similar, with stricter rules.</li>
+  <li><strong>Controller</strong> (decides the purposes) vs <strong>processor</strong> (processes on the controller's behalf). A B2B SaaS is often a processor for its customers' data and a controller for its own marketing data. Processors need a Data Processing Agreement (DPA) and must disclose subprocessors.</li>
+  <li><strong>Lawful basis</strong> for each purpose: consent, contract, legal obligation, legitimate interests and others.</li>
+</ul>
+<p><strong>Article 5 principles:</strong> lawfulness, fairness and transparency; purpose limitation; data minimisation; accuracy; storage limitation; integrity and confidentiality; accountability.</p>
+<p><strong>Data subject rights:</strong> access (a copy), rectification, erasure ("right to be forgotten", with exceptions such as legal retention duties), restriction, portability (machine-readable export), objection, and rights around automated decisions.</p>
+
+<div class="quiz" data-id="comp-2">
+  <p class="qq">Your B2B SaaS stores your customers' employee data and processes it only on their instructions. Under GDPR you are most likely a...</p>
+  <ol>
+    <li>Controller for that data</li>
+    <li data-correct>Processor for that data, needing a DPA and subprocessor disclosure (while being a controller for your own marketing data)</li>
+    <li>Neither, because the data belongs to the customer</li>
+  </ol>
+  <div class="why"><p>The customer decides the purposes and means, so they are the controller and you process on their behalf. You still have direct obligations (security, breach notification to the controller, subprocessor rules), and a role can differ per dataset.</p></div>
+</div>
+
+<h4>Engineering obligations in practice</h4>
+<ul>
+  <li><strong>Data map / Record of Processing Activities:</strong> what personal data you hold, where (every database, bucket, log, analytics tool, backup, third party), why and for how long.</li>
+  <li><strong>Privacy by design and by default (Article 25):</strong> collect less, pseudonymise, restrict access, default to privacy-friendly settings.</li>
+  <li><strong>DSAR tooling</strong> (data subject access requests): find and export all data for a person; delete or anonymise it across systems including search indexes, caches, analytics, data lakes and third-party processors. For backups, a common approach is to let them expire on schedule and re-apply deletions on restore.</li>
+  <li><strong>Retention:</strong> automated deletion or anonymisation after the retention period (lifecycle rules, TTLs, partition drops).</li>
+  <li><strong>Security of processing (Article 32):</strong> encryption, access control, resilience, testing.</li>
+  <li><strong>Breach notification:</strong> tell the supervisory authority within <strong>72 hours</strong> of becoming aware (unless unlikely to result in risk), and affected individuals when the risk is high. Engineering needs detection, logs and forensics to answer "what data, whose, when?".</li>
+  <li><strong>International transfers:</strong> moving personal data out of the EU/EEA needs a mechanism (adequacy decisions such as the EU-US Data Privacy Framework for certified US companies, Standard Contractual Clauses). Data residency features (EU-only regions) often come from this.</li>
+  <li><strong>DPIA</strong> (Data Protection Impact Assessment) for high-risk processing.</li>
+</ul>
+<p><strong>Penalties:</strong> up to 20 million euros or 4% of worldwide annual turnover, whichever is higher, for the most serious infringements.</p>
+
+<div class="quiz" data-id="comp-3">
+  <p class="qq">Monday 10:00 you confirm that a misconfigured bucket exposed EU customers' personal data. By when must the supervisory authority generally be notified, assuming the breach is likely to risk individuals?</p>
+  <ol>
+    <li>Within 7 days</li>
+    <li data-correct>Within 72 hours of becoming aware</li>
+    <li>Only after the investigation is complete</li>
+  </ol>
+  <div class="why"><p>The 72-hour clock starts when you become aware, not when the investigation ends; you can notify in phases. Individuals must also be told when the risk to them is high.</p></div>
+</div>
+
+<h3>PCI DSS</h3>
+<p>Managed by the PCI Security Standards Council. The current version is <strong>v4.0.1</strong> (v4.0's future-dated requirements became mandatory on 31 March 2025). It applies to any entity that stores, processes or transmits cardholder data (the primary account number, PAN) or sensitive authentication data, or can affect its security.</p>
+<h4>The 12 requirement areas (simplified)</h4>
+<ol>
+  <li>Network security controls.</li>
+  <li>Secure configurations.</li>
+  <li>Protect stored account data: render PAN unreadable (encryption, tokenisation, truncation, hashing). Never store sensitive authentication data such as CVV after authorisation.</li>
+  <li>Strong cryptography for transmission over open networks.</li>
+  <li>Anti-malware.</li>
+  <li>Secure systems and software: secure SDLC, patching, protecting public web apps and, new in v4.0, managing and protecting payment page scripts.</li>
+  <li>Restrict access by business need to know.</li>
+  <li>Identify users and authenticate: MFA for access into the cardholder data environment (v4.0 expanded it).</li>
+  <li>Physical access.</li>
+  <li>Log and monitor all access.</li>
+  <li>Test security regularly: vulnerability scans, penetration tests, change detection.</li>
+  <li>Policies and programmes: risk analysis, incident response, third-party management.</li>
+</ol>
+
+<h4>Scope reduction is the engineer's best friend</h4>
+<p>The <strong>cardholder data environment (CDE)</strong> is every system that touches card data, plus systems connected to it. Shrink it:</p>
+<ul>
+  <li>Use the payment provider's hosted payment page, iframe or hosted fields, or mobile SDK so card numbers go straight from the customer's browser or app to the provider. Your servers handle only tokens.</li>
+  <li>Validation then becomes a simpler Self-Assessment Questionnaire (SAQ A for fully outsourced card entry, versus SAQ A-EP or SAQ D for more involvement). Confirm the exact SAQ with your acquirer or QSA.</li>
+  <li>Segment networks so remaining in-scope systems are isolated.</li>
+  <li>Never log PAN, and scan logs and data stores for card numbers.</li>
+</ul>
+
+<div class="quiz" data-id="comp-4">
+  <p class="qq">What is the most effective way for an e-commerce site to reduce its PCI DSS burden?</p>
+  <ol>
+    <li>Encrypt card numbers in your own database with a strong key</li>
+    <li data-correct>Use the provider's hosted fields or SDK so PANs never reach your servers, and store only tokens</li>
+    <li>Switch off logging on payment pages</li>
+  </ol>
+  <div class="why"><p>Encrypting PAN you still receive keeps those systems fully in scope. Keeping card data off your systems removes them from the CDE and moves you to a lighter SAQ. Turning logs off breaks the logging requirement.</p></div>
+</div>
+
+<h3>Other frameworks you will meet</h3>
+<ul>
+  <li><strong>ISO/IEC 27001:</strong> international standard for an information security management system (certification), often requested outside the US.</li>
+  <li>HIPAA (US health data), FedRAMP (US government cloud), CSA STAR, NIST CSF and SP 800-53, SOX (financial reporting controls), and sector rules such as RBI guidelines for payments in India.</li>
+  <li>Many controls overlap, and compliance platforms map one control to several frameworks.</li>
+</ul>
+
+<div class="sort" data-id="comp-sort" data-title="Which framework requires this?" data-bins="SOC 2|GDPR|PCI DSS">
+  <p>Which framework is the main driver for each requirement?</p>
+  <ul>
+    <li data-bin="PCI DSS">Never store the CVV after authorisation<span class="note">Sensitive authentication data must not be kept once a payment is authorised.</span></li>
+    <li data-bin="GDPR">Notify the supervisory authority within 72 hours of a personal data breach<span class="note">An Article 33 duty tied to personal data of people in the EU.</span></li>
+    <li data-bin="SOC 2">Show quarterly access reviews and PR approval evidence over a 6-month window<span class="note">Type II audits test that controls operated over a period.</span></li>
+    <li data-bin="GDPR">Export or delete one person's data on request across all systems<span class="note">Access, portability and erasure are data subject rights.</span></li>
+    <li data-bin="PCI DSS">Inventory and integrity-check scripts on payment pages<span class="note">A new requirement area 6 control in v4.0.</span></li>
+    <li data-bin="SOC 2">Test backups with restore drills (availability criterion)<span class="note">The optional Availability criteria expect tested recovery.</span></li>
+    <li data-bin="GDPR">A DPA and subprocessor list for a processor handling customer data<span class="note">Controller and processor roles drive contractual requirements.</span></li>
+    <li data-bin="PCI DSS">Hosted payment fields so PAN never touches your servers<span class="note">The main scope-reduction technique for the cardholder data environment.</span></li>
+  </ul>
+</div>
+
+<h3>Worked example: making a SaaS platform audit-ready</h3>
+<p><em>Illustrative.</em> An engineering backlog for a B2B procurement SaaS pursuing SOC 2 Type II and serving EU customers.</p>
+<div class="tbl"><table><thead><tr><th>Requirement area</th><th>Engineering control</th><th>Evidence produced automatically</th></tr></thead><tbody>
+<tr><td>Access (SOC 2 CC6)</td><td>SSO + MFA for cloud console, Kubernetes, databases, CI; SCIM deprovisioning; JIT production access through an access broker with approvals</td><td>IdP logs, access request tickets, quarterly review exports</td></tr>
+<tr><td>Change management (CC8)</td><td>Branch protection (1+ review, status checks), signed releases, deploy only via CI, emergency change label with post-review</td><td>Repo settings, PR records, deploy logs</td></tr>
+<tr><td>Vulnerability management (CC7)</td><td>Dependabot/Renovate, image scanning in CI, patch SLAs tracked in tickets</td><td>Scanner reports, SLA dashboards</td></tr>
+<tr><td>Logging (CC7)</td><td>Central audit log for admin actions and production access; 1-year retention; alerting</td><td>Log retention config, alert rules</td></tr>
+<tr><td>Encryption (CC6)</td><td>IaC policies enforcing encryption at rest and TLS; KMS CMKs</td><td>Policy-as-code results (Checkov/OPA)</td></tr>
+<tr><td>Availability (A1)</td><td>Backups with weekly automated restore tests; DR runbook tested twice a year</td><td>Restore job results, game day reports</td></tr>
+<tr><td>GDPR data map</td><td>Data catalog tagging PII columns; inventory of processors</td><td>Catalog export, subprocessor list</td></tr>
+<tr><td>GDPR erasure</td><td>DSAR service orchestrating deletion across DB, search, analytics, object storage, CRM</td><td>DSAR tickets with completion logs</td></tr>
+<tr><td>GDPR retention</td><td>TTLs and lifecycle rules per data class</td><td>Config and deletion job logs</td></tr>
+<tr><td>PCI scope</td><td>Payment provider hosted fields; tokens only; PAN detection scanning</td><td>SAQ, scan results</td></tr>
+</tbody></table></div>
+
+<details class="try"><summary>Try it yourself first: design an audit log auditors would trust, then reveal</summary>
+<p>Audit log design (append-only, tamper-evident):</p>
+<pre><code>CREATE TABLE audit_events (
+   id           bigserial PRIMARY KEY,
+   occurred_at  timestamptz NOT NULL DEFAULT now(),
+   actor_type   text NOT NULL,          -- user, service, support
+   actor_id     text NOT NULL,
+   tenant_id    uuid,
+   action       text NOT NULL,          -- invoice.approve, user.role.change, data.export
+   resource     text,
+   result       text NOT NULL,          -- allowed, denied, error
+   ip           inet,
+   details      jsonb NOT NULL DEFAULT '{}',   -- never secrets or full PII
+   prev_hash    bytea,
+   hash         bytea NOT NULL          -- hash(prev_hash || row content) for tamper evidence
+);
+REVOKE UPDATE, DELETE ON audit_events FROM app_role;   -- append-only for the app</code></pre>
+<p>Many teams also ship audit events to WORM storage (object storage with Object Lock) or a separate security account.</p>
+<p>DSAR erasure orchestrator (Python sketch):</p>
+<pre><code>ERASERS = [
+    ("postgres", erase_user_rows),          # anonymise rows, keep invoices required for tax law
+    ("search", delete_user_docs),
+    ("clickhouse", anonymise_analytics),    # e.g. replace user_id with a random surrogate
+    ("object_storage", delete_user_uploads),
+    ("crm", call_crm_delete_api),
+    ("email_provider", call_suppression_api),
+]
+
+def handle_erasure(request_id, subject_id):
+    for system, fn in ERASERS:
+        status = run_with_retry(fn, subject_id)
+        record_step(request_id, system, status)   # evidence for auditors and the requester
+    mark_complete(request_id)</code></pre>
+<p>PII-safe logging (TypeScript, pino redaction):</p>
+<pre><code>import pino from "pino";
+export const logger = pino({
+  redact: { paths: ["req.headers.authorization", "req.headers.cookie", "*.password", "*.email",
+                    "*.phone", "*.cardNumber", "*.bankAccount"], censor: "[REDACTED]" },
+});</code></pre>
+<p>Card data never touching your servers (Stripe-style hosted fields, conceptual):</p>
+<pre><code>&lt;!-- The card input is an iframe served by the payment provider; your page never sees the PAN --&gt;
+&lt;div id="card-element"&gt;&lt;/div&gt;
+&lt;script src="https://js.stripe.com/v3/"&gt;&lt;/script&gt;
+&lt;script&gt;
+  const stripe = Stripe("pk_live_...");
+  const card = stripe.elements().create("card"); card.mount("#card-element");
+  // On submit: stripe.confirmCardPayment(clientSecret, { payment_method: { card } })
+  // -&gt; your server sees only IDs/tokens
+&lt;/script&gt;</code></pre>
+<p>Under PCI DSS v4.0, scripts on payment pages must be inventoried, authorised and integrity-checked. Use Subresource Integrity or CSP where applicable and follow your provider's guidance.</p>
+<p>Retention via storage lifecycle (Terraform, GCS):</p>
+<pre><code>resource "google_storage_bucket" "exports" {
+  name     = "acme-user-exports"
+  location = "EU"                                  # data residency
+  lifecycle_rule {
+    condition { age = 30 }
+    action    { type = "Delete" }                  # exports auto-deleted after 30 days
+  }
+  uniform_bucket_level_access = true
+}</code></pre>
+</details>
+
+<div class="quiz" data-id="comp-5">
+  <p class="qq">A user's erasure request is "complete", yet they still get marketing emails and appear in search. What was most likely missed?</p>
+  <ol>
+    <li>The user's password hash</li>
+    <li data-correct>Derived and third-party stores (search index, email provider, analytics) that a data map would have listed</li>
+    <li>The load balancer logs</li>
+  </ol>
+  <div class="why"><p>Deleting only the primary database row is the classic gap. A data map drives an orchestrator with a step and evidence for every system that holds the person's data.</p></div>
+</div>
+
+<div class="widget" data-widget="dr" data-title="Availability evidence: RTO and RPO"><p>SOC 2 Availability expects tested recovery. Move the sliders to see which DR strategy matches a recovery target, then think about what restore-drill evidence you would keep.</p></div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Category</th><th>Tools</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Compliance automation</td><td>Vanta, Drata, Secureframe, Sprinto, Thoropass</td><td>Integrate with cloud, IdP, HR and repos to collect evidence and map controls to frameworks</td></tr>
+<tr><td>GRC platforms</td><td>ServiceNow GRC, OneTrust, Archer, Hyperproof</td><td>Larger organisations</td></tr>
+<tr><td>Privacy / DSAR / consent</td><td>OneTrust, Transcend, Ketch, DataGrail, open-source consent tools</td><td>Data mapping, DSAR workflows, consent management</td></tr>
+<tr><td>Data discovery</td><td>Cloud DLP (Google Sensitive Data Protection, Amazon Macie, Microsoft Purview), BigID, open-source scanners</td><td>Find PII and PAN in stores and logs</td></tr>
+<tr><td>Policy as code</td><td>OPA/Conftest, Checkov, AWS Config, Azure Policy, GCP Organization Policy</td><td>Prevent non-compliant infrastructure</td></tr>
+<tr><td>Access governance</td><td>IdPs (Okta, Entra ID, Google); brokers (Teleport, StrongDM, Indent, ConductorOne)</td><td>JIT access and reviews</td></tr>
+<tr><td>Payments scope reduction</td><td>Stripe, Adyen, Braintree, Razorpay, Checkout.com hosted fields/SDKs; tokenisation vaults (VGS, Basis Theory)</td><td>Keep PAN out of your systems</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="sc-pii-logs" data-title="PII found in two years of logs">
+  <div class="step" data-step="start">
+    <p>A privacy review finds full email addresses, phone numbers and session tokens in application logs. They sit in a third-party log service with 2-year retention. Request and response bodies were logged at debug level. What is your first move?</p>
+    <button data-go="restrict">Restrict access to the logs, stop the logging at source, and involve legal to assess whether it is a reportable breach</button>
+    <button data-go="ignore">Nothing was exfiltrated, so just reduce retention going forward</button>
+    <button data-go="delete-all">Delete the whole log index immediately</button>
+  </div>
+  <div class="step" data-step="ignore" data-end="bad"><p>Exposure to an unnecessary processor and to staff is itself a compliance problem, and live session tokens can be abused. You need containment, assessment and token invalidation, not just a forward-looking tweak.</p></div>
+  <div class="step" data-step="delete-all" data-end="meh"><p>Deleting everything destroys operational and security evidence you may need to determine impact, and could conflict with audit needs. Restrict first, then redact or delete selectively with legal's input.</p></div>
+  <div class="step" data-step="restrict">
+    <p>Access is locked down, debug body logging is off, and legal is assessing. Tokens in the logs are revoked. What is the durable fix?</p>
+    <button data-go="durable">Redaction middleware and log schemas, PII scanning in log pipelines, shorter retention, debug off by default, and a DPA with the log vendor</button>
+    <button data-go="policy">Write a policy telling engineers not to log personal data</button>
+  </div>
+  <div class="step" data-step="durable" data-end="good"><p>Correct. You contained, preserved evidence, got legal to decide on notification, and then made leaks structurally hard: redaction at the source, scanning as a backstop, minimal retention, and a proper processor agreement.</p></div>
+  <div class="step" data-step="policy" data-end="meh"><p>A policy alone does not stop accidental logging. Automated redaction and scanning produce evidence auditors can accept, and they catch mistakes humans make.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Former user still gets emails and shows in search after a confirmed deletion</td><td>Only the main DB row was removed; search, email provider and analytics not covered</td><td>Complete deletion manually and reply to the user</td><td>Data map drives an erasure orchestrator with per-system steps and evidence; tests for derived stores</td></tr>
+<tr><td>SOC 2 auditor finds two ex-contractors with valid database credentials</td><td>Local DB users created manually outside SSO; no deprovisioning</td><td>Revoke, rotate shared credentials, check logs for use after departure</td><td>All human access through SSO-integrated brokers with JIT credentials; no local accounts; automated quarterly reviews</td></tr>
+<tr><td>PANs in screenshots and notes in the support system, bringing it into PCI scope</td><td>Customers send card details to support "to help"</td><td>Purge the data and notify per policy</td><td>Automated PAN detection and masking in ticketing, agent training, clear customer guidance, never ask for card numbers</td></tr>
+<tr><td>A night hot-patch directly to production caused a 40-minute outage and an audit exception for missing approval</td><td>No defined emergency path; production access too broad</td><td>Retrospective review and documentation</td><td>Break-glass procedure with automatic logging and mandatory post-incident review; a deploy pipeline fast enough that bypassing it is not tempting</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="comp-6">
+  <p class="qq">Which audit log design would auditors trust most?</p>
+  <ol>
+    <li>Application logs in a text file the app can rotate and edit</li>
+    <li data-correct>Structured events (who, what, when, result) written append-only with hash chaining, with the app role unable to update or delete, and shipped to WORM or a separate account</li>
+    <li>A table that admins can edit to fix typos</li>
+  </ol>
+  <div class="why"><p>Trust comes from tamper evidence and separation: the system being audited cannot rewrite its own history. Never store secrets or full PII in the details.</p></div>
+</div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+  <li>Compliance is a by-product of good engineering when designed in: SSO everywhere, IaC with policies, CI-only deploys, central audit logs, tested backups.</li>
+  <li>Automate evidence. Manual screenshots do not scale and drift.</li>
+  <li>Minimise data and scope: collect less personal data, keep card data out entirely, shorten retention. Every byte you do not store is one you cannot leak or have to delete.</li>
+  <li>Build a data map and let it drive DSAR, retention and breach response.</li>
+  <li>Work with legal and compliance early. Decisions about regions, vendors and logging have legal consequences.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>SOC 2 Type I vs II</div><div>Type I: controls are well designed at a point in time. Type II: they operated effectively over 3 to 12 months. Customers want Type II.</div></div>
+  <div class="fc"><div>Controller vs processor</div><div>The controller decides why and how data is used; the processor acts on its behalf under a DPA. B2B SaaS is often both, for different data.</div></div>
+  <div class="fc"><div>GDPR breach duty</div><div>Notify the supervisory authority within 72 hours of becoming aware; tell individuals when the risk is high.</div></div>
+  <div class="fc"><div>Data subject rights</div><div>Access, rectification, erasure, restriction, portability, objection, and rights about automated decisions.</div></div>
+  <div class="fc"><div>PCI scope reduction</div><div>Use hosted fields or SDKs so PAN never reaches your servers; handle tokens only; segment what remains; never log PAN.</div></div>
+  <div class="fc"><div>Evidence automation</div><div>Controls that enforce themselves and leave records (branch protection, policy-as-code, IdP logs, restore test results).</div></div>
+  <div class="fc"><div>Append-only audit log</div><div>Structured, tamper-evident (hash chain), not editable by the app, shipped to WORM or a separate account.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>1. What's the difference between SOC 2 Type I and Type II?</summary><div class="a">
+  <p>Type I reports that controls are suitably designed at a single point in time. Type II also tests that they operated effectively over an observation period, commonly 3 to 12 months, by sampling evidence.</p>
+  <p>Customers generally require Type II because it proves the practices are real and ongoing. Teams often start with Type I to shorten the first sales cycle, then move to Type II.</p>
+</div></details>
+<details class="q"><summary>2. What engineering controls typically support a SOC 2 audit?</summary><div class="a">
+  <p>Access: SSO with MFA, SCIM deprovisioning, JIT production access and quarterly reviews. Change management: branch protection, required reviews, CI-only deploys, an emergency process. Security: encryption, vulnerability scanning with patch SLAs, segmentation. Logging: central audit logs with retention and alerts. Availability: tested restores, DR drills, incident response. Plus vendor management, risk assessment and training.</p>
+  <p>The senior move is to make each control enforce itself and generate evidence automatically (repo settings, policy-as-code results, IdP logs, restore reports).</p>
+</div></details>
+<details class="q"><summary>3. Explain controller vs processor under GDPR. What does that mean for a B2B SaaS?</summary><div class="a">
+  <p>The controller determines the purposes and means of processing; the processor processes on the controller's behalf. A B2B SaaS is usually a processor for its customers' data and a controller for its own marketing and account data.</p>
+  <p>As a processor it needs a DPA with each customer, must disclose and manage subprocessors, process only on documented instructions, secure the data, help with data subject requests and notify customers of breaches promptly. As a controller it needs lawful bases and its own records and notices.</p>
+</div></details>
+<details class="q"><summary>4. How would you implement the right to erasure across many data stores?</summary><div class="a">
+  <p>Start from a data map that lists every place personal data lives: primary DBs, search indexes, caches, analytics and data lakes, object storage, logs, CRM, email providers and other processors. Build an erasure orchestrator with one step per system (delete or anonymise), retries, and recorded evidence per step.</p>
+  <p>Handle exceptions such as invoices kept for tax law (anonymise what you can), let backups expire on schedule while re-applying deletions on restore, and add tests that check derived stores. Track requests to completion within the legal deadline.</p>
+</div></details>
+<details class="q"><summary>5. What does GDPR require when a breach happens?</summary><div class="a">
+  <p>Notify the supervisory authority within 72 hours of becoming aware, unless the breach is unlikely to result in risk to individuals, and notify affected individuals when the risk is high. Processors must tell the controller without undue delay. Document every breach.</p>
+  <p>Engineering's part is detection, logging and forensic ability to say what data, whose, and when, plus a rehearsed incident process with legal involved early.</p>
+</div></details>
+<details class="q"><summary>6. How do you reduce PCI DSS scope for an e-commerce site?</summary><div class="a">
+  <p>Keep card data off your systems: use the payment provider's hosted page, iframe hosted fields or mobile SDK so the PAN goes from the customer's browser straight to the provider, and your servers see only tokens. That can drop you to a simpler SAQ (such as SAQ A), to be confirmed with your acquirer or QSA.</p>
+  <p>Segment whatever remains in scope, never log PAN, run data discovery on logs and stores, stop customers sending card details to support, and manage payment-page scripts (inventory, authorisation, integrity checks via SRI or CSP) as v4.0 requires.</p>
+</div></details>
+<details class="q"><summary>7. How do you keep personal data out of logs?</summary><div class="a">
+  <p>Prevent at the source: structured logging with a schema, redaction of known fields and headers (for example pino redact paths), no request or response body logging by default, and debug logging off in production. Log identifiers or surrogate IDs instead of emails and phones.</p>
+  <p>Add backstops: PII scanning in the log pipeline, short retention, restricted access, and a DPA with the log vendor. Test that redaction works and review new log statements in code review.</p>
+</div></details>
+<details class="q"><summary>8. How would you design an audit log that auditors will trust?</summary><div class="a">
+  <p>Record who (actor and type), what (action and resource), when, from where, the tenant and the result, in structured form, with no secrets or full PII in the details. Make it append-only: revoke update and delete from the app role, chain hashes (each row includes the hash of the previous) for tamper evidence, and ship events to WORM storage (Object Lock) or a separate security account.</p>
+  <p>Set a retention period (for example one year) matching your policies, alert on important events, and restrict and log access to the audit log itself.</p>
+</div></details>
+</section>

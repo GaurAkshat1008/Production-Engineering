@@ -1,0 +1,937 @@
+<div class="callout key"><span class="lbl">In this phase</span><p>You will be able to choose and defend a multi-region data and routing design, run chaos experiments and game days that turn resilience claims into evidence, and lead a SEV1 from page to blameless postmortem with owned, tracked actions.</p></div>
+
+<div class="part-label">Chapter 68 · Multi-Region and Active-Active</div>
+<section id="multiregion" data-toc="Multi-region, active-active"><h2>Multi-Region and Active-Active</h2>
+
+<h3>The idea</h3>
+<p>Running in several regions protects you from a whole-region outage and puts your service closer to users. <strong>Active-passive</strong> keeps one region serving while another waits to take over. <strong>Active-active</strong> has several regions serving production traffic at once.</p>
+<p>Active-active gives the best availability and latency, but it forces you to solve a hard distributed-systems problem across continents: keeping data consistent when writes can land in more than one place, over links with tens to hundreds of milliseconds of delay.</p>
+<p>There are three broad answers: send each entity's writes to one <em>home region</em>, use a database that runs consensus across regions (and pay latency on writes), or accept concurrent writes and resolve the conflicts afterwards. Multi-region is mostly a <strong>data and routing</strong> problem, not a compute problem.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A bank with branches in several cities. Active-passive: the main ledger is in Mumbai and Delhi holds a copy refreshed every few seconds, taking over only if Mumbai goes dark. Home branches: each customer has one branch holding the master record, and other branches forward transactions to it. Global ledger: every transaction needs a majority of branches to confirm, so it is consistent but each one waits on long-distance calls. Merging: every branch accepts deposits alone and they reconcile nightly, which is fast but needs rules for two withdrawals made in different cities.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TB
+  U1[Users in India] --> G[Global LB / GeoDNS / anycast]
+  U2[Users in Europe] --> G
+  G --> A[Region A app tier]
+  G --> B[Region B app tier]
+  A -- forward writes for B-homed entities --> B
+  B -- forward writes for A-homed entities --> A
+  A --> DA[(Data region A)]
+  B --> DB2[(Data region B)]
+  DA <-- async with conflict rules, or consensus --> DB2
+</pre>
+
+<h3>Why go multi-region?</h3>
+<ul>
+<li><strong>Availability:</strong> survive the loss of a whole region. Rare, but it happens (Chapter 65).</li>
+<li><strong>Latency:</strong> cross-continent round trips cost 100 to 300 ms, so serve users from nearby.</li>
+<li><strong>Data residency:</strong> keep some users' data in a jurisdiction such as the EU or India.</li>
+<li><strong>Capacity:</strong> spread load across more places.</li>
+</ul>
+<p>The price: duplicate infrastructure, cross-region transfer charges, harder debugging and operations, and above all a data-consistency design you must get right.</p>
+
+<div class="quiz" data-id="mr-q1">
+  <p class="qq">Which statement best describes why multi-region is hard?</p>
+  <ol>
+    <li>Running the same container image in two places is difficult</li>
+    <li data-correct>Writes can happen in more than one place, so keeping data consistent across high-latency links is the real problem</li>
+    <li>DNS cannot point at more than one region</li>
+  </ol>
+  <div class="why"><p>Compute is easy to replicate; state is not. The design effort goes into data placement, replication and routing. DNS and anycast routing exist and work, so option 3 is wrong.</p></div>
+</div>
+
+<h3>Topologies compared</h3>
+<div class="tbl"><table><thead><tr><th>Topology</th><th>Writes</th><th>Reads</th><th>Failover</th><th>Complexity</th></tr></thead><tbody>
+<tr><td>Active-passive (warm standby)</td><td>One region</td><td>One region, or local stale reads</td><td>Promote passive (minutes)</td><td>Medium</td></tr>
+<tr><td>Read-local, write-global</td><td>One primary region</td><td>All regions (local replicas)</td><td>Promote another region</td><td>Medium</td></tr>
+<tr><td>Home-region partitioning</td><td>Each entity in its home region</td><td>Local or forwarded</td><td>Re-home entities of the failed region</td><td>Medium to high</td></tr>
+<tr><td>Globally consistent DB</td><td>Any region (consensus)</td><td>Any region</td><td>Automatic, majority survives</td><td>Medium; higher write latency</td></tr>
+<tr><td>Multi-master with conflict resolution</td><td>Any region</td><td>Any region</td><td>Automatic</td><td>High (conflicts)</td></tr>
+</tbody></table></div>
+
+<h3>Strategy 1: read-local, write-global</h3>
+<ul>
+<li>One region holds the primary database; other regions have read replicas.</li>
+<li>Reads are fast everywhere. Writes from far away pay cross-region latency, or are forwarded.</li>
+<li>Read-your-writes needs care: after a write, read from the primary or wait for replication.</li>
+<li>A good starting point when reads dominate.</li>
+</ul>
+
+<h3>Strategy 2: home-region (geo-partitioned) data</h3>
+<ul>
+<li>Partition data by user, tenant or entity. Each partition has a home region where its writes happen.</li>
+<li>A directory or deterministic rule maps partition to region. Requests that arrive in the wrong region are forwarded or redirected for writes.</li>
+<li>Most traffic stays local because users usually live near their home region.</li>
+<li>Cross-partition operations (an Indian buyer and a European supplier on one order) need explicit design: which region owns the order, and do you need a saga?</li>
+<li>Failover means re-homing: promote replicas of the failed region's partitions elsewhere.</li>
+<li>It also solves data residency, and it is cell/Z-axis scaling (Chapter 4) spread across geography.</li>
+</ul>
+
+<h3>Strategy 3: globally consistent databases</h3>
+<p>Examples: Google Spanner (TrueTime), CockroachDB, YugabyteDB, Amazon Aurora DSQL, TiDB, Cosmos DB with strong consistency (with region limits). DynamoDB global tables were historically eventually consistent, and AWS announced a multi-region strong option in 2025, so check current limits.</p>
+<ul>
+<li>A write commits when a majority of replicas across regions agree, so you can lose a region and lose no committed data (RPO close to 0).</li>
+<li>Cost: every write includes cross-region round trips, often tens of milliseconds or more. Placing leaseholders or leaders near users, using regional tables and bounded-staleness follower reads reduces it.</li>
+<li>Great when you need strong consistency and can tolerate write latency.</li>
+</ul>
+
+<div class="widget" data-widget="cap" data-title="Cut the link between regions"><p>Treat the two nodes as two regions. Cut the network and compare what a CP store and an AP store do with reads and writes.</p></div>
+
+<div class="quiz" data-id="mr-q2">
+  <p class="qq">A globally consistent database like Spanner or CockroachDB gives RPO near zero when a region dies. What do you pay?</p>
+  <ol>
+    <li>Nothing, consensus is free</li>
+    <li>Silent loss of one of two concurrent updates</li>
+    <li data-correct>Higher write latency, because a commit waits for a majority of replicas across regions</li>
+    <li>You can no longer read locally</li>
+  </ol>
+  <div class="why"><p>A majority must agree before commit, and that means cross-region round trips. Silent loss of concurrent updates is the last-writer-wins problem, which is the opposite trade. Follower reads and regional tables can still keep reads local.</p></div>
+</div>
+
+<h3>Strategy 4: multi-master with conflict resolution</h3>
+<p>Each region accepts writes locally and replicates asynchronously. Examples: DynamoDB global tables (eventual mode, LWW), Cassandra multi-DC, Cosmos DB multi-region writes, CouchDB, Redis Enterprise Active-Active (CRDTs). Writes are fast and surviving regions lose little, but concurrent conflicting writes must be resolved:</p>
+<ul>
+<li><strong>Last-writer-wins (LWW):</strong> simplest, but it silently drops one update and depends on clock accuracy.</li>
+<li><strong>CRDTs:</strong> automatic merges for counters, sets and registers (Chapter 41).</li>
+<li><strong>Application merge:</strong> custom logic, such as unioning cart items, or using reservations instead of absolute inventory values.</li>
+<li><strong>Avoid conflicts by design:</strong> one writer per entity, append-only events, commutative operations.</li>
+</ul>
+<div class="callout warn"><span class="lbl">Watch out</span><p>Invariants that need coordination (unique usernames, stock never below zero, balance never negative) cannot be guaranteed by pure async multi-master. Route those operations to a single region or a consistent store.</p></div>
+
+<div class="quiz" data-id="mr-q3">
+  <p class="qq">Two regions both accept a settings change for the same user within the same second, using last-writer-wins. What happens?</p>
+  <ol>
+    <li>Both changes are merged automatically</li>
+    <li>The system rejects the second write</li>
+    <li data-correct>One change silently disappears, and which one depends on timestamps and clock accuracy</li>
+  </ol>
+  <div class="why"><p>LWW keeps the value with the larger timestamp and discards the other with no error. Merging needs CRDTs or app logic, and rejection needs coordination, which LWW does not have.</p></div>
+</div>
+
+<div class="sort" data-id="mr-sort" data-title="Pick the right multi-region approach" data-bins="Home region / consensus DB|CRDT / merge OK">
+  <p>For each data type, which approach fits best?</p>
+  <ul>
+    <li data-bin="Home region / consensus DB">Unique usernames<span class="note">A uniqueness invariant needs one authority or consensus.</span></li>
+    <li data-bin="CRDT / merge OK">Page-view counters<span class="note">Per-region counters sum cleanly with no conflicts.</span></li>
+    <li data-bin="Home region / consensus DB">Account balance that must not go negative<span class="note">The invariant needs coordination on every debit.</span></li>
+    <li data-bin="CRDT / merge OK">Shopping-cart items<span class="note">Union of items is a natural, safe merge.</span></li>
+    <li data-bin="Home region / consensus DB">Inventory with a never-oversell rule<span class="note">Keep stock in one home region and reserve via commands, or use pre-allocated quotas.</span></li>
+    <li data-bin="CRDT / merge OK">Collaborative "likes" set<span class="note">Set union merges naturally.</span></li>
+  </ul>
+</div>
+
+<h3>Routing traffic</h3>
+<ul>
+<li><strong>GeoDNS or latency-based DNS</strong> (Route 53, Cloud DNS, Azure Traffic Manager, NS1, Cloudflare): simple, but failover is limited by TTLs and client caching.</li>
+<li><strong>Anycast global load balancers</strong> (Google global LB, AWS Global Accelerator, Cloudflare, Azure Front Door): one IP, routed to the nearest healthy edge, with fast failover.</li>
+<li><strong>Client-side routing:</strong> mobile apps carry a region list, useful for home-region stickiness.</li>
+<li><strong>Health signals:</strong> use deep health checks that include dependencies, but do not fail over on minor issues.</li>
+<li><strong>Home affinity:</strong> route users to their home region via a cookie, token claim or directory lookup at the edge.</li>
+</ul>
+
+<h3>Capacity planning</h3>
+<p>If two regions each run at 70% and one fails, the survivor needs 140% and falls over. To survive losing one of N regions, each should run at most about (N-1)/N of capacity, minus headroom: 2 regions is about 50% or less, 3 regions about 66%. Alternatively make sure autoscaling and quotas can absorb the shift fast, and test it.</p>
+<div class="widget" data-widget="nines" data-title="Availability math across regions"><p>Try different availability targets and see how many minutes of downtime each allows. Then add serial dependencies to see how one single-region dependency drags the whole stack down.</p></div>
+
+<div class="quiz" data-id="mr-q4">
+  <p class="qq">You run 3 regions and want to survive losing one with no autoscaling help. Roughly what is the maximum steady utilisation per region?</p>
+  <ol>
+    <li>90%</li>
+    <li>75%</li>
+    <li data-correct>About 66%, less some headroom</li>
+    <li>50%</li>
+  </ol>
+  <div class="why"><p>If one of three fails, the other two carry 3/2 of their normal load, so normal load must be at most 2/3. 50% is the two-region number. Real plans subtract more headroom.</p></div>
+</div>
+
+<h3>Operational practices</h3>
+<ul>
+<li>Region-independent control planes: CI/CD, IaC state, secrets, identity and observability must work if any one region is gone.</li>
+<li>Hunt hidden single-region dependencies, such as a "global" service hosted in one region or a third-party API with one endpoint.</li>
+<li>Deploy region by region with bake time. A bad deploy must not hit every region at once (Chapter 62).</li>
+<li>Rehearse region evacuation to prove you can do it.</li>
+<li>Observe per region and globally, and compare regions to spot regional problems.</li>
+</ul>
+
+<h3>Worked example: active-active for a B2B procurement SaaS</h3>
+<p>Illustrative. Customers in India, Southeast Asia and Europe. EU data must stay in the EU. Order placement must be under 300 ms p95 and highly available. Inventory must not oversell. Analytics can lag.</p>
+<details class="try"><summary>Try it yourself first, then reveal the design</summary>
+<h4>Design: home-region partitioning by tenant</h4>
+<ul>
+<li>Regions: Mumbai (IN), Singapore (SEA), Frankfurt (EU). Each tenant has a home region, with EU tenants pinned to the EU. A small replicated, read-mostly global directory maps <code>tenant_id</code> to <code>home_region</code>.</li>
+<li>Each region runs the full stack and its own PostgreSQL primary for tenants homed there, plus async replicas of other regions' data for DR (excluding EU tenants' data outside the EU unless allowed).</li>
+<li>Edge routing: an anycast LB sends users to the nearest region. The API gateway reads the token's <code>tenant_id</code>, looks up the home region (cached), and forwards writes (and most reads) over the private backbone when needed.</li>
+<li>Inventory and orders live in the tenant's home region: one writer, so no conflicts.</li>
+<li>Cross-tenant flow (a European supplier selling to an Indian restaurant): the order belongs to the buyer's region. The supplier's views come from replicated events (CQRS read models), and supplier actions such as confirming a PO are commands forwarded to the order's home region.</li>
+<li>Failover: if Mumbai fails, IN tenants are re-homed to Singapore by promoting its replica (RPO equals replication lag). EU tenants fail over to a second EU location to respect residency.</li>
+</ul>
+<p><strong>Latency check:</strong> Mumbai to Frankfurt is about 120 ms round trip (illustrative). A forwarded write adds that much, which is fine for rare cases and unacceptable for every request. That is why home routing keeps most requests local.</p>
+<h4>Routing middleware (TypeScript)</h4>
+<pre><code>const LOCAL_REGION = process.env.REGION!;                 // e.g. "ap-south-1"
+const directory = new HomeRegionDirectory({ cacheTtlMs: 30_000 });
+
+app.use(async (req, res, next) =&gt; {
+  const tenant = req.auth?.tenantId;
+  if (!tenant) return next();
+  const home = await directory.homeRegion(tenant);         // e.g. "eu-central-1"
+  if (home === LOCAL_REGION) return next();
+  // Forward over the private backbone, preserving identity and trace context
+  return proxyTo(`https://api.${home}.internal`, req, res, {
+    headers: { "x-forwarded-region": LOCAL_REGION, traceparent: req.get("traceparent") ?? "" },
+    timeoutMs: 2_000,
+  });
+});</code></pre>
+<h4>Globally consistent alternative for the directory (CockroachDB)</h4>
+<pre><code>-- Each row lives (leaseholder) in its home region; local tenants stay local
+CREATE TABLE tenants (
+  tenant_id UUID PRIMARY KEY,
+  name STRING NOT NULL,
+  crdb_region crdb_internal_region NOT NULL
+) LOCALITY REGIONAL BY ROW;
+-- Reference data replicated for fast reads everywhere:
+CREATE TABLE currencies (code STRING PRIMARY KEY, name STRING) LOCALITY GLOBAL;</code></pre>
+<h4>Conflict-free counter (per-region fields)</h4>
+<pre><code># Each region increments only its own field; total = sum of fields. No conflicts.
+def record_view(r, product_id: str, region: str):
+    r.hincrby(f"views:{product_id}", region, 1)
+
+def total_views(r, product_id: str) -&gt; int:
+    return sum(int(v) for v in r.hvals(f"views:{product_id}"))</code></pre>
+<h4>Never oversell across regions</h4>
+<p>Keep a warehouse's inventory in one home region and have other regions place reservations by command. Or pre-allocate stock quotas per region and rebalance periodically, a common flash-sale pattern.</p>
+<h4>Region-by-region deploys (Argo CD ApplicationSet, conceptual)</h4>
+<pre><code>apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata: { name: orders }
+spec:
+  generators:
+  - list:
+      elements:
+      - { region: ap-southeast-1, wave: "1" }   # smallest region first
+      - { region: ap-south-1,     wave: "2" }
+      - { region: eu-central-1,   wave: "3" }
+  template:
+    metadata:
+      name: "orders-{{region}}"
+      annotations: { argocd.argoproj.io/sync-wave: "{{wave}}" }
+    spec:
+      project: prod
+      source: { repoURL: https://github.com/acme/gitops, path: "apps/orders/overlays/{{region}}", targetRevision: main }
+      destination: { name: "prod-{{region}}", namespace: prod }</code></pre>
+<p>In practice, add health gates and bake time between waves through a progressive-sync feature or your pipeline.</p>
+</details>
+
+<div class="quiz" data-id="mr-q5">
+  <p class="qq">In the procurement design, why do most requests avoid the 120 ms cross-region hop?</p>
+  <ol>
+    <li data-correct>Tenants are homed near their users, so the gateway usually finds the home region is the local one</li>
+    <li>Writes are applied locally and merged later with LWW</li>
+    <li>The directory lookup removes network latency</li>
+  </ol>
+  <div class="why"><p>Home-region routing keeps the single writer close to its users. Forwarding is the exception. LWW is not used at all, since single-writer avoids conflicts, and the directory only decides where to send the request.</p></div>
+</div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Need</th><th>Options</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Globally consistent SQL</td><td>Spanner, CockroachDB, YugabyteDB, Aurora DSQL, TiDB</td><td>Strong consistency, cross-region write latency</td></tr>
+<tr><td>Multi-region NoSQL</td><td>DynamoDB global tables, Cosmos DB, Cassandra/ScyllaDB multi-DC, MongoDB Atlas global clusters</td><td>Understand consistency and conflict behaviour</td></tr>
+<tr><td>Cross-region relational replicas</td><td>Aurora Global Database, RDS/Cloud SQL/Azure replicas, AlloyDB secondary clusters</td><td>Read-local/write-global or DR</td></tr>
+<tr><td>CRDT-based stores</td><td>Redis Enterprise Active-Active, Riak, AntidoteDB, Automerge/Yjs</td><td>Conflict-free merges for supported types</td></tr>
+<tr><td>Global routing</td><td>GCP global LB, AWS Global Accelerator, Cloudflare, Azure Front Door, Route 53, NS1</td><td>Health-based failover</td></tr>
+<tr><td>Streaming across regions</td><td>Kafka MirrorMaker 2, Confluent Cluster Linking, global Pub/Sub, Event Hubs geo-replication</td><td>Offset translation, duplicates</td></tr>
+<tr><td>Multi-cluster Kubernetes</td><td>Argo CD ApplicationSets, Flux, multi-cluster meshes, Karmada</td><td>Consistent deployments across regions</td></tr>
+</tbody></table></div>
+
+<h3>DR strategy and cost</h3>
+<div class="widget" data-widget="dr" data-title="RTO and RPO versus topology"><p>Slide RTO and RPO toward zero and watch the suggested strategy move from backup-restore toward active-active, with the cost climbing.</p></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="mr-failover" data-title="Region A just died">
+  <div class="step" data-step="start">
+    <p>Two regions, each running at 75% of capacity. Region A fails at 14:00 and global LB shifts all traffic to region B. Region B CPU hits 100%, p99 goes to 12 s and 503s climb. What do you do first?</p>
+    <button data-go="wait">Wait for autoscaling to catch up, it will settle</button>
+    <button data-go="shed">Shed non-critical traffic and degrade features while you emergency-scale</button>
+    <button data-go="failback">Send traffic back to region A to share the load</button>
+  </div>
+  <div class="step" data-step="wait" data-end="bad"><p>At 150% of normal load, autoscaling is too slow and quotas may block it. Queues grow and retries multiply the load, so region B tips into a full outage and you lose both regions' worth of service.</p></div>
+  <div class="step" data-step="failback" data-end="bad"><p>Region A is down, so this just sends users to a dead region and adds errors. Failing back is only for after A is healthy and verified.</p></div>
+  <div class="step" data-step="shed">
+    <p>Errors drop to 2% as batch and recommendation traffic is dropped. Capacity is still tight. What is the lasting fix after the incident?</p>
+    <button data-go="n1">N+1 capacity planning, pre-raised quotas, load-shedding policy, regular evacuation drills</button>
+    <button data-go="bigger">Run both regions at 90% to save money, since failures are rare</button>
+    <button data-go="blame">Ask the capacity team to be more careful next time</button>
+  </div>
+  <div class="step" data-step="n1" data-end="good"><p>Right. Size regions so the loss of one is absorbable, make sure quotas and autoscaling can deliver, define in advance what you shed, and prove it with evacuation drills.</p></div>
+  <div class="step" data-step="bigger" data-end="bad"><p>Higher utilisation makes the failover collapse worse. It saves money until the exact day you needed the headroom.</p></div>
+  <div class="step" data-step="blame" data-end="meh"><p>Vague and unowned. Fix the system with planning rules, quota requests and drills, not with reminders.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Surviving region collapses under 2x load</td><td>Both ran at 75%, slow autoscaling, low quotas</td><td>Shed non-critical traffic, emergency scale, degrade</td><td>N+1 planning, pre-raised quotas, shedding policy, evacuation drills</td></tr>
+<tr><td>Settings revert; edits seen in two regions</td><td>Multi-master LWW and users routed to different regions mid-session</td><td>Restore from audit trail</td><td>Home-region writes, sticky routing, versioned conditional writes, CRDTs only where merges fit</td></tr>
+<tr><td>"Multi-region" app down with one region; login fails everywhere</td><td>IdP, secrets manager or flag service lived in one region</td><td>Break-glass auth, manual flag defaults</td><td>Dependency audit, multi-region critical services, evacuation drills</td></tr>
+<tr><td>Errors in every region right after a release</td><td>Pipeline deployed to all regions at once</td><td>Roll back everywhere</td><td>Region-by-region rollout with health gates and bake time, smallest region first</td></tr>
+<tr><td>Replication lag grows to hours, RPO violated</td><td>Bulk backfill saturated cross-region bandwidth</td><td>Throttle the job, prioritise critical replication</td><td>Rate-limit bulk writes, separate analytics replication, per-region lag alerts tied to RPO</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><p>Start with why you need multi-region (availability, latency, residency) and pick the simplest topology that meets it. Data placement is the design: single writer per entity avoids most conflicts, consensus databases fit strong-consistency needs, and CRDTs or merges fit only where semantics allow. Plan capacity for losing a region and prove it with evacuation drills. Keep the control plane and critical dependencies region-independent, and change one region at a time.</p></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Active-passive vs active-active</div><div>Passive: one region serves, another waits and is promoted on failure. Active: several regions serve at once, with better latency and availability but a hard data-consistency problem.</div></div>
+  <div class="fc"><div>Home-region partitioning</div><div>Each tenant or entity has one region where writes happen. Single writer means no conflicts, most traffic stays local, and residency is solved. Failover re-homes partitions.</div></div>
+  <div class="fc"><div>Globally consistent DB cost</div><div>Commits need a majority across regions, so RPO is near 0 but writes pay cross-region round trips. Place leaders near users to reduce it.</div></div>
+  <div class="fc"><div>Last-writer-wins</div><div>Simple conflict rule that silently drops one concurrent update and depends on clocks. Avoid it for data where both updates matter.</div></div>
+  <div class="fc"><div>CRDT</div><div>Data type that merges concurrent updates automatically: counters, sets, registers. Fits specific types, not invariants like never-negative stock.</div></div>
+  <div class="fc"><div>N+1 regional capacity</div><div>Run each of N regions at no more than about (N-1)/N, minus headroom, so one can fail. 2 regions: about 50%. 3 regions: about 66%.</div></div>
+  <div class="fc"><div>GeoDNS vs anycast</div><div>GeoDNS is simple but failover waits on TTLs. Anycast routes at network level to the nearest healthy edge, so failover is faster.</div></div>
+  <div class="fc"><div>Hidden single-region dependency</div><div>A supposedly global service (IdP, secrets, flags, third-party API) that lives in one region and takes down login everywhere.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>1. Compare active-passive and active-active multi-region architectures.</summary><div class="a">
+<p>Active-passive: one region serves all traffic; the other holds replicated data and is promoted on failure. It is simpler and has no write conflicts, but the standby may be idle capacity, failover takes minutes, and users far from the active region get higher latency.</p>
+<p>Active-active: several regions serve traffic simultaneously. It gives lower latency, faster failover and used capacity, but you must design data consistency for writes from multiple places, plus routing, capacity for losing a region, and more operational complexity. I would start with the simplest topology that meets the availability, latency and residency goals.</p></div></details>
+<details class="q"><summary>2. What is home-region (geo-partitioned) data, and how does it avoid conflicts?</summary><div class="a">
+<p>Data is partitioned by user, tenant or entity, and each partition has one home region where all writes happen. A directory or rule maps partition to region, and requests landing elsewhere are forwarded or redirected. Because each entity has a single writer, there are no concurrent conflicting writes. Most traffic stays local, residency is easy, and failover re-homes the partitions of a failed region. Cross-partition operations need explicit design, such as the order owned by the buyer's region plus events or sagas.</p></div></details>
+<details class="q"><summary>3. How do Spanner or CockroachDB provide strong consistency across regions, and what does it cost?</summary><div class="a">
+<p>They replicate with consensus (Paxos or Raft): a write commits when a majority of replicas, spread across regions, agree. Spanner also uses TrueTime for globally ordered timestamps. Losing a region loses no committed data, so RPO is about 0 and failover is automatic.</p>
+<p>The cost is write latency, since each commit waits on cross-region round trips. Mitigate with leaseholders or leaders near users, regional-by-row tables, and follower reads with bounded staleness.</p></div></details>
+<details class="q"><summary>4. Why is last-writer-wins dangerous in multi-master setups?</summary><div class="a">
+<p>It resolves concurrent writes by keeping the one with the later timestamp and silently discarding the other. Users see settings revert and no error is raised. It also depends on clock accuracy, so skew can pick the wrong winner. Safer options: single writer per entity, versioned conditional writes, CRDTs where the data type merges cleanly, or application-level merges.</p></div></details>
+<details class="q"><summary>5. How would you prevent overselling inventory in an active-active system?</summary><div class="a">
+<p>"Stock never below zero" is an invariant that async multi-master cannot guarantee. Keep each warehouse's inventory in one home region and let other regions place reservations by sending commands to it. Or pre-allocate stock quotas per region and rebalance periodically, which is common for flash sales. A strongly consistent database for the inventory table is a third option, at the cost of write latency.</p></div></details>
+<details class="q"><summary>6. How do you plan capacity so a region's failure doesn't take down the others?</summary><div class="a">
+<p>Plan N+1: with N regions, each runs at no more than about (N-1)/N of capacity minus headroom, so 2 regions at about 50% or less, 3 at about 66%. Where that is too costly, rely on autoscaling and pre-raised quotas, and prove they react fast enough. Add load-shedding policies for non-critical traffic, and run region-evacuation drills to test it.</p></div></details>
+<details class="q"><summary>7. How would you handle data residency requirements in a global SaaS?</summary><div class="a">
+<p>Home-region partitioning by tenant, with EU tenants pinned to EU regions. A small global directory maps tenant to home region and contains no regulated data. DR replicas for EU tenants stay inside the EU, with a second EU region for failover. Gateways route and forward by tenant. Also check logs, backups, analytics pipelines and caches for residency leaks.</p></div></details>
+<details class="q"><summary>8. What hidden single-region dependencies should you look for?</summary><div class="a">
+<p>Identity provider tenant, secrets manager, feature-flag service, DNS or certificate management, CI/CD and IaC state, observability and paging, a "global" internal service hosted in one region, third-party APIs with one endpoint, and zone-specific hard-coded endpoints or single-AZ NAT gateways. Find them by dependency audit and by actually evacuating a region.</p></div></details>
+</section>
+
+<div class="part-label">Chapter 69 · Chaos Engineering and Game Days</div>
+<section id="chaos" data-toc="Chaos and game days"><h2>Chaos Engineering and Game Days</h2>
+
+<h3>The idea</h3>
+<p><strong>Chaos engineering</strong> means deliberately injecting failures in a controlled way (killing instances, adding latency, failing a dependency, filling a disk, shutting down a zone) to learn whether the system behaves as you believe. A <strong>game day</strong> is a planned exercise where a team runs such failures, or simulated incidents, together and practises detection, response and recovery.</p>
+<p>The aim is not to break things for fun. It is to find weaknesses before they find you at 3 a.m., to check that timeouts, retries, failovers, alerts and runbooks really work, and to build confidence. Netflix popularised it (Chaos Monkey, 2011) and the community wrote the principles at principlesofchaos.org.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Buildings run fire drills: the alarm rings on purpose, people practise leaving, and the safety officer finds the blocked stairwell nobody knew about. Carmakers crash cars into walls to see if the airbags deploy. Nobody waits for a real fire or crash. Chaos experiments are drills and crash tests for software.</p></div>
+
+<h3>The experiment loop</h3>
+<pre class="mermaid">
+flowchart TB
+  H[Form hypothesis] --> S[Define steady-state metrics]
+  S --> P[Plan: scope, blast radius, abort, rollback, roles]
+  P --> I[Inject failure: staging first, then small prod scope]
+  I --> O[Observe metrics, alerts, traces, humans]
+  O --> X{Abort condition hit?}
+  X -- yes --> R[Stop injection, restore]
+  X -- no --> C[Complete, compare with hypothesis]
+  R --> W[Write findings, fix, update runbooks and alerts]
+  C --> W
+  W --> A[Automate recurring experiments]
+</pre>
+
+<h3>The five principles</h3>
+<ol>
+<li><strong>Hypothesis around steady state:</strong> measure outputs (throughput, error rate, latency, business KPIs), not internal attributes.</li>
+<li><strong>Vary real-world events:</strong> crashes, network failures, dependency outages, spikes, clock skew, bad deploys.</li>
+<li><strong>Run in production, eventually:</strong> staging rarely matches production traffic, data and config.</li>
+<li><strong>Automate</strong> experiments to run continuously.</li>
+<li><strong>Minimise blast radius:</strong> start small and keep abort switches.</li>
+</ol>
+
+<div class="quiz" data-id="ch-q1">
+  <p class="qq">Which is a good steady-state metric for a chaos hypothesis?</p>
+  <ol>
+    <li>CPU usage on each pod</li>
+    <li data-correct>Checkout success rate and p99 latency</li>
+    <li>Number of running containers</li>
+  </ol>
+  <div class="why"><p>Steady state is measurable output that users or the business feel. CPU and container counts are internal attributes; they can change a lot while users notice nothing, or stay flat while users are failing.</p></div>
+</div>
+
+<h3>Start safe: a maturity path</h3>
+<div class="order" data-id="ch-maturity" data-title="Chaos maturity path">
+  <p>Put the maturity path in order, from least to most risky.</p>
+  <ol>
+    <li>Tabletop exercise: talk through a scenario with diagrams and runbooks</li>
+    <li>Experiments in staging or a production-like environment</li>
+    <li>Production, tiny scope: one pod or 1% of traffic, team watching</li>
+    <li>Production, larger scope: zone failure, dependency blackholing, region evacuation</li>
+    <li>Continuous, automated experiments on a schedule or in CI/CD</li>
+  </ol>
+  <div class="why"><p>Each step earns trust for the next. Tabletops cost nothing and reveal a lot; automation comes last because you only schedule experiments you already know are safe and stoppable.</p></div>
+</div>
+
+<h3>What to test: the experiment catalogue</h3>
+<div class="tbl"><table><thead><tr><th>Category</th><th>Experiment</th><th>What you learn</th></tr></thead><tbody>
+<tr><td>Compute</td><td>Kill pods or instances; terminate or drain a node</td><td>Restart behaviour, PDBs, graceful shutdown, headroom</td></tr>
+<tr><td>Zone/region</td><td>Block a zone's subnets; evacuate a region</td><td>Multi-AZ/region failover, capacity planning, hidden dependencies</td></tr>
+<tr><td>Network</td><td>Add latency (e.g. 300 ms) or packet loss; partition services</td><td>Timeouts, retries, circuit breakers, UX under slowness</td></tr>
+<tr><td>Dependencies</td><td>Blackhole Redis, a third-party API, the auth service</td><td>Fallbacks, graceful degradation, error handling</td></tr>
+<tr><td>Resources</td><td>CPU stress, memory pressure, disk fill, fd exhaustion</td><td>Alerts, eviction, OOM handling</td></tr>
+<tr><td>Data</td><td>Database failover; replica lag; read-only primary</td><td>Driver reconnection, retry correctness, failover time</td></tr>
+<tr><td>Time</td><td>Clock skew on a node</td><td>Token validation, TTLs, ordering assumptions</td></tr>
+<tr><td>Traffic</td><td>Load spikes, retry storms</td><td>Autoscaling, rate limiting, load shedding</td></tr>
+<tr><td>Deployments</td><td>Bad config to a canary; deploy during traffic</td><td>Canary analysis, rollback automation</td></tr>
+<tr><td>People/process</td><td>Page on-call for a simulated incident; primary unavailable</td><td>Escalation, runbooks, communication, access</td></tr>
+</tbody></table></div>
+
+<div class="widget" data-widget="breaker" data-title="Test a circuit breaker"><p>Break the dependency and watch the breaker move closed, open and half-open. This is what a latency or blackhole experiment should confirm in your real service.</p></div>
+
+<div class="quiz" data-id="ch-q2">
+  <p class="qq">You add 500 ms latency to the pricing service. What is the most valuable thing to check?</p>
+  <ol>
+    <li>Whether pricing's own CPU rises</li>
+    <li data-correct>Whether callers' timeouts, fallbacks and circuit breakers keep checkout inside its SLO</li>
+    <li>Whether the chaos tool reports success</li>
+  </ol>
+  <div class="why"><p>The experiment tests the callers' resilience, not the slow service itself. Pricing CPU is an internal detail, and the tool reporting success only means the fault was injected.</p></div>
+</div>
+
+<h3>Designing an experiment</h3>
+<p>Write a one-page plan with these parts:</p>
+<ul>
+<li><strong>Hypothesis:</strong> "If we add 500 ms latency to the pricing service for 10 minutes, checkout p99 stays under 1.5 s thanks to the 300 ms timeout and cached-price fallback, and errors stay under 0.5%."</li>
+<li><strong>Steady-state metrics</strong> and where you will watch them (dashboards, SLOs).</li>
+<li><strong>Scope / blast radius:</strong> environment, traffic percentage, which instances, duration.</li>
+<li><strong>Abort conditions:</strong> e.g. checkout error rate over 2% for 2 minutes, or any SEV2 signal, so stop immediately.</li>
+<li><strong>Rollback method:</strong> how to stop the injection instantly (stop button, flag).</li>
+<li><strong>Communication:</strong> who is told (on-call, support, stakeholders); visible in status channels; avoid peak hours at first.</li>
+<li><strong>Roles:</strong> experiment lead, observers, scribe.</li>
+</ul>
+
+<h3>Game days</h3>
+<p>A game day is a scheduled session, often 2 to 4 hours, where a team runs one or more experiments or simulated incidents.</p>
+<ul>
+<li>Invite the service team, on-call and SRE, sometimes support and product.</li>
+<li>Run realistic scenarios; on-call responds as if it were real, using runbooks, dashboards and paging.</li>
+<li>A facilitator injects complications: "the runbook link is broken", "the primary on-call is unreachable".</li>
+<li>Debrief immediately: what surprised us, what broke, what was slow, what to fix.</li>
+<li>Track actions like postmortem actions (Chapter 70).</li>
+</ul>
+<p><strong>Wheel of misfortune</strong> (from Google SRE practice): a facilitator replays a past incident and a team member plays on-call. Great for training.</p>
+<p><strong>DR drills</strong> are game days for disaster recovery (Chapter 67): restore from backup and measure RTO, fail a database over across regions, evacuate a region, fail back. Run them on a schedule, for example quarterly for Tier 0.</p>
+
+<h3>Safety and culture</h3>
+<ul>
+<li>Get leadership support and frame chaos as risk reduction.</li>
+<li>Start with experiments you expect to pass. If you already know something will fail, fix it first.</li>
+<li>Never run experiments during incidents, major launches or freeze periods.</li>
+<li>Keep results blameless; the point is learning.</li>
+<li>Stay within error budgets (Chapter 56). The budget is a principled limit on production experiments.</li>
+</ul>
+
+<div class="quiz" data-id="ch-q3">
+  <p class="qq">Your team already knows a service has no connect timeout and will hang if the database fails over. What should you do?</p>
+  <ol>
+    <li>Run the failover experiment in production to prove it</li>
+    <li data-correct>Fix it first, then run the experiment to verify the fix</li>
+    <li>Skip chaos for this service forever</li>
+  </ol>
+  <div class="why"><p>Chaos is for finding unknowns. Spending error budget to prove a known weakness hurts customers for no new information. Fix, then test to confirm.</p></div>
+</div>
+
+<h3>Worked example: a zone-failure game day</h3>
+<p>Illustrative. Orders API on Kubernetes across 3 zones. PostgreSQL primary in zone A with a synchronous standby in B. Redis primary in A with a replica in C. Kafka: 3 brokers across zones.</p>
+<p><strong>Hypothesis:</strong> losing zone A causes under 2 minutes of elevated errors (under 5%), automatic DB and Redis failover within 60 s, no data loss, and only the expected zone and failover alerts page.</p>
+<p><strong>Plan:</strong> production, Tuesday 11:00 (moderate traffic), announced in #ops and to support. A network ACL blocks zone A subnets for app nodes, DB and Redis (via a cloud fault-injection service) for 15 minutes. Abort if checkout errors exceed 5% for 3 minutes or DB failover is not done in 5 minutes. Observers: IC role, DB owner, platform engineer, scribe.</p>
+
+<details class="try"><summary>Try it yourself first: what weaknesses would you expect to find?</summary>
+<p><strong>Findings (illustrative):</strong></p>
+<ol>
+<li>PostgreSQL failover took about 40 s. Good.</li>
+<li>App pods in B and C reconnected, except one service on an old driver with no connect timeout: threads hung for 2 minutes and checkout errors peaked at 9%, nearly hitting the abort threshold.</li>
+<li>Redis failed over, but the client cached the old primary's IP, so cache misses spiked DB load.</li>
+<li>Kubernetes rescheduled zone-A pods onto B and C, but the cluster autoscaler hit node-group maximums; 8 pods stayed Pending for 6 minutes.</li>
+<li>Two alerts paged twice through different routes (noise).</li>
+<li>The DB failover runbook pointed to an outdated dashboard.</li>
+</ol>
+<p><strong>Actions:</strong> set connect and read timeouts in the legacy service; upgrade the Redis client to follow Sentinel or endpoint changes; raise node-group max and add overprovisioning headroom; dedupe alerts; update the runbook. Rerun in 4 weeks: passed, with errors under 2% for about 70 s.</p>
+</details>
+
+<h3>Tooling in code</h3>
+<h4>Chaos Mesh: latency to half the pricing pods</h4>
+<pre><code>apiVersion: chaos-mesh.org/v1alpha1
+kind: NetworkChaos
+metadata: { name: pricing-latency, namespace: prod }
+spec:
+  action: delay
+  mode: fixed-percent
+  value: "50"                         # half of the pricing pods
+  selector: { namespaces: [prod], labelSelectors: { app: pricing } }
+  delay: { latency: "500ms", jitter: "100ms", correlation: "50" }
+  duration: "10m"</code></pre>
+<h4>LitmusChaos pod-delete (excerpt)</h4>
+<pre><code>apiVersion: litmuschaos.io/v1alpha1
+kind: ChaosEngine
+metadata: { name: orders-pod-delete, namespace: prod }
+spec:
+  appinfo: { appns: prod, applabel: "app=orders", appkind: deployment }
+  chaosServiceAccount: litmus-admin
+  experiments:
+  - name: pod-delete
+    spec:
+      components:
+        env:
+        - { name: TOTAL_CHAOS_DURATION, value: "120" }
+        - { name: CHAOS_INTERVAL, value: "20" }
+        - { name: PODS_AFFECTED_PERC, value: "30" }</code></pre>
+<h4>AWS Fault Injection Service with a stop condition</h4>
+<pre><code>{
+  "description": "Stop 30% of orders tasks in one AZ",
+  "targets": { "orders-tasks": { "resourceType": "aws:ecs:task", "resourceTags": { "service": "orders" },
+      "filters": [{ "path": "AvailabilityZone", "values": ["ap-south-1a"] }],
+      "selectionMode": "PERCENT(30)" } },
+  "actions": { "stop-tasks": { "actionId": "aws:ecs:stop-task", "targets": { "Tasks": "orders-tasks" } } },
+  "stopConditions": [{ "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws:cloudwatch:ap-south-1:123456789012:alarm:checkout-error-rate-high" }],
+  "roleArn": "arn:aws:iam::123456789012:role/fis-experiments"
+}</code></pre>
+<p>The <code>stopConditions</code> alarm is the automatic abort: if checkout errors alarm, FIS halts the experiment without a human.</p>
+<h4>Application-level fault injection (TypeScript, behind a guarded flag)</h4>
+<pre><code>app.use(async (req, _res, next) =&gt; {
+  const fault = await flags.getObjectValue("chaos-fault", null,
+    { targetingKey: req.auth?.tenantId ?? "anon" });
+  if (fault?.route &amp;&amp; req.path.startsWith(fault.route)) {
+    if (fault.latencyMs) await new Promise((r) =&gt; setTimeout(r, fault.latencyMs));
+    if (fault.errorRate &amp;&amp; Math.random() &lt; fault.errorRate)
+      return next(new Error("chaos: injected failure"));
+  }
+  next();
+});
+// Restrict targeting to internal/synthetic tenants unless running an approved production experiment.</code></pre>
+<h4>Toxiproxy in CI: slow database, assert fallback</h4>
+<pre><code>from toxiproxy import Toxiproxy
+proxy = Toxiproxy().create(name="pg", listen="127.0.0.1:25432", upstream="postgres:5432")
+proxy.add_toxic(name="latency", type="latency", attributes={"latency": 2000})
+resp = client.get("/v1/catalog?category=dairy")
+assert resp.status_code == 200 and resp.json()["degraded"] is True   # served from cache fallback
+proxy.destroy()</code></pre>
+<h4>Go: failing a dependency through an interface in unit tests</h4>
+<pre><code>type flakyPricing struct{ PricingClient }
+func (f flakyPricing) Price(ctx context.Context, sku string) (Price, error) {
+    select {
+    case &lt;-time.After(2 * time.Second):
+        return Price{}, nil
+    case &lt;-ctx.Done():
+        return Price{}, ctx.Err() // proves our timeout fires
+    }
+}</code></pre>
+
+<div class="quiz" data-id="ch-q4">
+  <p class="qq">What is the job of the <code>stopConditions</code> alarm in the FIS template?</p>
+  <ol>
+    <li>To notify the team that the experiment started</li>
+    <li data-correct>To halt the experiment automatically when a customer-facing metric breaches its threshold</li>
+    <li>To schedule the next experiment</li>
+  </ol>
+  <div class="why"><p>It is the automated abort condition tied to an SLO-style alarm, which keeps blast radius bounded even if nobody is watching closely. Notification and scheduling are separate concerns.</p></div>
+</div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Scope</th><th>Strengths</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Chaos Mesh (CNCF)</td><td>Kubernetes</td><td>Rich faults (pod, network, IO, time, stress), dashboard, workflows</td><td>Popular open source</td></tr>
+<tr><td>LitmusChaos (CNCF)</td><td>Kubernetes</td><td>Experiment hub, probes, workflows</td><td>Open source</td></tr>
+<tr><td>AWS Fault Injection Service</td><td>AWS resources</td><td>Native actions (EC2, ECS, EKS, RDS, network), stop conditions, AZ scenarios</td><td>Managed</td></tr>
+<tr><td>Azure Chaos Studio</td><td>Azure resources</td><td>Native and agent-based faults</td><td>Managed</td></tr>
+<tr><td>Google Cloud</td><td>GCP</td><td>No single native product; scripts and tools</td><td>Commonly open-source tools, Chaos Toolkit extensions</td></tr>
+<tr><td>Gremlin</td><td>Multi-platform</td><td>Safety controls, reliability scoring</td><td>Commercial SaaS</td></tr>
+<tr><td>Steadybit</td><td>Multi-platform</td><td>Experiment library</td><td>Commercial SaaS</td></tr>
+<tr><td>Chaos Toolkit</td><td>Multi-platform</td><td>Declarative experiments, extensions</td><td>Open source</td></tr>
+<tr><td>Toxiproxy</td><td>App tests</td><td>Simulates network conditions between services</td><td>Great for CI</td></tr>
+<tr><td>Service mesh fault injection (Istio, Linkerd)</td><td>HTTP/gRPC</td><td>Delays and aborts via config</td><td>Easy for L7 faults</td></tr>
+<tr><td>Load tools (k6, Locust, Gatling)</td><td>Traffic</td><td>Spikes, soak tests</td><td>Pair with chaos</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="ch-gameday-wrong" data-title="The game day goes wrong">
+  <div class="step" data-step="start">
+    <p>It is a Tuesday 11:00 game day. You add 800 ms latency to an internal "config" service, intending to test one app. Within 3 minutes every service reports timeouts, checkout errors reach 6% and the auth service is slow too. Your plan said abort at 5% for 3 minutes, but the tool has no automatic stop. What do you do?</p>
+    <button data-go="wait">Let it run one more minute to see whether it recovers on its own</button>
+    <button data-go="stop">Hit the stop switch now and confirm that metrics return to steady state</button>
+    <button data-go="debug">Open traces to find out which service is the bottleneck, then decide</button>
+  </div>
+  <div class="step" data-step="wait" data-end="bad"><p>Abort conditions exist so nobody argues in the moment. Waiting burns error budget and customers are failing. Blast radius is larger than planned, so stop first and analyse after.</p></div>
+  <div class="step" data-step="debug" data-end="meh"><p>Investigating while the fault still runs prolongs customer impact. Understanding is useful, but stop the injection first, since it is the cause you control.</p></div>
+  <div class="step" data-step="stop">
+    <p>The injection stops and error rate drops to baseline in 90 seconds. Customers saw about 4 minutes of elevated errors. The config service turns out to be shared by auth and several other services. What now?</p>
+    <button data-go="blame">Find the engineer who picked the target and have a conversation about carelessness</button>
+    <button data-go="review">Run a blameless review: map shared dependencies, add automatic stop conditions on SLO alarms, shrink scope, rerun in staging first</button>
+    <button data-go="cancel">Cancel the chaos programme, it is too risky</button>
+  </div>
+  <div class="step" data-step="review" data-end="good"><p>The failure was a systemic gap: underestimated blast radius, a shared dependency nobody mapped, and no automatic stop. Fix those, communicate findings and the risk avoided, and keep going with smaller scope. This is what keeps leadership support.</p></div>
+  <div class="step" data-step="blame" data-end="bad"><p>Blaming people makes the team hide mistakes and stop running experiments. The plan allowed the failure, so fix the plan and the tooling.</p></div>
+  <div class="step" data-step="cancel" data-end="meh"><p>Stopping removes the learning that revealed a hidden shared dependency. Clear policy on scope, timing, budgets and stop conditions makes the programme safe enough to continue.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Experiment caused a real outage across services</td><td>Blast radius underestimated; shared dependency; no automatic stop</td><td>Stop it and recover</td><td>Staging first, smaller scope, stop conditions on SLO alarms, dependency mapping, error-budget limits</td></tr>
+<tr><td>Real zone outage causes 40 minutes of downtime despite "multi-AZ"</td><td>Never tested; zone-specific endpoint hard-coded; single-AZ NAT gateway</td><td>Manual workarounds</td><td>Regular zone-failure game days; single-zone component review</td></tr>
+<tr><td>Killed dependency caused user errors but no page for 15 minutes</td><td>Alerts on averages; synthetic checks missed the journey</td><td>None beyond manual detection</td><td>SLO burn alerts and journey synthetics; use game days to test alerts</td></tr>
+<tr><td>DB promotion script fails with permission errors in a DR drill</td><td>IAM roles changed; nobody ran it in a year</td><td>Manual promotion by an expert</td><td>Scheduled drills, scripts tested in CI against staging, runbook ownership</td></tr>
+<tr><td>Chaos programme paused after one customer-visible blip</td><td>No framework tying experiments to error budgets; poor communication</td><td>Explain findings and the risk avoided</td><td>Clear policy (scope, timing, budgets, stop conditions), visible results, start low-risk</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><p>Resilience claims are hypotheses until tested; experiments and game days turn diagrams into evidence. Start small: tabletop, staging, tiny production scope, then automation. Always define steady state, blast radius and abort conditions before injecting. Exercise people and process too: paging, runbooks, access and communication. Feed findings into priorities and rerun experiments to confirm the fixes.</p></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Chaos engineering</div><div>Injecting controlled failures to verify hypotheses about how the system behaves, so you find weaknesses before real incidents do.</div></div>
+  <div class="fc"><div>Steady state</div><div>Measurable outputs such as orders per minute, error rate and p99, used to judge whether an experiment affected users.</div></div>
+  <div class="fc"><div>Blast radius and abort conditions</div><div>Limit scope (instances, traffic share, duration) and set automatic stop rules tied to SLO alarms, so a bad experiment ends itself.</div></div>
+  <div class="fc"><div>Game day</div><div>A 2 to 4 hour team exercise of experiments or simulated incidents, with a facilitator adding complications and an immediate debrief.</div></div>
+  <div class="fc"><div>Wheel of misfortune</div><div>Replay a past incident while a team member plays on-call. Cheap and effective training.</div></div>
+  <div class="fc"><div>DR drill</div><div>Game day for disaster recovery: restore, fail over, evacuate, fail back, and measure real RTO and RPO. Do it on a schedule.</div></div>
+  <div class="fc"><div>Error budgets and chaos</div><div>The budget is the principled limit on production experiments: stay inside it, and stop if you are burning it.</div></div>
+  <div class="fc"><div>Findings become fixes</div><div>Every experiment ends in actions: timeouts, alert changes, runbook updates, then a rerun to confirm.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>1. What is chaos engineering and how is it different from just breaking things?</summary><div class="a">
+<p>It is the disciplined practice of injecting failures to test a hypothesis about steady-state behaviour. Random breakage has no hypothesis, no limit on scope, no abort conditions and no learning loop. Chaos engineering defines measurable steady state, limits blast radius, has a stop switch, observes the result, and turns findings into fixes.</p></div></details>
+<details class="q"><summary>2. Describe how you'd design a safe chaos experiment.</summary><div class="a">
+<p>Write a one-page plan: a hypothesis with numbers, steady-state metrics and dashboards, scope and blast radius (environment, traffic share, duration), abort conditions (e.g. checkout errors over 2% for 2 minutes) preferably automated via alarms, a fast rollback method, communication to on-call and support, and named roles (lead, observers, scribe). Start in staging, then a small production slice during business hours, and stay within the error budget.</p></div></details>
+<details class="q"><summary>3. What is a game day, and what makes one effective?</summary><div class="a">
+<p>A scheduled team exercise running experiments or simulated incidents. It works when scenarios are realistic, on-call responds as if real with runbooks and paging, a facilitator injects complications such as a broken runbook link, the right people attend, there is an immediate debrief, and actions are tracked to completion and re-tested. It is blameless.</p></div></details>
+<details class="q"><summary>4. Which experiments would you run first for a new multi-AZ service?</summary><div class="a">
+<p>Begin with a tabletop. Then in staging: kill a pod and a node (restart behaviour, PDBs, graceful shutdown), add latency to the main dependency (timeouts, retries, breakers), fail the database over (driver reconnection), and block one zone (capacity and hidden dependencies). Only after these pass go to a small production scope. Start with experiments you expect to pass.</p></div></details>
+<details class="q"><summary>5. How do error budgets relate to chaos experiments in production?</summary><div class="a">
+<p>Experiments may cause user-visible errors, so the error budget is the principled allowance. Run them only when budget remains, size them to consume a small share, and stop if burn is too fast. This also helps with leadership: the risk is bounded and policy-driven, not arbitrary.</p></div></details>
+<details class="q"><summary>6. Give an example of a weakness a chaos experiment might reveal that tests wouldn't.</summary><div class="a">
+<p>A legacy service with no connect timeout whose threads hang for minutes when the database fails over; a Redis client that caches the old primary's IP; a cluster autoscaler capped at max node count so evacuated pods stay Pending; a single-AZ NAT gateway; an alert that never fires because it watches averages. These come from real infrastructure, config and timing, which unit and integration tests do not reproduce.</p></div></details>
+<details class="q"><summary>7. How do you test timeouts and fallbacks in CI?</summary><div class="a">
+<p>Use Toxiproxy between the service and its dependency to add latency or cut the connection, then assert the response is a degraded success from cache and not a hang or 500. In unit tests, inject a fake dependency via an interface that delays or errors, and check that the context timeout fires. Service-mesh fault injection and load tests can cover spikes and retry storms.</p></div></details>
+<details class="q"><summary>8. How would you convince leadership to allow experiments in production?</summary><div class="a">
+<p>Frame it as risk reduction: real incidents already cost far more. Offer a safe path (tabletop, staging, tiny production scope), a written policy (scope, timing, budgets, automatic stop conditions), and early wins of bugs found before customers hit them. Share results visibly and keep experiments inside the error budget and away from launches and freezes.</p></div></details>
+</section>
+
+<div class="part-label">Chapter 70 · Incident Response and Blameless Postmortems</div>
+<section id="incident-response" data-toc="Incidents and postmortems"><h2>Incident Response and Blameless Postmortems</h2>
+
+<h3>The idea</h3>
+<p>An <strong>incident</strong> is any unplanned event that disrupts or threatens service: an outage, a data problem, a security breach. <strong>Incident response</strong> is how a team handles it in an organised way: detect, declare, assemble people with clear roles, stabilise first, communicate regularly, resolve and hand off.</p>
+<p>A <strong>postmortem</strong> (post-incident review) then explains what happened, why the system allowed it and what will change. It is written <em>blamelessly</em>: assume people acted reasonably with the information they had, so the organisation learns instead of hiding mistakes.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Firefighters at a big fire: one person takes command, others get clear jobs (attack, rescue, water supply, communications), radio reports come on a schedule, and nobody freelances. Afterwards they review tactics and equipment, not to punish the crew. Software incident response borrows from this Incident Command System (ICS).</p></div>
+
+<h3>The lifecycle</h3>
+<pre class="mermaid">
+flowchart TB
+  D[Detect] --> T[Triage and severity]
+  T --> DC[Declare: channel, bridge, IC]
+  DC --> R[Assign roles]
+  R --> S[Stabilise: rollback, failover, shed load, flag off]
+  S --> C[Communicate on a cadence]
+  S --> X[Diagnose root cause]
+  X --> RS[Resolve and monitor]
+  RS --> PM[Blameless postmortem]
+  PM --> AI[Owned, dated actions, tracked]
+</pre>
+
+<h3>Severity levels</h3>
+<p>Define them in advance with concrete examples.</p>
+<div class="tbl"><table><thead><tr><th>Severity</th><th>Example definition</th><th>Response</th></tr></thead><tbody>
+<tr><td>SEV1</td><td>Critical: core journey down or badly degraded for many customers; data loss or corruption; security breach with exposure</td><td>Page immediately; IC and roles; exec notification; status page; all hands as needed</td></tr>
+<tr><td>SEV2</td><td>Major: significant degradation, or a core feature down for a subset; a workaround may exist</td><td>Page on-call; IC; status page if customer-visible</td></tr>
+<tr><td>SEV3</td><td>Minor: limited impact, non-core feature or internal tooling</td><td>Business hours; ticket</td></tr>
+<tr><td>SEV4 / near miss</td><td>No customer impact, but something nearly went wrong</td><td>Track, possibly review</td></tr>
+</tbody></table></div>
+<div class="callout tip"><span class="lbl">Tip</span><p>Declare early, downgrade later. Standing down a SEV2 is cheaper than discovering an hour late that it was a SEV1. Anyone should be allowed to declare an incident.</p></div>
+
+<div class="quiz" data-id="ir-q1">
+  <p class="qq">At 10:02 you are unsure whether a checkout error spike is a SEV1 or SEV2. What is the best approach?</p>
+  <ol>
+    <li>Wait ten minutes to be sure of the severity</li>
+    <li data-correct>Declare at the higher severity now and downgrade if it turns out smaller</li>
+    <li>Ask management to decide</li>
+  </ol>
+  <div class="why"><p>Under-declaring delays the right people and the status page. Standing down is cheap. Waiting hides the incident, and escalating to management first slows the response.</p></div>
+</div>
+
+<h3>Roles</h3>
+<ul>
+<li><strong>Incident Commander (IC):</strong> coordinates and decides, keeps the big picture, usually does not type commands. Sets priorities ("stabilise first"), assigns tasks, schedules updates, decides escalations.</li>
+<li><strong>Operations / technical lead:</strong> directs hands-on investigation and mitigation and coordinates the SMEs.</li>
+<li><strong>Communications lead:</strong> writes internal and external updates (status page, support, leadership) and shields responders from interruptions.</li>
+<li><strong>Scribe:</strong> keeps a timestamped timeline of observations, decisions and actions. Invaluable for the postmortem.</li>
+<li><strong>SMEs:</strong> database, network, security, the owning team, vendors.</li>
+</ul>
+<p>In small incidents one person holds several roles; in big ones, separate them. Hand roles over explicitly and out loud: "I am handing IC to Priya at 14:30."</p>
+
+<div class="sort" data-id="ir-roles" data-title="Who owns this task?" data-bins="Incident Commander|Ops lead|Comms lead|Scribe">
+  <p>Assign each task to the right role.</p>
+  <ul>
+    <li data-bin="Incident Commander">Decide to fail over to DR and ask leadership for approval<span class="note">Escalation and big decisions sit with the IC.</span></li>
+    <li data-bin="Ops lead">Direct the engineers rolling back the deploy<span class="note">The ops lead coordinates hands-on mitigation.</span></li>
+    <li data-bin="Comms lead">Post "Monitoring" on the status page and brief support<span class="note">External and internal updates belong to comms.</span></li>
+    <li data-bin="Scribe">Record "10:07 decision: roll back pricing to v3.20"<span class="note">The scribe keeps the timestamped timeline.</span></li>
+    <li data-bin="Incident Commander">Set the next update time and assign owners to open tasks<span class="note">Priorities, cadence and assignments are the IC's coordination work.</span></li>
+    <li data-bin="Comms lead">Answer the VP's "what is the ETA?" so responders are not interrupted<span class="note">Comms shields responders from interruptions.</span></li>
+  </ul>
+</div>
+
+<h3>The first minutes</h3>
+<ol>
+<li>Acknowledge the page and quickly assess impact (SLO dashboards, synthetic checks, customer reports).</li>
+<li>Declare if needed and open an incident channel (e.g. <code>#inc-2026-11-27-checkout</code>) and a voice bridge.</li>
+<li><strong>Stabilise before root-causing:</strong> recent deploy, so roll back; config or flag change, so revert; overload, so shed load or scale; dependency down, so fail over or degrade.</li>
+<li>Send an initial status within about 15 to 30 minutes for customer-visible incidents.</li>
+</ol>
+
+<h3>Running the incident</h3>
+<ul>
+<li><strong>Single source of truth:</strong> the incident channel plus a live document (impact, status, hypotheses, actions, owners).</li>
+<li><strong>Regular update cadence</strong> (e.g. every 30 minutes for SEV1) even if nothing changed. Silence breeds panic and interruptions.</li>
+<li><strong>Think in hypotheses:</strong> "We believe X because Y; we will test by Z." Coordinate changes through the ops lead so people do not try random things in parallel.</li>
+<li><strong>Record every change</strong> (who, what, when). Rollbacks and config edits during incidents often cause second incidents.</li>
+<li><strong>Know when to escalate:</strong> vendor support, more SMEs, leadership calls (DR failover, customer credits).</li>
+<li><strong>Watch for fatigue:</strong> rotate responders in long incidents and hand over with written summaries.</li>
+</ul>
+
+<div class="widget" data-widget="canary" data-title="Why the canary gate matters"><p>Run a staged rollout where the error gate is watching the right metric. This is the control that would have limited the pricing incident below to a small slice of traffic.</p></div>
+
+<div class="quiz" data-id="ir-q2">
+  <p class="qq">Fifteen engineers are in the incident channel, each trying a different fix. What should the IC do first?</p>
+  <ol>
+    <li>Join in and fix the most likely cause</li>
+    <li data-correct>Freeze uncoordinated changes, assign tasks, and route all changes through the ops lead</li>
+    <li>Ask everyone to leave the channel</li>
+  </ol>
+  <div class="why"><p>The IC coordinates and does not type commands. Conflicting parallel changes make things worse, so one change at a time through the ops lead. Clearing the channel loses SMEs you may need.</p></div>
+</div>
+
+<h3>Communication</h3>
+<ul>
+<li><strong>Internal:</strong> stakeholders channel and leadership summaries: impact, ETA if known, next update time.</li>
+<li><strong>External:</strong> status page moving through investigating, identified, monitoring, resolved; support briefings with suggested replies; direct contact for key customers.</li>
+<li>Be factual, timely and humble: what is affected, what users can do, when the next update is. Avoid speculation and blame, including blame of vendors, in public updates.</li>
+</ul>
+
+<h3>Resolution and follow-up</h3>
+<ul>
+<li>Declare resolved when impact has ended and the system is stable. Keep monitoring for a defined period.</li>
+<li>Capture immediate follow-ups: temporary fixes to remove, silences to clear.</li>
+<li>Schedule the postmortem within about 3 to 5 business days, while memories are fresh.</li>
+</ul>
+
+<h3>Blameless postmortems</h3>
+<p>If people fear punishment, they hide information and the organisation cannot learn. Most incidents involve reasonable people making sensible decisions in a system that allowed a bad outcome. Ask "how did the system make this possible?", not "who messed up?". Google's SRE chapter "Postmortem Culture: Learning from Failure" and John Allspaw's writing at Etsy are classic references. Blameless is not accountability-free: owners commit to fixing systemic issues.</p>
+<p><strong>Write one for:</strong> all SEV1/SEV2, data loss, security incidents, unusual on-call interventions, high-potential near misses, and anything someone wants to learn from.</p>
+<h4>Structure</h4>
+<ol>
+<li><strong>Summary:</strong> what happened, impact and duration in a few sentences.</li>
+<li><strong>Impact:</strong> customers and requests affected, SLO and error-budget use, revenue, data, tickets.</li>
+<li><strong>Timeline:</strong> detection, key observations, decisions, mitigations, resolution, with timestamps and a stated timezone.</li>
+<li><strong>Root causes and contributing factors:</strong> technical and organisational. Real incidents usually have several; avoid forcing a single root cause. "5 whys" can be used with care since it tends to give linear stories; causal factor charts and contributing-factor lists help.</li>
+<li><strong>What went well, what went poorly, where we got lucky.</strong></li>
+<li><strong>Action items:</strong> specific, owned, dated and prioritised, aimed at preventing, detecting faster, mitigating faster or reducing blast radius. Avoid "be more careful".</li>
+<li><strong>Lessons and links:</strong> dashboards, PRs, related incidents.</li>
+</ol>
+<p><strong>Good action items:</strong></p>
+<ul>
+<li>"Add <code>prevent_destroy</code> and a policy check failing plans that replace <code>aws_db_instance</code> (owner: Ravi, due Dec 10)."</li>
+<li>"Alert on outbox oldest-unpublished-age over 5 min for orders (owner: Meera, due Dec 3)."</li>
+<li>"Run a quarterly region-evacuation game day for Tier 0 (owner: SRE, first run Jan 15)."</li>
+</ul>
+<p>Hold a review meeting focused on understanding and improvements, and track completion. Postmortems without completed actions are theatre. At scale, share them widely, tag them by cause, service and trigger, and look for patterns every quarter.</p>
+
+<div class="quiz" data-id="ir-q3">
+  <p class="qq">Which postmortem action item is best?</p>
+  <ol>
+    <li>Engineers should be more careful with config changes</li>
+    <li>Improve monitoring</li>
+    <li data-correct>Add a canary check on checkout success rate (owner: Arjun, due Dec 6)</li>
+    <li>Discuss the incident at the next all-hands</li>
+  </ol>
+  <div class="why"><p>It is specific, owned, dated and aimed at faster detection. The others are vague, unowned or unmeasurable, so they will not change the system.</p></div>
+</div>
+
+<h3>Metrics for incident management</h3>
+<ul>
+<li>Time to detect (TTD), time to acknowledge, time to mitigate (TTM), time to resolve.</li>
+<li>Incident counts by severity and by cause category (deploys, config, capacity, dependency).</li>
+<li>Action-item completion rate and age.</li>
+<li>Repeat incidents: the same cause twice is a learning failure.</li>
+</ul>
+<div class="callout warn"><span class="lbl">Watch out</span><p>Use metrics to improve the system, not to rank teams. By Goodhart's law, when a measure becomes a target it stops being a good measure: teams may under-declare incidents to look good.</p></div>
+
+<div class="widget" data-widget="nines" data-title="Error budget burn"><p>Use the burn-rate part to see how fast a 29% failure rate eats a monthly error budget, and why the SLO fast-burn alert fired within minutes.</p></div>
+
+<h3>Worked example: a SEV1 from page to postmortem</h3>
+<p>Illustrative. Try ordering the timeline before reading the full story.</p>
+
+<div class="order" data-id="ir-timeline" data-title="SEV1 timeline">
+  <p>Put the checkout incident events in the order they happened.</p>
+  <ol>
+    <li>SLO fast-burn alert fires; on-call acknowledges</li>
+    <li>On-call finds a deploy 7 minutes earlier and declares SEV1 with roles assigned</li>
+    <li>Decision to roll back pricing to the previous version, before root-causing</li>
+    <li>Rollback completes; success rate climbs back to 99.7%</li>
+    <li>Status page moves to Monitoring, then Resolved once stable</li>
+    <li>Blameless postmortem held, with owned and dated actions</li>
+  </ol>
+  <div class="why"><p>Detect, then declare and organise, then stabilise (rollback) before diagnosing, then communicate resolution, and only afterwards review. The decision to roll back precedes understanding the bug.</p></div>
+</div>
+
+<details class="try"><summary>Reveal the full timeline, status updates and postmortem</summary>
+<h4>Timeline (IST)</h4>
+<ul>
+<li><strong>10:02:</strong> SLO fast-burn alert: checkout success dropped to 71%. On-call (Arjun) acknowledges.</li>
+<li><strong>10:04:</strong> Arjun finds pricing v3.21 was deployed at 09:55. Logs show <code>TypeError: cannot read properties of undefined (reading 'taxRate')</code> for tenants with a new tax configuration. Declares SEV1 in <code>#inc-1127-checkout</code>, pages secondary and EM.</li>
+<li><strong>10:06:</strong> Arjun (acting IC) assigns Meera ops lead, Sana comms lead, Dev scribe.</li>
+<li><strong>10:07:</strong> Decision: roll back pricing to v3.20. Stabilise first.</li>
+<li><strong>10:11:</strong> Rollback complete; success rate 99.7%.</li>
+<li><strong>10:09 / 10:15:</strong> Status page "Investigating", then "Monitoring".</li>
+<li><strong>10:30:</strong> Stable. 1,840 failed checkout attempts; most retried; 212 customers contacted by support with a retry link.</li>
+<li><strong>10:45:</strong> Resolved; postmortem set for Thursday.</li>
+</ul>
+<h4>Status page updates</h4>
+<pre><code>10:09 IST - Investigating: Some customers are seeing errors when placing orders.
+We are investigating and will update within 30 minutes.
+
+10:15 IST - Monitoring: We identified a problem introduced by a recent update and
+reversed it. Order placement is recovering. If an order failed between 09:55 and
+10:11 IST, please try again.
+
+10:45 IST - Resolved: Order placement has been working normally since 10:11 IST.
+We're sorry for the disruption. A small number of failed orders may need to be placed
+again; our support team is contacting affected customers.</code></pre>
+<p>Note what they do: facts, impact window, what customers should do, next update time, no speculation or blame.</p>
+<h4>Postmortem excerpt (blameless)</h4>
+<pre><code>## Summary
+On 27 Nov 2026 from 09:55 to 10:11 IST (16 min), ~29% of checkout attempts failed because
+pricing v3.21 threw an exception for tenants using the new GST configuration format.
+Rolled back at 10:07.
+
+## Impact
+- 1,840 failed checkout requests; 212 customers had at least one failed order not retried.
+- Checkout SLO (99.9%, 28d): consumed ~38% of the monthly error budget.
+
+## Contributing factors
+1. v3.21 assumed `tenant.taxConfig.taxRate` always exists; 6% of tenants use the newer
+   format where it is nested.
+2. Unit tests used fixtures with only the old format; staging tenants all used the old format.
+3. Canary analysis watched the pricing service's own 5xx rate, but pricing returned 200 with
+   an error payload, so the canary stayed flat.
+4. Deployment to 100% happened 4 minutes after canary start (bake time shortened during a
+   busy week).
+
+## What went well
+- Detection within 7 minutes via SLO burn alert; rollback in 4 minutes; clear roles.
+## Where we got lucky
+- Moderate traffic; at lunchtime peak impact would have been ~3x.</code></pre>
+<div class="tbl"><table><thead><tr><th>Action</th><th>Owner</th><th>Due</th><th>Type</th></tr></thead><tbody>
+<tr><td>Fixtures for both tax config formats; property-based tests for config parsing</td><td>Meera</td><td>Dec 4</td><td>Prevent</td></tr>
+<tr><td>Canary analysis includes checkout success rate (downstream business metric)</td><td>Arjun</td><td>Dec 6</td><td>Detect</td></tr>
+<tr><td>Enforce minimum 20-minute canary bake for pricing (pipeline policy)</td><td>Platform</td><td>Dec 5</td><td>Prevent</td></tr>
+<tr><td>Pricing returns proper 5xx instead of 200 with error body</td><td>Dev</td><td>Dec 11</td><td>Detect</td></tr>
+<tr><td>Staging seed data includes all tenant config variants</td><td>Sana</td><td>Dec 13</td><td>Prevent</td></tr>
+</tbody></table></div>
+<h4>Incident bot helper (Python)</h4>
+<pre><code>def declare_incident(title: str, severity: str, declared_by: str):
+    slug = f"inc-{datetime.utcnow():%m%d}-{slugify(title)[:20]}"
+    channel = chat.create_channel(slug)
+    chat.post(channel, f""":rotating_light: *{severity}* declared by &lt;@{declared_by}&gt;: {title}
+*IC:* &lt;@{declared_by}&gt; (hand over explicitly) | *Ops:* _tbd_ | *Comms:* _tbd_ | *Scribe:* _tbd_
+*Impact:* _describe_   *Status page:* _not yet posted_   *Next update:* {next_update_time()}
+Runbooks: https://runbooks.internal | Dashboards: https://grafana.internal/d/slo""")
+    if severity == "SEV1":
+        pager.trigger(service="incident-commanders", summary=f"{severity}: {title}")
+    return channel</code></pre>
+</details>
+
+<div class="quiz" data-id="ir-q4">
+  <p class="qq">In the pricing incident, why did the canary not catch the bad release?</p>
+  <ol>
+    <li>Canaries cannot catch code bugs</li>
+    <li data-correct>It watched pricing's own 5xx rate, but pricing returned 200 with an error body, and the bake time had been cut to 4 minutes</li>
+    <li>The rollback was too slow</li>
+  </ol>
+  <div class="why"><p>The gate measured the wrong signal: a 200-with-error looks healthy to a 5xx check. A downstream business metric such as checkout success would have caught it, and a longer bake would have given it time to show.</p></div>
+</div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Category</th><th>Options</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Incident management platforms</td><td>incident.io, FireHydrant, Rootly, PagerDuty Incident Response, Opsgenie/JSM, Blameless, Jeli (now part of PagerDuty)</td><td>Slack/Teams-native workflows, roles, timelines, postmortems</td></tr>
+<tr><td>Status pages</td><td>Atlassian Statuspage, Instatus, Better Stack, incident.io status pages, Cachet, Upptime</td><td>Host independently from your infrastructure</td></tr>
+<tr><td>Communication</td><td>Slack/Teams channels, Zoom/Meet bridges, phone bridges</td><td>Keep an out-of-band backup channel</td></tr>
+<tr><td>Postmortem docs</td><td>Google Docs, Confluence, Notion templates, platform-native</td><td>Searchable and tagged</td></tr>
+<tr><td>Action tracking</td><td>Jira or Linear with incident labels</td><td>Track completion</td></tr>
+<tr><td>Learning</td><td>Incident review meetings, reading clubs, The VOID database</td><td>Culture over tooling</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="ir-command" data-title="You are the on-call IC">
+  <div class="step" data-step="start">
+    <p>14:20. The checkout error rate hits 40% after a config push at 14:12. Fifteen engineers have joined <code>#inc-checkout</code>. Two are pushing conflicting config fixes, a VP asks for an ETA every few minutes, and there is no status page post yet. You are the first senior person to arrive. What do you do?</p>
+    <button data-go="claim">Say "I am IC", freeze uncoordinated changes, assign ops, comms and scribe roles</button>
+    <button data-go="dive">Dive into the config and find the root cause yourself</button>
+    <button data-go="wait">Let the engineers sort it out; they know the system best</button>
+  </div>
+  <div class="step" data-step="dive" data-end="bad"><p>Without a commander the conflicting changes continue, nobody updates customers and the VP keeps interrupting. The IC's job is coordination; hands-on work belongs to the ops lead.</p></div>
+  <div class="step" data-step="wait" data-end="bad"><p>This is the "everyone debugging, nobody leading" failure. Conflicting changes make the outage worse and no one owns communication.</p></div>
+  <div class="step" data-step="claim">
+    <p>Roles are set. Ops lead says the config push is the likely cause, but there is a theory about a database slowdown too. Errors are still 40%. What is your decision?</p>
+    <button data-go="revert">Revert the config push now (stabilise first), keep investigating the DB theory in parallel</button>
+    <button data-go="prove">Hold off on the revert until the team proves the config is the cause</button>
+    <button data-go="both">Revert config and also scale up the database at the same moment</button>
+  </div>
+  <div class="step" data-step="prove" data-end="meh"><p>A recent change is the default suspect, and reverting is cheap and quick. Waiting for proof extends customer impact. Understand after you stabilise.</p></div>
+  <div class="step" data-step="both" data-end="meh"><p>Two simultaneous changes make the result impossible to interpret and risk a second incident. One change at a time through the ops lead.</p></div>
+  <div class="step" data-step="revert">
+    <p>The revert completes, and errors drop to 0.5% within 3 minutes. Customers had a 20-minute failure window. What next?</p>
+    <button data-go="comms">Post a Monitoring update with the impact window, brief support, schedule a blameless postmortem within days</button>
+    <button data-go="silence">Quietly close the channel; the fix worked and no one needs to know</button>
+    <button data-go="who">Identify who pushed the bad config and send them the timeline</button>
+  </div>
+  <div class="step" data-step="comms" data-end="good"><p>Stabilise first, then communicate and learn. Monitor for a defined period, record the follow-ups, and focus the postmortem on how the system let a bad config reach 100% of traffic.</p></div>
+  <div class="step" data-step="silence" data-end="bad"><p>Customers who saw failures get no information and support is blind. You also lose the learning that prevents the next one.</p></div>
+  <div class="step" data-step="who" data-end="bad"><p>Singling out a person teaches everyone to hide mistakes. Ask how the pipeline allowed an unvalidated config to reach production.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>15 engineers debugging, two conflicting changes</td><td>No IC, no change coordination</td><td>Someone takes IC, freezes uncoordinated changes, assigns tasks</td><td>IC training and rotation, role cards, one change at a time via ops lead</td></tr>
+<tr><td>Customers learn of the outage from social media</td><td>No comms role; status page forgotten while debugging</td><td>Post a status update, brief support</td><td>Comms lead for SEV1/2, update templates, cadence timers in tooling</td></tr>
+<tr><td>50 minutes root-causing the last deploy while customers fail</td><td>Instinct to understand first</td><td>Roll back</td><td>"Stabilise first" in runbooks and training; default rollback for recent changes</td></tr>
+<tr><td>Same incident again; old action items still open</td><td>Actions not prioritised against features; no tracking</td><td>Escalate the repeat</td><td>Actions in team backlog with dates; review in operational reviews; error-budget policy prioritises reliability work</td></tr>
+<tr><td>Engineers avoid declaring incidents or omit mistakes</td><td>Past postmortems singled out people; reviews referenced incidents</td><td>Leadership reaffirms blamelessness publicly</td><td>Facilitated blameless reviews, reward transparency, never use postmortems in performance evaluation</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><p>Incident response is a skill to practise, not improvise: severity definitions, roles, runbooks, templates and drills. Stabilise first, communicate early and often, root-cause later. Be the calm IC with clear decisions, explicit handovers and one change at a time. Write postmortems that change systems: several contributing factors, concrete owned actions tracked to completion. Protect blameless culture because it keeps information flowing.</p></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Declare early</div><div>Define severities in advance, declare at the higher level when unsure and downgrade later. Anyone can declare.</div></div>
+  <div class="fc"><div>Incident Commander</div><div>Coordinates and decides, sets priorities, assigns tasks, schedules updates. Usually does not type commands.</div></div>
+  <div class="fc"><div>Ops, comms, scribe</div><div>Ops lead directs hands-on mitigation; comms lead updates stakeholders and shields responders; scribe records a timestamped timeline.</div></div>
+  <div class="fc"><div>Stabilise first</div><div>Roll back, revert flags, fail over or shed load before root-causing. Understanding comes after the bleeding stops.</div></div>
+  <div class="fc"><div>Update cadence</div><div>Send regular updates (e.g. every 30 min for SEV1) even with no change. Silence causes panic and interruptions.</div></div>
+  <div class="fc"><div>Blameless postmortem</div><div>Assume reasonable people in a system that allowed the failure. Ask how the system made it possible. Still keeps accountability for fixes.</div></div>
+  <div class="fc"><div>Good action item</div><div>Specific, owned, dated and prioritised, targeting prevention, faster detection, faster mitigation or smaller blast radius.</div></div>
+  <div class="fc"><div>Goodhart risk</div><div>Incident metrics (TTD, TTM, counts) should drive improvement, not rank teams, or teams under-declare.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>1. Walk me through how you'd run a SEV1 incident.</summary><div class="a">
+<p>Acknowledge and assess impact from SLO dashboards and synthetics. Declare the incident, open a channel and bridge, and name an IC. Assign ops lead, comms lead and scribe. Stabilise first: roll back a recent deploy, revert a flag or config, fail over, or shed load. Send the first status within 15 to 30 minutes and then on a fixed cadence. Route changes through the ops lead one at a time and log every change. Escalate to vendors or leadership as needed and rotate for fatigue. Declare resolved when stable, keep monitoring, then run a blameless postmortem within 3 to 5 days with owned, dated actions.</p></div></details>
+<details class="q"><summary>2. What does an incident commander do, and why shouldn't they be the one typing commands?</summary><div class="a">
+<p>The IC coordinates: keeps the big picture, sets priorities, assigns tasks, schedules updates, decides escalations and handovers. If they dive into hands-on work they lose that view, and nobody is left to coordinate or communicate. The ops lead and SMEs do the technical work so the IC can keep decisions clear and prevent conflicting changes.</p></div></details>
+<details class="q"><summary>3. How do you decide the severity of an incident?</summary><div class="a">
+<p>Use predefined levels with concrete examples, based on customer impact: how many customers, which journeys (core or not), whether data is lost or corrupted, whether there is a security exposure, and whether a workaround exists. SEV1 is core journey down or data and security impact; SEV2 is significant degradation for a subset; SEV3 is minor. When unsure, declare higher and downgrade later.</p></div></details>
+<details class="q"><summary>4. What should a good status page update contain?</summary><div class="a">
+<p>The current phase (investigating, identified, monitoring, resolved), what is affected in customer terms, the impact window, what customers can do (for example retry), and when the next update will come. Keep it factual and humble. Do not speculate on cause or blame vendors or individuals.</p></div></details>
+<details class="q"><summary>5. What makes a postmortem "blameless", and why does it matter?</summary><div class="a">
+<p>It assumes people acted reasonably with the information they had and examines how the system, process and tooling allowed the outcome. It matters because fear of punishment makes people hide information and avoid declaring incidents, so the organisation stops learning. It still demands accountability: owners commit to fixing systemic issues. Postmortems must never feed performance reviews.</p></div></details>
+<details class="q"><summary>6. What makes a good postmortem action item?</summary><div class="a">
+<p>It is specific, has a named owner and due date, is prioritised in a real backlog, and has a clear type: prevent, detect faster, mitigate faster, or reduce blast radius. "Alert on outbox oldest-unpublished-age over 5 min (owner Meera, Dec 3)" is good; "be more careful" is not. Track completion.</p></div></details>
+<details class="q"><summary>7. How do you prevent repeat incidents?</summary><div class="a">
+<p>Put actions into team backlogs with dates and review completion in operational reviews. Use error-budget policy so reliability work outranks features when budget is burned. Tag and review incidents for patterns across causes and services every quarter, and escalate repeats (same cause twice means learning failed). Add tests, canary checks, alerts and runbook updates, and use game days to verify fixes.</p></div></details>
+<details class="q"><summary>8. Which incident metrics would you track, and what are their risks?</summary><div class="a">
+<p>Time to detect, acknowledge, mitigate and resolve; incidents by severity and cause category; action-item completion rate and age; repeat incidents. The risk is Goodhart's law: when a measure becomes a target, teams may under-declare or downgrade incidents to look good. Use metrics to find systemic problems, not to rank teams.</p></div></details>
+</section>

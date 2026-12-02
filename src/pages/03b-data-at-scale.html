@@ -1,0 +1,1591 @@
+<div class="callout key"><span class="lbl">In this phase</span><p>You will choose partition keys and plan a resharding without downtime, pick and model an analytics store, run a search cluster that stays healthy, use object storage as a durable data foundation, and choose between batch and stream processing with the right delivery guarantees.</p></div>
+
+<div class="part-label">Chapter 21 · Sharding and Partitioning</div>
+<section id="sharding" data-toc="Sharding and partitioning"><h2>Sharding and partitioning</h2>
+
+<p><strong>Partitioning</strong> splits a large dataset into smaller pieces. When the pieces live on different machines, we usually call it <strong>sharding</strong>. Each shard handles only its slice, so sharding scales writes and storage beyond one server.</p>
+<p>The whole game is the <strong>partition key</strong>: the field that decides which shard each row lives on.</p>
+<ul>
+  <li>A good key spreads load evenly and keeps data queried together on the same shard.</li>
+  <li>A bad key creates hot shards, forces queries to visit every shard, and makes rebalancing painful.</li>
+</ul>
+<p>Sharding is powerful but costly in complexity. Senior engineers delay it until needed, and plan it well before it becomes urgent.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>20,000 students sit an exam and no single hall fits them. They're split across 10 halls by surname: A–B in hall 1, C–D in hall 2. Finding a student is easy if you know the surname (the partition key). But S and M have far more students than X and Q, so those halls overflow (<strong>hot shards</strong>). "Who scored above 90 across all halls?" means visiting every hall (<strong>scatter-gather</strong>). And if a hall closes for repairs, its students must move (<strong>rebalancing</strong>).</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TD
+  App[Application] --> R["Router: which shard holds key K?"]
+  Dir[("Shard directory / config store")] -->|mapping| R
+  R --> S1["Shard 1: tenants 1-1000"]
+  R --> S2["Shard 2: tenants 1001-2000"]
+  R --> S3["Shard 3: big tenant 42, dedicated"]
+  R --> S4["Shard 4: tenants 2001-3000"]
+  S1 & S2 & S3 & S4 -->|CDC| A[("Analytics store for cross-shard queries")]
+</pre>
+
+<h3>Vertical vs horizontal partitioning</h3>
+<div class="grid2">
+<div><h4>Vertical</h4><p>Split columns or tables into different stores. Move a big <code>invoice_pdf_text</code> column to its own table, or <code>audit_logs</code> to its own database. Often the first and easiest step.</p></div>
+<div><h4>Horizontal</h4><p>Split <em>rows</em> across partitions by a key. It's sharding when the partitions sit on different machines.</p></div>
+</div>
+
+<h3>Partition within one database first</h3>
+<p>Before sharding across machines, use native table partitioning: PostgreSQL declarative partitioning (<code>PARTITION BY RANGE / LIST / HASH</code>) or MySQL partitioning. It gives you:</p>
+<ul>
+  <li>smaller indexes per partition;</li>
+  <li><strong>partition pruning</strong>: queries skip partitions that can't match;</li>
+  <li>very cheap retention: <code>DROP PARTITION</code> or <code>DETACH PARTITION</code> instead of a giant <code>DELETE</code>.</li>
+</ul>
+<p>The classic use is monthly partitions for events, logs and orders, dropping old months. It adds no write capacity beyond one machine, but it buys a lot of time.</p>
+
+<div class="quiz" data-id="shard-1">
+  <p class="qq">You must delete events older than 18 months from a 4 billion-row Postgres table every month. What's the best approach?</p>
+  <ol>
+    <li>A nightly <code>DELETE ... WHERE occurred_at &lt; now() - interval '18 months'</code></li>
+    <li>Shard the table across 4 servers so each delete is smaller</li>
+    <li data-correct>Range-partition by month and detach and drop the oldest partition</li>
+  </ol>
+  <div class="why"><p>Dropping a partition is a metadata operation: instant, with no dead rows, vacuum load or replication lag. A giant <code>DELETE</code> generates huge WAL and bloat. Sharding adds enormous complexity to solve a retention problem that partitioning solves for free.</p></div>
+</div>
+
+<h3>Partitioning strategies</h3>
+<div class="tbl"><table><thead><tr><th>Strategy</th><th>How</th><th>Pros</th><th>Cons</th><th>Good for</th></tr></thead><tbody>
+<tr><td>Range</td><td>Key ranges per shard (A–F, G–M; or dates)</td><td>Range scans stay on one shard; easy to understand</td><td>Hot spots with monotonic keys (time, auto-increment); uneven sizes</td><td>Ordered data; time series combined with another key</td></tr>
+<tr><td>Hash</td><td><code>hash(key) mod N</code> or hash ranges</td><td>Even spread</td><td>Range queries scatter; mod N moves most data when N changes</td><td>Even load for point lookups</td></tr>
+<tr><td>Consistent hashing</td><td>Hash ring with virtual nodes</td><td>Adding a node moves about 1/N of keys</td><td>Ranges scatter</td><td>Caches, Dynamo-style DBs (ch 31)</td></tr>
+<tr><td>Directory (lookup)</td><td>A mapping table: key → shard</td><td>Full control; move single tenants; dedicated shards for big ones</td><td>The directory is a critical dependency (cache it)</td><td>Multi-tenant SaaS</td></tr>
+<tr><td>Geographic</td><td>By region or country</td><td>Data residency, latency</td><td>Uneven regions; users who cross regions</td><td>Global apps with residency rules</td></tr>
+<tr><td>Entity / tenant</td><td>All data for one tenant together</td><td>Most queries hit one shard; isolation</td><td>Big tenants become hot shards</td><td>B2B SaaS</td></tr>
+</tbody></table></div>
+
+<div class="widget" data-widget="hashring" data-title="Mod-N vs consistent hashing"><p>Add a fifth node and compare how many keys move under <code>hash mod N</code> versus the ring. Then raise the virtual nodes per server and watch the load even out.</p></div>
+
+<h3>Choosing the partition key</h3>
+<ol>
+  <li><strong>Cardinality:</strong> many distinct values? <code>user_id</code> yes; <code>country</code> maybe not; <code>status</code> no.</li>
+  <li><strong>Even distribution:</strong> does any single value dominate? Watch for celebrity users and giant tenants.</li>
+  <li><strong>Query alignment:</strong> do most queries include the key? A query without it must hit every shard.</li>
+  <li><strong>Transaction alignment:</strong> do rows that change together share the key? Cross-shard transactions are expensive or unavailable.</li>
+  <li><strong>Growth:</strong> will the distribution stay even as the business changes?</li>
+</ol>
+<p>For B2B SaaS, <code>tenant_id</code> is the classic key: nearly every query is tenant-scoped and tenant data changes together. Its weakness is skew from one huge tenant. Fix it with dedicated shards for the biggest tenants (directory-based), or a composite <code>(tenant_id, entity_id)</code> key that sub-shards inside large tenants.</p>
+
+<div class="widget" data-widget="shard" data-title="Range vs hash vs tenant sharding"><p>Turn up the skew and watch which strategy produces a hot shard. Notice how tenant sharding keeps queries local until one tenant grows huge.</p></div>
+
+<div class="quiz" data-id="shard-2">
+  <p class="qq">For a social network's posts table, which partition key is the worst choice?</p>
+  <ol>
+    <li><code>post_id</code> (hashed)</li>
+    <li><code>author_id</code> (hashed)</li>
+    <li data-correct><code>created_at</code> (range)</li>
+  </ol>
+  <div class="why"><p>A time range sends every new post to the newest shard, so one shard takes all writes. <code>author_id</code> keeps an author's timeline on one shard (though celebrities can get hot); <code>post_id</code> spreads perfectly but scatters timeline queries. Each has trade-offs; only time-range has a guaranteed hot spot.</p></div>
+</div>
+
+<h3>Routing</h3>
+<div class="tbl"><table><thead><tr><th>Where</th><th>Examples</th><th>Trade-off</th></tr></thead><tbody>
+<tr><td>Application-level</td><td>A shared library plus a directory</td><td>Simple and flexible, but every service must do it right</td></tr>
+<tr><td>Proxy / middleware</td><td>Vitess (MySQL), Citus (Postgres coordinator routes to workers), ProxySQL sharding rules, Apache ShardingSphere</td><td>Transparent to apps; another layer to run</td></tr>
+<tr><td>Database-native</td><td>MongoDB <code>mongos</code>; Cassandra and DynamoDB hashing; CockroachDB, YugabyteDB, Spanner, TiDB automatic range splitting</td><td>Least work; you live with the DB's model</td></tr>
+</tbody></table></div>
+
+<h3>Cross-shard operations</h3>
+<ul>
+  <li><strong>Cross-shard queries:</strong> scatter to every shard, gather and merge (sort, limit, aggregate). Latency is the slowest shard and every shard pays. Keep them off hot paths; use an analytics store or search index for global views.</li>
+  <li><strong>Cross-shard transactions:</strong> two-phase commit where supported (Citus and distributed SQL do; Vitess only partly), or sagas (ch 34). Better: choose keys so transactions stay on one shard.</li>
+  <li><strong>Global unique constraints:</strong> "email unique across all users" can't be enforced by per-shard unique indexes. Use a lookup table sharded by email, or a globally consistent store.</li>
+  <li><strong>IDs:</strong> per-shard auto-increment collides. Use global IDs: UUIDv7, ULID, Snowflake-style (ch 31).</li>
+  <li><strong>Joins:</strong> avoid across shards. Replicate small reference tables (countries, currencies) to every shard ("reference tables" in Citus).</li>
+</ul>
+
+<div class="quiz" data-id="shard-3">
+  <p class="qq">Users are sharded by <code>user_id</code>, each shard with a unique index on <code>email</code>. Two people register <code>a@x.com</code> at once on different shards. What happens?</p>
+  <ol>
+    <li>The second insert fails with a unique violation</li>
+    <li data-correct>Both succeed, because each shard only checks its own rows</li>
+    <li>The router detects the clash and retries one</li>
+  </ol>
+  <div class="why"><p>A unique index is local to one database. To enforce global uniqueness, reserve the email first in a table sharded <em>by email</em> (so the same email always lands on the same shard), then create the user.</p></div>
+</div>
+
+<h3>Rebalancing and resharding</h3>
+<ul>
+  <li><strong>Many logical shards on few machines</strong> (pre-splitting): e.g. 1,024 logical shards on 8 servers. Moving one to a new server is just a copy; the key → logical shard mapping never changes. Very common and practical.</li>
+  <li><strong>Dynamic splitting:</strong> split a range when it grows too big (MongoDB chunks, HBase/Bigtable regions, CockroachDB ranges).</li>
+  <li><strong>Moving a tenant online:</strong> copy a snapshot → stream ongoing changes (CDC or replication) → brief write freeze or dual-write window → flip the directory entry → verify → clean up. Vitess <code>MoveTables</code>/<code>Reshard</code> and the Citus shard rebalancer automate this.</li>
+</ul>
+
+<div class="order" data-id="shard-move" data-title="Moving a tenant between shards">
+  <p>Order the steps for moving one tenant to a new shard with no downtime.</p>
+  <ol>
+    <li>Copy a consistent snapshot of the tenant's rows to the target shard</li>
+    <li>Stream ongoing changes with logical replication or CDC until caught up</li>
+    <li>Freeze writes for that tenant for a few seconds</li>
+    <li>Flip the directory entry and invalidate every router cache</li>
+    <li>Fence the old shard so it rejects writes for the moved tenant</li>
+    <li>Verify row counts and checksums, then delete the old copy</li>
+  </ol>
+  <div class="why"><p>The snapshot plus change stream keeps the copy current without a long outage. The short freeze guarantees nothing is in flight when the directory flips. Fencing the old shard catches any service still holding a stale directory entry. Only delete after verification proves the copies match.</p></div>
+</div>
+
+<h3>Hot spots</h3>
+<ul>
+  <li><strong>Celebrity keys:</strong> one user with millions of followers, one product on sale.</li>
+  <li><strong>Monotonic keys:</strong> timestamps and sequences send every insert to the newest range.</li>
+  <li><strong>Fixes:</strong> add a random or hashed suffix to spread writes (then read all suffixes), cache hot reads, dedicated shards, split hot ranges, rate limit.</li>
+</ul>
+
+<h3>When to shard</h3>
+<p>Shard when one of these is true <em>and</em> cheaper options are exhausted:</p>
+<ul>
+  <li>Data exceeds what one node can store, or back up and restore within your RTO.</li>
+  <li>Write throughput exceeds one primary, after tuning, batching and bigger hardware.</li>
+  <li>The working set (hot data + indexes) can't fit in one node's memory.</li>
+  <li>You need isolation: blast radius, noisy neighbours, per-region residency.</li>
+</ul>
+<p><strong>Cheaper first:</strong> query and index tuning, caching, read replicas, vertical scaling, archiving old data, table partitioning, moving analytics out, and splitting off unrelated tables.</p>
+
+<h3>Worked example: sharding a multi-tenant invoices database</h3>
+<p>Illustrative situation: a 6 TB PostgreSQL primary, 3,500 writes/s at peak, growing 40% a year. 9,000 tenants; the top 5 generate 30% of writes. Restores take 9 hours, beyond the business's 4-hour recovery target.</p>
+<details class="try"><summary>Try it yourself first: write a sharding plan, then reveal</summary>
+<ol>
+  <li><strong>Key:</strong> <code>tenant_id</code>. All queries are tenant-scoped; an invoice, its lines and its payments change together.</li>
+  <li><strong>Logical shards:</strong> 256, with <code>logical_shard = hash(tenant_id) mod 256</code>. Physically, 8 clusters of 32 logical shards each.</li>
+  <li><strong>Directory override:</strong> the top 5 tenants each get a dedicated cluster, regardless of hash.</li>
+  <li><strong>Reference tables</strong> (currencies, tax codes) replicated to every cluster.</li>
+  <li><strong>IDs:</strong> UUIDv7 for new rows: time-ordered and globally unique.</li>
+  <li><strong>Global views:</strong> CDC from all clusters into ClickHouse for cross-tenant analytics and admin search.</li>
+  <li><strong>Migration per tenant</strong> with logical replication: copy → catch up → 30-second write freeze → flip directory → verify row counts and checksums.</li>
+</ol>
+<p><strong>Result:</strong> each shared cluster holds about 0.75 TB and 440 writes/s; restore per cluster takes about an hour; losing one cluster affects about 1/8 of small tenants.</p>
+<p>The router in TypeScript:</p>
+<pre><code>import { createHash } from "node:crypto";
+
+const LOGICAL_SHARDS = 256;
+type ClusterId = string;
+
+export class ShardRouter {
+  constructor(
+    private overrides: Map&lt;string, ClusterId&gt;,   // tenant -&gt; dedicated cluster (config store)
+    private logicalToCluster: ClusterId[],        // length 256
+    private pools: Map&lt;ClusterId, Pool&gt;,
+  ) {}
+
+  logicalShard(tenantId: string): number {
+    const h = createHash("md5").update(tenantId).digest();
+    return h.readUInt32BE(0) % LOGICAL_SHARDS;
+  }
+
+  poolFor(tenantId: string): Pool {
+    const cluster = this.overrides.get(tenantId) ?? this.logicalToCluster[this.logicalShard(tenantId)];
+    return this.pools.get(cluster)!;
+  }
+}
+
+// usage
+const pool = router.poolFor(req.tenantId);
+await pool.query("SELECT * FROM invoices WHERE tenant_id=$1 AND id=$2", [req.tenantId, id]);</code></pre>
+<p>The same in Python:</p>
+<pre><code>import hashlib
+LOGICAL_SHARDS = 256
+
+def logical_shard(tenant_id: str) -&gt; int:
+    return int.from_bytes(hashlib.md5(tenant_id.encode()).digest()[:4], "big") % LOGICAL_SHARDS
+
+def cluster_for(tenant_id: str, overrides: dict, logical_map: list) -&gt; str:
+    return overrides.get(tenant_id) or logical_map[logical_shard(tenant_id)]</code></pre>
+<p>Native time partitioning inside each cluster, for cheap retention:</p>
+<pre><code>CREATE TABLE invoice_events (
+  tenant_id uuid NOT NULL,
+  id uuid NOT NULL,
+  occurred_at timestamptz NOT NULL,
+  payload jsonb NOT NULL,
+  PRIMARY KEY (tenant_id, occurred_at, id)
+) PARTITION BY RANGE (occurred_at);
+
+CREATE TABLE invoice_events_2026_11 PARTITION OF invoice_events
+  FOR VALUES FROM ('2026-11-01') TO ('2026-12-01');
+-- Retention: detach and drop old months instead of DELETE
+ALTER TABLE invoice_events DETACH PARTITION invoice_events_2024_11 CONCURRENTLY;
+DROP TABLE invoice_events_2024_11;</code></pre>
+<p>The Citus alternative does the routing for you:</p>
+<pre><code>SELECT create_distributed_table('invoices', 'tenant_id');
+SELECT create_distributed_table('invoice_lines', 'tenant_id', colocate_with =&gt; 'invoices');
+SELECT create_reference_table('currencies');
+-- Queries filtered by tenant_id go to one worker; joins on tenant_id are co-located.</code></pre>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Approach</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Native partitioning</td><td>Partitions on one server</td><td>Simple, pruning, cheap retention</td><td>No extra write capacity</td><td>First step for big tables</td></tr>
+<tr><td>Application-level sharding</td><td>Your router + directory</td><td>Full control, any DB</td><td>You build resharding, tooling, cross-shard logic</td><td>Clear tenant key, strong team</td></tr>
+<tr><td>Vitess (MySQL)</td><td>Proxy (VTGate) + tablets</td><td>Proven at large scale; resharding workflows</td><td>Complex; some SQL limits</td><td>Large MySQL deployments</td></tr>
+<tr><td>Citus (Postgres)</td><td>Extension: coordinator + workers</td><td>Postgres compatible, co-location, rebalancer</td><td>Distributed query limits; ops</td><td>Multi-tenant Postgres at scale</td></tr>
+<tr><td>MongoDB sharding</td><td><code>mongos</code> + config servers</td><td>Built in; resharding support</td><td>Shard key choice is critical</td><td>MongoDB users</td></tr>
+<tr><td>CockroachDB / YugabyteDB / TiDB / Spanner</td><td>Automatic range sharding + consensus</td><td>Transparent scaling, distributed transactions</td><td>Per-write latency; cost</td><td>SQL without manual sharding</td></tr>
+<tr><td>DynamoDB / Cassandra</td><td>Built-in hash partitioning</td><td>No resharding work</td><td>Query-first modeling</td><td>Key-value access at scale</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="shard-reshard" data-title="Rows on both shards, and on neither">
+  <div class="step" data-step="start">
+    <p>Yesterday you moved tenant 4417 from cluster 3 to cluster 7. This morning support reports invoices that appear twice in reports, and two invoices the customer created at 23:40 that the app can't find. The directory says tenant 4417 → cluster 7. What first?</p>
+    <button data-go="freeze">Freeze writes for tenant 4417 and find out who is still writing to cluster 3</button>
+    <button data-go="rollback">Flip the directory back to cluster 3</button>
+    <button data-go="dedupe">Run a script deleting duplicates on cluster 7</button>
+  </div>
+  <div class="step" data-step="rollback" data-end="bad"><p>Cluster 3 doesn't have the writes that landed on cluster 7 since the cutover. Flipping back makes a different set of invoices disappear. You now have two diverged copies and more confusion.</p></div>
+  <div class="step" data-step="dedupe" data-end="bad"><p>Deleting while writes still split between two clusters destroys evidence, and the missing invoices aren't on cluster 7 to begin with. Stop the divergence before cleaning.</p></div>
+  <div class="step" data-step="freeze">
+    <p>Logs show the <code>billing-worker</code> service caches the directory for 24 hours and kept writing to cluster 3. You reconcile by comparing primary keys and <code>updated_at</code> across both clusters. How do you stop it happening on the next move?</p>
+    <button data-go="fence">Short directory cache TTLs with explicit invalidation, a write fence on the old shard, and an automated verification step</button>
+    <button data-go="announce">Post in Slack before each move asking teams to restart their services</button>
+    <button data-go="nocache">Remove directory caching entirely; every query reads the directory DB</button>
+  </div>
+  <div class="step" data-step="fence" data-end="good"><p>Right. Invalidation shrinks the stale window; the write fence (cluster 3 rejects writes for moved tenants) turns any remaining stale writer into a loud error instead of silent divergence; and automated checksum verification catches what's left before the old copy is deleted.</p></div>
+  <div class="step" data-step="announce" data-end="meh"><p>Humans forget, and you'll miss the one batch job nobody knew about. Correctness can't depend on a Slack message.</p></div>
+  <div class="step" data-step="nocache" data-end="meh"><p>It fixes staleness but makes the directory a hot, critical dependency on every query. One directory outage takes down all shards. Cache it, but invalidate and fence.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Shard 5 CPU 95%; every tenant on it slow; others idle</td><td>A large tenant hashed onto a shared shard</td><td>Rate limit its heaviest operations; add a read replica for shard 5</td><td>Move it to a dedicated cluster via the directory; per-tenant usage monitoring; size threshold at onboarding</td></tr>
+<tr><td>All shards spike CPU together; p99 up everywhere</td><td>New admin search by invoice number without tenant ID queries all 8 clusters</td><td>Disable the feature</td><td>Global lookup (invoice number → tenant) or a search index; review rule: every query includes the shard key unless approved</td></tr>
+<tr><td>After a tenant move, some invoices on both shards, some on neither</td><td>A service cached the old directory entry and kept writing to the old shard</td><td>Freeze the tenant's writes; reconcile by PK and timestamps</td><td>Short cache TTL + invalidation; write fence on the old shard; automated verification</td></tr>
+<tr><td>One partition gets all writes; lock contention on newest index pages</td><td>Range-partitioned by time across shards</td><td>Throttle producers</td><td>Composite key (hash of entity + time), or hash shards with time partitions inside each</td></tr>
+<tr><td>Two users on different shards with the same email</td><td>Unique index only per shard</td><td>Merge or contact affected users</td><td>Uniqueness table sharded by email (reserve first), or a globally consistent identity store</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><ul>
+  <li>Delay sharding, but prepare early: tenant ID in every table and query, global IDs, no cross-tenant joins. Then sharding later is mechanical.</li>
+  <li>Use many logical shards on few machines so rebalancing is a copy.</li>
+  <li>Directory routing gives flexibility for big tenants and migrations. Cache it carefully.</li>
+  <li>Plan global views separately (CDC → analytics or search) instead of scatter-gather.</li>
+  <li>Automate resharding and verification. Manual migrations at 2 a.m. cause data incidents.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Partitioning vs sharding</div><div>Partitioning splits data; sharding puts the partitions on different machines to scale writes and storage.</div></div>
+  <div class="fc"><div>A good partition key</div><div>High cardinality, even load, present in most queries, and shared by rows that change together.</div></div>
+  <div class="fc"><div>Native partitioning first</div><div>Pruning and DROP PARTITION retention on one server. No extra write capacity, but it buys time.</div></div>
+  <div class="fc"><div>Logical shards</div><div>Many more logical shards than servers (256 on 8). Rebalancing moves whole logical shards; the key mapping never changes.</div></div>
+  <div class="fc"><div>Directory override</div><div>A key → shard table that pins big tenants to dedicated clusters and enables per-tenant moves.</div></div>
+  <div class="fc"><div>Cross-shard hard parts</div><div>Scatter-gather queries, distributed transactions, global uniqueness and IDs all need special designs.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>What's the difference between partitioning and sharding? Vertical and horizontal partitioning?</summary><div class="a">
+<p><strong>Partitioning</strong> splits a dataset into pieces; <strong>sharding</strong> is partitioning where the pieces live on different machines, so it adds write and storage capacity. Native Postgres partitions on one server are partitioning, not sharding.</p>
+<p><strong>Vertical</strong> partitioning splits by columns or tables: move a huge text column or the audit log table to another store. <strong>Horizontal</strong> partitioning splits rows by a key: tenants 1 to 1000 here, 1001 to 2000 there. Vertical is usually the easy first step; horizontal is what scales a single hot table.</p>
+</div></details>
+<details class="q"><summary>Compare range, hash, consistent-hash and directory-based sharding.</summary><div class="a">
+<ul>
+<li><strong>Range:</strong> contiguous key ranges per shard. Range scans stay local and it's easy to reason about, but monotonic keys hot-spot the last range and sizes drift.</li>
+<li><strong>Hash (mod N):</strong> even spread for point lookups, but range queries scatter and changing N moves almost every key.</li>
+<li><strong>Consistent hashing:</strong> a ring with virtual nodes; adding a node moves about 1/N of keys. Used by caches and Dynamo-style stores. Ranges still scatter.</li>
+<li><strong>Directory:</strong> an explicit key → shard map. Maximum control (pin big tenants, move one tenant), at the cost of a critical, cached dependency.</li>
+</ul>
+<p>Practical systems often combine them: hash into many logical shards, plus a directory for overrides.</p>
+</div></details>
+<details class="q"><summary>How would you choose a shard key for a multi-tenant SaaS product? What about a social network?</summary><div class="a">
+<p><strong>SaaS:</strong> <code>tenant_id</code>. Almost every query is tenant-scoped, a tenant's rows change together so transactions stay local, and it gives isolation. Handle skew with a directory that puts the largest tenants on dedicated clusters, or a composite <code>(tenant_id, entity_id)</code> key for sub-sharding inside a giant tenant.</p>
+<p><strong>Social network:</strong> no single key fits all queries. Shard user data and posts by <code>user_id</code>/<code>author_id</code> so a profile and its posts are local. Feeds are usually precomputed per reader (fan-out on write), sharded by reader ID, with a fan-out-on-read path for celebrities to avoid hot writes. Use global IDs (Snowflake) and keep social-graph edges stored by both endpoints. Never shard by time.</p>
+</div></details>
+<details class="q"><summary>How do you handle a tenant that's too big for a shared shard?</summary><div class="a">
+<p><strong>Now:</strong> rate limit its heaviest operations, add read replicas for the shard, and protect the neighbours.</p>
+<p><strong>Then:</strong> move it to a dedicated cluster with a directory override, using an online move (snapshot, CDC catch-up, short freeze, flip, verify). If it outgrows even a dedicated cluster, sub-shard inside the tenant with a composite key such as <code>(tenant_id, hash(entity_id) mod k)</code>. Prevent repeats with per-tenant usage monitoring and an onboarding rule that places tenants above a size threshold on their own clusters from the start.</p>
+</div></details>
+<details class="q"><summary>How do you move data between shards without downtime?</summary><div class="a">
+<ol>
+<li>Copy a consistent snapshot to the target.</li>
+<li>Stream ongoing changes (logical replication, CDC, binlog) until lag is near zero.</li>
+<li>Freeze writes for the moving keys for a few seconds (or run a short dual-write window).</li>
+<li>Flip the directory entry and invalidate router caches.</li>
+<li>Fence the old shard so it rejects writes for moved keys.</li>
+<li>Verify counts and checksums, then clean up the old copy.</li>
+</ol>
+<p>Tools such as Vitess <code>MoveTables</code>/<code>Reshard</code> and the Citus rebalancer automate this. The classic failure is a service with a stale directory cache writing to the old shard, which is why fencing and verification matter.</p>
+</div></details>
+<details class="q"><summary>Why are cross-shard transactions and global unique constraints hard? What are the alternatives?</summary><div class="a">
+<p>Each shard is an independent database with its own commit log and locks. Making a change atomic across two needs coordination (two-phase commit), which adds latency, holds locks across network round trips and blocks if the coordinator fails. Many sharding layers don't support it fully. A unique index only sees its own shard's rows, so two shards can accept the same email.</p>
+<p><strong>Alternatives:</strong> choose keys so transactions stay on one shard; use sagas with compensations for business workflows; use distributed SQL (Spanner, CockroachDB) when you truly need it; enforce uniqueness with a reservation table sharded by the unique value (insert the email there first); and use globally unique IDs (UUIDv7, Snowflake) instead of per-shard sequences.</p>
+</div></details>
+<details class="q"><summary>Why use many logical shards instead of one per server?</summary><div class="a">
+<p>With one shard per server, adding a server changes the hash function's N, which remaps most keys and forces a huge data shuffle. With many fixed logical shards (say 256 or 1,024) mapped onto fewer servers, the key → logical shard function never changes. Scaling out means moving some whole logical shards to the new server: a straightforward copy with clear boundaries.</p>
+<p>It also allows fine-grained balancing (move a hot logical shard by itself), parallel migrations, and smaller units to back up and restore. The cost is more small databases or schemas to manage, so pick a count that leaves headroom for years of growth without becoming unmanageable.</p>
+</div></details>
+<details class="q"><summary>What should you try before sharding?</summary><div class="a">
+<p>Query and index tuning; caching hot reads; read replicas for read load; bigger hardware (vertical scaling); archiving or deleting old data; native table partitioning for pruning and retention; moving analytics to an OLAP store; and splitting unrelated tables or services into their own databases (vertical partitioning). Also batching writes and reducing write amplification (fewer indexes).</p>
+<p>Shard when data size, write throughput, working set or restore time (beyond RTO) still exceed one node, or when you need isolation. Even before then, put the tenant ID in every table and query and use global IDs, so sharding later is mechanical.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 22 · Analytics Databases</div>
+<section id="analytics" data-toc="Analytics databases"><h2>Analytics databases: ClickHouse, BigQuery, Snowflake and Druid</h2>
+
+<p>Analytical questions ("total spend by supplier per month for two years", "p95 delivery delay by city", "daily active outlets") read millions or billions of rows but only a few columns, and return small aggregated answers.</p>
+<p>Transactional databases store data row by row: great for fetching one order, wasteful for scanning one column across a billion orders. <strong>Columnar</strong> databases store each column separately, compress it heavily, and process it in vectorised batches across many cores and machines.</p>
+<ul>
+  <li><strong>ClickHouse:</strong> a very fast open-source column store, self-hosted or as a cloud service.</li>
+  <li><strong>BigQuery and Snowflake:</strong> fully managed cloud warehouses that separate storage from compute.</li>
+  <li><strong>Apache Druid and Apache Pinot:</strong> real-time, low-latency analytics on streaming data.</li>
+</ul>
+<p>The choice depends on latency, concurrency, freshness, cost model and how much you want to operate.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Print a billion-row sales spreadsheet two ways. <strong>Row storage</strong> is a book where each page holds complete rows: to total the price column you flip every page and read every row. <strong>Column storage</strong> is one booklet per column: pick up only the price booklet. And because neighbouring values repeat (the same outlet name thousands of times), you can write "Outlet 12 × 4,000" instead. That's compression.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart LR
+  O[OLTP databases] -->|"CDC: Debezium / native"| K[Kafka / streaming]
+  E["App / POS events"] --> K
+  K -->|stream ingest| RT["ClickHouse / Druid / Pinot: real-time"]
+  RT --> CF["Customer-facing dashboards"]
+  K -->|batch or streaming load| L["Object storage: Parquet / Iceberg / Delta"]
+  L --> W["BigQuery / Snowflake / Redshift: warehouse"]
+  W --> D[dbt transformations]
+  W --> BI["Internal BI: Looker / Power BI / Tableau / Superset"]
+</pre>
+
+<h3>Why columnar is fast for analytics</h3>
+<ol>
+  <li><strong>Read only needed columns.</strong> A query touching 3 of 80 columns reads about 4% of the data.</li>
+  <li><strong>Compression.</strong> Similar values compress well: dictionary, run-length and delta encoding, then LZ4 or ZSTD. Ratios of 5 to 20× are common on real data (it varies a lot).</li>
+  <li><strong>Vectorised execution.</strong> Process thousands of values per batch with SIMD instead of one row at a time.</li>
+  <li><strong>Data skipping.</strong> Min/max stats per block let the engine skip blocks that can't match (<code>WHERE date = '2026-11-27'</code> skips other days).</li>
+  <li><strong>Massive parallelism</strong> across cores and nodes.</li>
+</ol>
+<p><strong>Bad at:</strong> frequent single-row updates and deletes, high-rate point lookups with strict latency, and multi-row transactions. They're built for append-mostly data.</p>
+<!-- WIDGET-IDEA: row vs column store bytes-scanned calculator: pick table width, columns read and compression ratio, see bytes read and estimated scan time for each layout. -->
+
+<div class="quiz" data-id="olap-1">
+  <p class="qq">A query sums <code>amount</code> for one month from a 1 billion-row, 60-column table. Why is a column store dramatically faster than a row store here?</p>
+  <ol>
+    <li>Column stores keep the whole table in memory</li>
+    <li data-correct>It reads only the <code>amount</code> and date columns, which are compressed, and skips blocks outside the month</li>
+    <li>Column stores have better B-tree indexes on every column</li>
+  </ol>
+  <div class="why"><p>Reading 2 of 60 columns, heavily compressed, with min/max block skipping on the date, cuts I/O by orders of magnitude. Column stores don't rely on per-column B-trees, and the data usually lives on disk or object storage, not all in memory.</p></div>
+</div>
+
+<h3>Modeling for analytics</h3>
+<ul>
+  <li><strong>Star schema</strong> (Kimball): a central <em>fact</em> table (one row per sale line, with numeric measures) and <em>dimension</em> tables (outlet, product, supplier, date) joined by keys.</li>
+  <li><strong>Wide denormalised tables:</strong> pre-join dimensions into the fact table. Common in ClickHouse and Druid for speed; costs storage and makes dimension changes harder.</li>
+  <li><strong>Slowly changing dimensions (SCD):</strong> when a product's category changes, do old sales report under the old or new one? Type 1 overwrites; Type 2 keeps history rows with validity dates.</li>
+  <li><strong>Pre-aggregation:</strong> rollup tables or materialized views (daily totals per outlet) for dashboards that need millisecond answers.</li>
+  <li><strong>Partitioning and sorting:</strong> partition by time for pruning and retention; sort or cluster by common filters (tenant, outlet, date).</li>
+</ul>
+
+<h3>ClickHouse</h3>
+<ul>
+  <li>Open source (Apache 2.0); self-hosted or ClickHouse Cloud and other vendors.</li>
+  <li><strong>MergeTree engines:</strong> each insert writes a <em>part</em> sorted by the <code>ORDER BY</code> key; background merges combine parts. The primary key is <strong>sparse</strong>: one entry per <em>granule</em> (8,192 rows by default), so it's tiny and lets ClickHouse skip granules. Pick <code>ORDER BY</code> to match common filters, e.g. <code>(tenant_id, outlet_id, event_date)</code>.</li>
+  <li><strong>Variants:</strong> <code>ReplacingMergeTree</code> dedups rows with the same sort key <em>during merges, eventually</em> (read with <code>FINAL</code> or <code>argMax</code>); <code>SummingMergeTree</code> and <code>AggregatingMergeTree</code> pre-aggregate; <code>CollapsingMergeTree</code> and <code>VersionedCollapsingMergeTree</code> handle updates with sign rows.</li>
+  <li><strong>Materialized views</strong> transform data on insert into other tables: great for real-time rollups.</li>
+  <li><strong>Replication</strong> with <code>ReplicatedMergeTree</code> + ClickHouse Keeper (Raft-based ZooKeeper replacement); <strong>sharding</strong> with Distributed tables.</li>
+  <li><strong>Ingest in batches</strong> (thousands to hundreds of thousands of rows per insert), never row by row: each insert creates a part, and too many small parts cause "Too many parts". For streams use async inserts or a buffer (Kafka engine, Kafka Connect, ClickPipes, Vector).</li>
+  <li><strong>Updates and deletes:</strong> lightweight deletes and mutations exist but are heavy. Design to avoid frequent updates.</li>
+  <li><strong>Strengths:</strong> extremely fast scans and aggregations, high compression; great for customer-facing analytics and observability. <strong>Weaknesses:</strong> joins historically weaker than warehouses (improving fast); self-hosting needs know-how; eventual dedup surprises people.</li>
+</ul>
+
+<div class="quiz" data-id="olap-2">
+  <p class="qq">A ClickHouse table has <code>ORDER BY (tenant_id, invoice_date)</code>. Which query benefits most from the sparse primary index?</p>
+  <ol>
+    <li data-correct><code>WHERE tenant_id = 812 AND invoice_date &gt;= '2026-01-01'</code></li>
+    <li><code>WHERE supplier_id = 17</code></li>
+    <li><code>WHERE invoice_date = '2026-11-27'</code> across all tenants</li>
+  </ol>
+  <div class="why"><p>The index stores the sort-key value at each granule boundary, so a filter on the leading column(s) lets ClickHouse skip almost every granule. A filter on the second column alone helps only a little (each tenant's range must still be checked), and a column not in the key gets no help.</p></div>
+</div>
+
+<h3>BigQuery</h3>
+<ul>
+  <li>Google Cloud's serverless warehouse. No clusters to size; storage and compute separated.</li>
+  <li><strong>Pricing:</strong> on-demand (per byte scanned) or capacity-based (reserved slots via editions). Storage billed separately (active vs long-term). Prices change; check them.</li>
+  <li><strong>Partitioning</strong> (ingestion time, date/timestamp column, integer range) and <strong>clustering</strong> (sort within partitions by up to four columns) cut bytes scanned, and so cost.</li>
+  <li><strong>Ingestion:</strong> the Storage Write API streams near-real-time; batch loads from GCS carry no ingestion charge.</li>
+  <li><strong>Features:</strong> standard SQL, nested and repeated fields (STRUCT/ARRAY), materialized views, BI Engine (in-memory acceleration), BigQuery ML, federated queries to Cloud SQL and Spanner, external tables over GCS including Iceberg via BigLake.</li>
+  <li><strong>Strengths:</strong> zero ops, petabyte scale, great for ad-hoc work. <strong>Weaknesses:</strong> queries take seconds, not milliseconds; on-demand bills can surprise (<code>SELECT *</code> on a huge table); not ideal for high-concurrency customer dashboards without caching or BI Engine.</li>
+</ul>
+
+<h3>Snowflake</h3>
+<ul>
+  <li>Cloud warehouse on AWS, Azure and GCP. Storage in object storage; compute in <strong>virtual warehouses</strong> you size (XS, S, M…), billed in credits per second while running, with a minimum per start.</li>
+  <li>Data in compressed columnar <strong>micro-partitions</strong> with pruning metadata; optional clustering keys for big tables.</li>
+  <li><strong>Features:</strong> zero-copy cloning, Time Travel (query or restore past data within retention), cross-account data sharing, Snowpipe (continuous ingest), streams and tasks (CDC-style processing), dynamic tables, Snowpark (Python/Java/Scala), Iceberg tables.</li>
+  <li><strong>Multi-cluster warehouses</strong> scale out for concurrency.</li>
+  <li><strong>Strengths:</strong> easy to run, strong workload isolation (separate warehouses), excellent ecosystem. <strong>Weaknesses:</strong> cost needs governance (auto-suspend, resource monitors); seconds of latency; always-on dashboards burn credits.</li>
+</ul>
+
+<div class="quiz" data-id="olap-3">
+  <p class="qq">Which habit hurts most on BigQuery on-demand, and which on Snowflake?</p>
+  <ol>
+    <li>BigQuery: too many small inserts. Snowflake: too many joins.</li>
+    <li data-correct>BigQuery: scanning many bytes (<code>SELECT *</code>, no partition filter). Snowflake: warehouses running idle with no auto-suspend.</li>
+    <li>Both: having too many tables</li>
+  </ol>
+  <div class="why"><p>BigQuery on-demand bills bytes scanned, so wide unpartitioned scans are expensive. Snowflake bills compute time per running warehouse, so an idle warehouse kept awake (say by a BI keep-alive query) burns credits all weekend. Pay-per-scan and pay-per-compute punish different behaviour.</p></div>
+</div>
+
+<h3>Apache Druid and Apache Pinot</h3>
+<ul>
+  <li>Real-time OLAP engines for <strong>sub-second queries at high concurrency on data only seconds old</strong>, often user-facing. Pinot came from LinkedIn ("Who viewed your profile"); Druid from Metamarkets.</li>
+  <li>Ingest straight from Kafka or Kinesis into time-partitioned <em>segments</em> with bitmap indexes; roll up at ingestion.</li>
+  <li><strong>Strengths:</strong> freshness + low latency + high concurrency. <strong>Weaknesses:</strong> more components to run (Druid has several process types), limited joins, best for time-series-like events. Managed: Imply (Druid), StarTree (Pinot).</li>
+</ul>
+
+<h3>Lakehouse and open table formats</h3>
+<p>Instead of loading everything into one warehouse, many companies keep data as <strong>Parquet</strong> files in object storage, organised by an open table format: <strong>Apache Iceberg</strong>, <strong>Delta Lake</strong> or <strong>Apache Hudi</strong>. The format adds transactions, schema evolution, time travel and partition evolution on top of plain files. Many engines (Spark, Trino/Presto, Flink, Snowflake, BigQuery, Athena, ClickHouse, DuckDB) can query the same tables. Storage stays cheap and you avoid lock-in.</p>
+
+<h3>Getting data in: ELT and CDC</h3>
+<ul>
+  <li><strong>CDC</strong> from OLTP (Debezium, Fivetran, Airbyte, AWS DMS, Datastream, native connectors) keeps analytics near real time without loading the primary (ch 33).</li>
+  <li><strong>ELT:</strong> load raw data first, then transform inside the warehouse with SQL. <strong>dbt</strong> is the standard tool.</li>
+  <li><strong>Updates and deletes:</strong> CDC emits them as change rows. Compute current state with ReplacingMergeTree, <code>MERGE</code> in BigQuery/Snowflake, or Iceberg/Delta merges.</li>
+</ul>
+
+<div class="sort" data-id="olap-pick" data-title="Which analytics engine?" data-bins="ClickHouse / Druid / Pinot|BigQuery / Snowflake|DuckDB">
+  <p>Place each need with the engine family you'd reach for first.</p>
+  <ul>
+    <li data-bin="ClickHouse / Druid / Pinot">In-app dashboard for 9,000 tenants, p95 under 500 ms, 200 concurrent users<span class="note">Low latency at high concurrency is what real-time OLAP engines are for.</span></li>
+    <li data-bin="BigQuery / Snowflake">Finance team's ad-hoc SQL across all data, with dbt models<span class="note">Managed warehouses shine for ad-hoc work with zero ops.</span></li>
+    <li data-bin="ClickHouse / Druid / Pinot">"Who viewed your profile" counts, seconds-fresh from Kafka<span class="note">Pinot was built at LinkedIn for exactly this.</span></li>
+    <li data-bin="DuckDB">An analyst exploring a 20 GB Parquet export on a laptop<span class="note">DuckDB is embedded and fast on one machine: no cluster needed.</span></li>
+    <li data-bin="BigQuery / Snowflake">Sharing a curated dataset with a partner company's account<span class="note">Snowflake data sharing (and BigQuery's analytics hub) handle cross-account sharing.</span></li>
+    <li data-bin="ClickHouse / Druid / Pinot">Storing and querying application logs and traces at high volume<span class="note">ClickHouse is widely used for observability data.</span></li>
+    <li data-bin="DuckDB">Unit-testing analytics SQL in CI without a server<span class="note">An in-process engine is ideal for local tests and notebooks.</span></li>
+  </ul>
+</div>
+
+<h3>Worked example: supplier spend dashboards</h3>
+<p>Illustrative requirements: a customer-facing dashboard showing spend by supplier, category and outlet over time with date filters. 9,000 tenants; 2 billion invoice lines growing 3 million/day; p95 under 500 ms; fresh within 1 minute; about 200 concurrent users at peak. Finance also wants ad-hoc analysis across all tenants.</p>
+<details class="try"><summary>Try it yourself first: choose engines and design the table, then reveal</summary>
+<ul>
+  <li><strong>ClickHouse</strong> for the customer dashboard: low latency, high concurrency, cost-efficient.</li>
+  <li><strong>BigQuery or Snowflake</strong> for internal ad-hoc analytics and dbt models, separated from the customer workload. (Or start with a separate ClickHouse replica for internal queries: fewer systems.)</li>
+  <li><strong>CDC</strong> from PostgreSQL via Debezium → Kafka → ClickHouse (Kafka engine + materialized view), and → the warehouse.</li>
+</ul>
+<pre><code>CREATE TABLE invoice_lines
+(
+    tenant_id      UInt32,
+    invoice_id     UUID,
+    line_no        UInt16,
+    invoice_date   Date,
+    outlet_id      UInt32,
+    supplier_id    UInt32,
+    category       LowCardinality(String),
+    amount         Decimal(18, 2),
+    qty            Decimal(18, 3),
+    version        UInt64,          -- source updated_at / LSN, for dedup
+    is_deleted     UInt8
+)
+ENGINE = ReplacingMergeTree(version, is_deleted)
+PARTITION BY toYYYYMM(invoice_date)
+ORDER BY (tenant_id, invoice_date, supplier_id, invoice_id, line_no);
+
+-- Daily rollup maintained on insert
+CREATE TABLE spend_daily
+(
+    tenant_id UInt32, day Date, supplier_id UInt32, category LowCardinality(String),
+    amount AggregateFunction(sum, Decimal(18, 2)), lines AggregateFunction(count)
+)
+ENGINE = AggregatingMergeTree
+ORDER BY (tenant_id, day, supplier_id, category);
+
+CREATE MATERIALIZED VIEW spend_daily_mv TO spend_daily AS
+SELECT tenant_id, invoice_date AS day, supplier_id, category,
+       sumState(amount) AS amount, countState() AS lines
+FROM invoice_lines GROUP BY tenant_id, day, supplier_id, category;</code></pre>
+<div class="callout warn"><span class="lbl">Design trap</span><p>A materialized view on a ReplacingMergeTree source sees <em>every inserted version</em>, updates included, so rollups can double count updated rows. Fixes: roll up only immutable facts, emit correction rows with negative amounts, or periodically rebuild rollups from deduplicated data.</p></div>
+<p>The dashboard query reads only that tenant's granules for those dates, because the sort key starts with <code>tenant_id, day</code>:</p>
+<pre><code>SELECT supplier_id, sumMerge(amount) AS spend
+FROM spend_daily
+WHERE tenant_id = 812 AND day BETWEEN '2026-01-01' AND '2026-11-27'
+GROUP BY supplier_id ORDER BY spend DESC LIMIT 20;</code></pre>
+<p>From Node.js with the official client: parameterised (never string-concatenate tenant IDs: that's injection and a data-leak risk) and with per-query limits:</p>
+<pre><code>import { createClient } from "@clickhouse/client";
+const ch = createClient({ url: process.env.CLICKHOUSE_URL, username: "dash_ro", password: process.env.CH_PASS });
+
+export async function topSuppliers(tenantId: number, from: string, to: string) {
+  const rs = await ch.query({
+    query: `SELECT supplier_id, sumMerge(amount) AS spend FROM spend_daily
+            WHERE tenant_id = {tenant:UInt32} AND day BETWEEN {from:Date} AND {to:Date}
+            GROUP BY supplier_id ORDER BY spend DESC LIMIT 20`,
+    query_params: { tenant: tenantId, from, to },
+    format: "JSONEachRow",
+    clickhouse_settings: { max_execution_time: 5, max_memory_usage: "2000000000" },
+  });
+  return rs.json();
+}</code></pre>
+<p>The BigQuery equivalent, partitioned and clustered:</p>
+<pre><code>CREATE TABLE analytics.invoice_lines (
+  tenant_id INT64, invoice_id STRING, line_no INT64, invoice_date DATE,
+  outlet_id INT64, supplier_id INT64, category STRING, amount NUMERIC, qty NUMERIC
+)
+PARTITION BY invoice_date
+CLUSTER BY tenant_id, supplier_id;
+-- Cost control: always filter on invoice_date; avoid SELECT *.</code></pre>
+<p>Batch inserts from Python:</p>
+<pre><code>import clickhouse_connect
+client = clickhouse_connect.get_client(host="ch.internal", username="ingest", password=PASS)
+
+batch = []
+for row in read_cdc_rows():          # e.g. from Kafka
+    batch.append(row)
+    if len(batch) &gt;= 50_000:
+        client.insert("invoice_lines", batch, column_names=COLUMNS)
+        batch.clear()</code></pre>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Engine</th><th>Deployment</th><th>Latency</th><th>Concurrency</th><th>Freshness</th><th>Cost model</th><th>Best for</th></tr></thead><tbody>
+<tr><td>ClickHouse</td><td>Self-hosted or cloud</td><td>ms to sub-second</td><td>High</td><td>Seconds</td><td>Hardware or cloud compute/storage</td><td>Customer-facing analytics, observability</td></tr>
+<tr><td>BigQuery</td><td>Serverless (GCP)</td><td>Seconds</td><td>Medium (high with reservations/BI Engine)</td><td>Seconds to minutes</td><td>Bytes scanned or slots</td><td>Ad-hoc analytics, warehouse on GCP</td></tr>
+<tr><td>Snowflake</td><td>Managed, multi-cloud</td><td>Seconds</td><td>High via multi-cluster warehouses</td><td>Minutes (Snowpipe near real time)</td><td>Credits per warehouse-second + storage</td><td>Enterprise warehouse, data sharing</td></tr>
+<tr><td>Amazon Redshift</td><td>Managed AWS, provisioned or serverless</td><td>Seconds</td><td>Medium to high</td><td>Minutes (streaming ingestion available)</td><td>Nodes or RPU-hours</td><td>Warehouse on AWS</td></tr>
+<tr><td>Druid / Pinot</td><td>Self-hosted or managed (Imply, StarTree)</td><td>Sub-second</td><td>Very high</td><td>Seconds</td><td>Hardware</td><td>Real-time user-facing analytics</td></tr>
+<tr><td>DuckDB / MotherDuck</td><td>Embedded / cloud</td><td>Fast on one machine</td><td>Low</td><td>Batch</td><td>Free / cloud</td><td>Local analysis, notebooks, small to medium data</td></tr>
+<tr><td>Trino / Presto / Athena</td><td>Query engines over lakes</td><td>Seconds</td><td>Medium</td><td>Depends on lake</td><td>Compute or bytes scanned</td><td>Querying data lakes in place</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="olap-parts" data-title="Too many parts">
+  <div class="step" data-step="start">
+    <p>ClickHouse inserts start failing: <code>DB::Exception: Too many parts (3002). Merges are processing significantly slower than inserts</code>. A new <code>order-events</code> service went live this morning and inserts one row per HTTP request, about 2,500 inserts per second. What first?</p>
+    <button data-go="raise">Raise <code>parts_to_throw_insert</code> so inserts stop failing</button>
+    <button data-go="pause">Pause or batch the producer and let merges catch up</button>
+    <button data-go="optimize">Run <code>OPTIMIZE TABLE ... FINAL</code> immediately</button>
+  </div>
+  <div class="step" data-step="raise" data-end="bad"><p>The limit exists to protect the server. Raising it lets parts pile up further: merges fall further behind, queries slow down as they open thousands of parts, and you may exhaust file handles or memory.</p></div>
+  <div class="step" data-step="optimize" data-end="meh"><p>A forced full merge on a big table competes with the background merges and the incoming inserts for I/O. It can help a little once the producer stops, but it doesn't address 2,500 tiny inserts a second.</p></div>
+  <div class="step" data-step="pause">
+    <p>With the producer paused, part counts fall over 15 minutes. What's the lasting fix?</p>
+    <button data-go="batch">Buffer through Kafka and insert in batches of tens of thousands of rows (or use <code>async_insert=1</code>), and alert on part counts</button>
+    <button data-go="bigger">Move to a larger ClickHouse node with faster disks</button>
+  </div>
+  <div class="step" data-step="batch" data-end="good"><p>Right. Every insert creates a part, so a few large inserts per second is the healthy shape. Kafka (or async inserts with <code>wait_for_async_insert</code>) buffers rows into big batches, and monitoring <code>system.parts</code> per table warns you before the limit.</p></div>
+  <div class="step" data-step="bigger" data-end="meh"><p>Faster disks merge a bit quicker, but 2,500 parts per second will outrun any hardware. The ingestion pattern is the bug.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>ClickHouse <code>Too many parts (N)</code></td><td>One row inserted per request, thousands per second</td><td>Pause or batch the producer; let merges catch up</td><td>Batch inserts or <code>async_insert=1</code> with <code>wait_for_async_insert</code>; Kafka buffer; monitor part counts</td></tr>
+<tr><td>BigQuery on-demand bill triples</td><td>A dashboard ran <code>SELECT *</code> over an unpartitioned 40 TB table every 5 minutes</td><td>Disable the dashboard; set per-user and per-project quotas</td><td>Partition and cluster; <code>require_partition_filter</code>; materialized views; cost alerts; consider capacity pricing</td></tr>
+<tr><td>Dashboard spend higher than invoices in the app</td><td>CDC redelivery and updates created several versions; ReplacingMergeTree hadn't merged; queries skipped <code>FINAL</code>/<code>argMax</code></td><td>Query with <code>FINAL</code> (slower) for critical reports</td><td>Explicit dedup design (version columns, <code>argMax</code>, periodic <code>OPTIMIZE ... FINAL</code> on old partitions); reconcile with the source</td></tr>
+<tr><td>Snowflake credits burned all weekend with no queries</td><td>Warehouse without auto-suspend, kept alive by a BI keep-alive</td><td>Suspend the warehouse</td><td>Auto-suspend (e.g. 60 s); resource monitors with credit quotas; one warehouse per workload, with owners</td></tr>
+<tr><td>Customer dashboards time out during finance's year-end analysis</td><td>Shared cluster; heavy ad-hoc queries eat CPU and memory</td><td><code>KILL QUERY</code></td><td>Workload isolation (separate replicas or compute groups); settings profiles with memory/time limits; per-user quotas</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><ul>
+  <li>Separate analytics from OLTP, and separate customer-facing analytics from internal ad-hoc work when their latency and concurrency differ.</li>
+  <li>Model for the queries: sort keys, clustering and partitions aligned with filters; pre-aggregate dashboard paths.</li>
+  <li>Freshness is a requirement. "Within 1 minute" (streaming CDC) and "by 6 a.m." (nightly batch) are very different architectures and bills.</li>
+  <li>Understand the cost model first: pay-per-scan and pay-per-compute punish different behaviour.</li>
+  <li>Plan for CDC updates and duplicates; reconcile analytics against the source of truth.</li>
+  <li>Prefer open formats (Parquet, Iceberg) for long-term data.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Why columnar is fast</div><div>Reads only needed columns, compresses them 5 to 20×, skips blocks by min/max, and processes vectors in parallel.</div></div>
+  <div class="fc"><div>ClickHouse sparse index</div><div>One index entry per 8,192-row granule of the ORDER BY key. Tiny, and lets queries skip granules that can't match.</div></div>
+  <div class="fc"><div>ReplacingMergeTree pitfall</div><div>Dedup happens only during merges, eventually. Use FINAL or argMax when reading, and beware MVs double counting.</div></div>
+  <div class="fc"><div>BigQuery vs Snowflake cost</div><div>BigQuery on-demand: bytes scanned. Snowflake: credits per running warehouse-second. Partition/cluster vs auto-suspend.</div></div>
+  <div class="fc"><div>Druid / Pinot</div><div>Real-time OLAP: seconds-fresh data from Kafka, sub-second queries, very high concurrency for user-facing analytics.</div></div>
+  <div class="fc"><div>Open table formats</div><div>Iceberg, Delta, Hudi add transactions, schema evolution and time travel to Parquet in object storage, readable by many engines.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Why is a columnar database faster than a row database for analytics?</summary><div class="a">
+<p>Analytical queries touch few columns but many rows. A column store reads only those columns (3 of 80 columns is about 4% of the data); stores each column contiguously so it compresses 5 to 20× with dictionary, RLE and delta encoding; keeps min/max per block to skip irrelevant blocks; and runs vectorised SIMD operators on batches of values, in parallel across cores and nodes. A row store must read entire rows, including every unused column, from every page.</p>
+<p>The trade-off: column stores are poor at single-row updates, point lookups with strict latency, and transactions.</p>
+</div></details>
+<details class="q"><summary>How does ClickHouse's sparse primary index work, and how do you choose the ORDER BY key?</summary><div class="a">
+<p>MergeTree parts are sorted by the <code>ORDER BY</code> key and divided into granules of 8,192 rows. The primary index stores the key value only at the start of each granule, so it's small enough to stay in memory. For a filter on the key, ClickHouse binary-searches the marks and reads only the granules whose range could match.</p>
+<p>Choose <code>ORDER BY</code> from the most common filters, leading with the column that's always filtered with equality (often <code>tenant_id</code>), then time or other frequent filters, roughly from lower to higher cardinality: e.g. <code>(tenant_id, invoice_date, supplier_id)</code>. Good ordering also improves compression. Partition by time (month) for retention, separately from the sort key.</p>
+</div></details>
+<details class="q"><summary>What is a ReplacingMergeTree and what are its pitfalls?</summary><div class="a">
+<p>A MergeTree variant that, during background merges, keeps only the latest row (by an optional version column) among rows with the same sort key, and can drop rows flagged deleted. It's used to apply CDC updates and dedup redeliveries.</p>
+<p><strong>Pitfalls:</strong> dedup is eventual, and only within a partition and shard, so until merges run, queries see duplicates and totals inflate. You must read with <code>FINAL</code> (slower) or <code>argMax(col, version)</code> grouping. Materialized views see every inserted version and can double count. The sort key must uniquely identify the entity. Mitigate with version columns, argMax queries, periodic <code>OPTIMIZE ... FINAL</code> on cold partitions, and reconciliation against the source.</p>
+</div></details>
+<details class="q"><summary>Compare BigQuery and Snowflake pricing models. How would you control cost in each?</summary><div class="a">
+<p><strong>BigQuery:</strong> on-demand bills per byte scanned; capacity pricing reserves slots. Storage billed separately. Control: partition and cluster tables, set <code>require_partition_filter</code>, never <code>SELECT *</code>, use materialized views and BI Engine, set per-user and per-project quotas and cost alerts, and move predictable heavy workloads to reserved capacity.</p>
+<p><strong>Snowflake:</strong> credits per second while a virtual warehouse runs (with a minimum per start), plus storage. Control: auto-suspend (e.g. 60 s) and auto-resume, right-size warehouses, one warehouse per workload with an owner, resource monitors with credit quotas, watch BI keep-alive queries, and use clustering to reduce scan time.</p>
+</div></details>
+<details class="q"><summary>When would you choose Druid or Pinot over a warehouse?</summary><div class="a">
+<p>When analytics are user-facing: many concurrent users (thousands of queries per second), sub-second latency, and data only seconds old from Kafka or Kinesis. Think "who viewed your profile", per-merchant live dashboards, or ad-impression analytics. They ingest streams directly, roll up at ingest, and use bitmap indexes on time-partitioned segments.</p>
+<p>Warehouses (BigQuery, Snowflake) are better for ad-hoc SQL, complex joins, and a few internal analysts where seconds of latency are fine. ClickHouse sits between and also serves many user-facing cases. The cost of Druid or Pinot is more components to operate and limited joins.</p>
+</div></details>
+<details class="q"><summary>What is a star schema? When would you denormalise instead?</summary><div class="a">
+<p>A star schema has a central <strong>fact</strong> table (one row per event, such as a sale line, with measures like amount and qty and foreign keys) surrounded by <strong>dimension</strong> tables (product, outlet, supplier, date) with descriptive attributes. It's Kimball's classic warehouse model: compact facts, reusable dimensions, easy to handle slowly changing dimensions.</p>
+<p>Denormalise (pre-join dimension attributes into a wide fact table) when query latency matters more than storage and flexibility, typically in ClickHouse, Druid or Pinot, where joins are costlier and dashboards need milliseconds. The cost is more storage, and changing a dimension attribute means rewriting or accepting history as it was.</p>
+</div></details>
+<details class="q"><summary>How do you keep an analytics store up to date with an OLTP database?</summary><div class="a">
+<p>Use <strong>CDC</strong>: read the database's log (Postgres logical decoding, MySQL binlog) with Debezium, Fivetran, Airbyte, DMS or Datastream, publish changes to Kafka, and load them into the analytics store (ClickHouse Kafka engine + MV, Snowpipe, BigQuery Storage Write API). This gives near-real-time freshness without query load on the primary.</p>
+<p>Handle updates and deletes by appending change rows with a version (LSN or <code>updated_at</code>) and computing current state (ReplacingMergeTree, <code>MERGE</code>, Iceberg merges). Expect redelivery and make loading idempotent. Use ELT with dbt for transformation, and run reconciliation checks (counts, sums) against the source. For lower freshness needs, nightly batch exports to object storage are simpler and cheaper.</p>
+</div></details>
+<details class="q"><summary>What are open table formats like Iceberg, and why do they matter?</summary><div class="a">
+<p>Iceberg, Delta Lake and Hudi are metadata layers over Parquet files in object storage. They track which files make up each table version, giving ACID commits, schema evolution, partition evolution, time travel and row-level merges and deletes, which plain file folders can't do safely.</p>
+<p>They matter because storage becomes cheap and open: Spark, Flink, Trino, Athena, Snowflake, BigQuery, ClickHouse and DuckDB can all read the same tables. You avoid warehouse lock-in, separate storage from compute, and can pick the right engine per workload while keeping one copy of the data.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 23 · Elasticsearch and OpenSearch</div>
+<section id="search" data-toc="Elasticsearch / OpenSearch"><h2>Elasticsearch and OpenSearch</h2>
+<h3>The idea</h3>
+<p>Elasticsearch and its open-source fork OpenSearch are distributed search engines built on the Apache Lucene library. They answer questions like "products matching 'panner tikka' (typo included), filtered to dairy suppliers in Bengaluru, sorted by relevance, with counts per brand" in milliseconds over millions of documents.</p>
+<p>The core trick is the <strong>inverted index</strong>: a map from each word to the documents that contain it. They are also widely used for log search and analytics (the "ELK" stack).</p>
+<div class="callout warn"><span class="lbl">Watch out</span><p>It is not your source of truth. Data is copied in from a database, indexing is near-real-time rather than instant, and the cluster needs careful sizing of shards, memory and mappings.</p></div>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>The index at the back of a textbook. To find "replication" you look it up and get "pages 45, 112, 310" instead of reading every page. A search engine builds that for every word, and also records how often a word appears on a page and how rare it is across the book. A page that mentions "split-brain" five times outranks one that mentions it once in passing. That is relevance scoring.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart LR
+  DB[(Source DB)] --> CDC[CDC or outbox events]
+  CDC --> IDX[Indexer service]
+  IDX -->|bulk API| N1[Data node 1: P0, R1]
+  IDX -->|bulk API| N2[Data node 2: P1, R2]
+  IDX -->|bulk API| N3[Data node 3: P2, R0]
+  Q[Search API] -->|scatter query| N1 & N2 & N3
+  M[3 cluster-manager nodes] -.cluster state.- N1
+</pre>
+<p>An indexer keeps the cluster in sync with the database. Queries scatter to shards, each returns its top-k, and the coordinating node merges them.</p>
+
+<h3>Documents, indexes, shards and replicas</h3>
+<ul>
+<li>A <strong>document</strong> is a JSON object (a product, a log line).</li>
+<li>An <strong>index</strong> is a collection of documents with a mapping (schema).</li>
+<li>Each index is split into <strong>primary shards</strong>, each one a Lucene index. The primary count is fixed at creation; changing it needs reindex, split or shrink.</li>
+<li>Each primary has <strong>replicas</strong> on other nodes for availability and read throughput.</li>
+<li>Node roles: master/cluster-manager (cluster state), data (stores shards; hot/warm/cold tiers), ingest (pre-processing pipelines), coordinating (routes queries).</li>
+</ul>
+
+<div class="quiz" data-id="es-1">
+  <p class="qq">You created an index with 3 primary shards and now need 12. What is true?</p>
+  <ol>
+    <li>Run a settings update to change number_of_shards live</li>
+    <li data-correct>The primary count is fixed at creation; you need reindex, or the split API</li>
+    <li>Add 9 replicas, which are equivalent to primaries</li>
+  </ol>
+  <div class="why"><p>Documents are routed to shards by hashing against the primary count, so changing it in place would break routing. Replicas copy primaries for availability and read capacity, but they do not add write capacity or split data.</p></div>
+</div>
+
+<h3>The inverted index and analysis</h3>
+<p>When a text field is indexed, an <strong>analyzer</strong> turns text into terms in three stages:</p>
+<ol>
+<li>Character filters (strip HTML).</li>
+<li>Tokenizer (split into words).</li>
+<li>Token filters: lowercase, stop words, stemming ("running" becomes "run"), synonyms ("paneer" and "cottage cheese"), ASCII folding ("café" becomes "cafe").</li>
+</ol>
+<p>The same analysis runs on the query, so "Running Shoes" matches "run shoe".</p>
+<div class="tbl"><table><thead><tr><th>Field type</th><th>Use</th></tr></thead><tbody>
+<tr><td><code>text</code></td><td>Analysed, for full-text search</td></tr>
+<tr><td><code>keyword</code></td><td>Exact value: filters, sorting, aggregations (IDs, statuses, tags)</td></tr>
+<tr><td>numeric, date, boolean, geo_point, nested</td><td>Typed data and structured sub-objects</td></tr>
+<tr><td><code>dense_vector</code> / <code>knn_vector</code></td><td>Vector search</td></tr>
+</tbody></table></div>
+<p>A common pattern is a <strong>multi-field</strong>: <code>name</code> as text for search plus <code>name.keyword</code> for sorting and aggregations.</p>
+
+<div class="quiz" data-id="es-2">
+  <p class="qq">You need to sort products by name and show brand facet counts. How should these fields be mapped?</p>
+  <ol>
+    <li>Both as analysed <code>text</code>, since text supports everything</li>
+    <li data-correct><code>name.keyword</code> and <code>brand</code> as keyword; name also as text for search</li>
+    <li>Store them as numbers via hashing</li>
+  </ol>
+  <div class="why"><p>Sorting and aggregating need the exact, un-tokenised value. A text field is split into terms, so sorting on it is meaningless and aggregating gives you individual words. Keep a text field for search and a keyword sub-field for the rest.</p></div>
+</div>
+
+<h3>Mappings: explicit beats dynamic</h3>
+<p>By default new fields are mapped automatically (dynamic mapping). In production that causes two problems:</p>
+<ul>
+<li><strong>Mapping explosion:</strong> logs with arbitrary keys create thousands of fields and bloat cluster state (<code>index.mapping.total_fields.limit</code> defaults to 1,000).</li>
+<li><strong>Wrong types:</strong> the first value decides the type, so a field first seen as a number rejects later strings.</li>
+</ul>
+<p>Use explicit mappings with <code>dynamic: strict</code> (or <code>false</code>) for business indexes, and index templates for time-based indexes.</p>
+
+<h3>Relevance scoring</h3>
+<p>The default similarity is <strong>BM25</strong>. The score rises with term frequency in the document (with diminishing returns), falls as the term gets more common across all documents, and adjusts for field length. You tune it with:</p>
+<ul>
+<li>Field boosts (<code>name^3</code>).</li>
+<li>Query types: <code>match</code>, <code>multi_match</code> (best_fields, cross_fields), <code>match_phrase</code>, <code>bool</code> (must / should / filter / must_not).</li>
+<li>Fuzziness (<code>"fuzziness": "AUTO"</code>) for typos.</li>
+<li><code>function_score</code> / <code>script_score</code> to blend business signals: popularity, stock, margin, recency.</li>
+<li>Synonyms and edge n-grams (autocomplete).</li>
+<li>Hybrid search: BM25 plus vector (kNN) similarity for semantic search. Both products support it.</li>
+</ul>
+<div class="callout tip"><span class="lbl">Filters vs queries</span><p>Put exact conditions (tenant, status, category) in <code>filter</code> clauses: they do not affect scoring and are cached. Put the user's text in <code>must</code> / <code>should</code>.</p></div>
+
+<div class="quiz" data-id="es-3">
+  <p class="qq">Where should <code>tenant_id = t_812</code> go in a bool query?</p>
+  <ol>
+    <li data-correct>In <code>filter</code>: no scoring effect and cacheable</li>
+    <li>In <code>must</code>, so it influences ranking</li>
+    <li>In <code>should</code>, so it is optional</li>
+  </ol>
+  <div class="why"><p>A tenant check is a yes/no condition, not a relevance signal. Filter context skips scoring and its results are cached. A <code>should</code> clause would not even enforce isolation, which is a security bug.</p></div>
+</div>
+
+<h3>Near real-time indexing</h3>
+<p>New documents become searchable after a <strong>refresh</strong> (every 1 second by default for indexes that recently received searches). Each refresh creates a Lucene segment; segments are merged in the background.</p>
+<ul>
+<li>A just-written document may not appear for about 1 s.</li>
+<li><code>refresh=wait_for</code> on a write waits until it is visible: useful in tests, costly at scale.</li>
+<li>For bulk loads set <code>refresh_interval: -1</code> (or 30 s) and replicas to 0, then restore.</li>
+<li>Durability comes from the <strong>translog</strong>, a write-ahead log per shard.</li>
+</ul>
+
+<h3>Keeping search in sync with the database</h3>
+<p>The database is the truth; the index is a derived view. Three options:</p>
+<ol>
+<li><strong>Dual write</strong> in the app (DB, then ES): simple, but inconsistent when one write fails (the dual-write problem).</li>
+<li><strong>Outbox/CDC to an indexer (recommended):</strong> changes captured with Debezium or outbox events are consumed by an indexer that builds documents and calls the bulk API. Make it idempotent: document ID = entity ID, and use <code>version_type=external</code> with the source's version so older updates never overwrite newer ones.</li>
+<li><strong>Periodic full reindex</strong> to repair drift, using aliases for zero-downtime swaps: build <code>products_v8</code>, then atomically move alias <code>products</code> from v7 to v8.</li>
+</ol>
+
+<div class="quiz" data-id="es-4">
+  <p class="qq">The indexer replays an old event for product 42 (version 7) after version 9 is already indexed. With external versioning, what happens?</p>
+  <ol>
+    <li>Version 7 overwrites 9 because it arrived last</li>
+    <li>The cluster picks randomly</li>
+    <li data-correct>The write is rejected with a 409 version conflict, which is safe to ignore</li>
+  </ol>
+  <div class="why"><p>External versioning only accepts a write whose version is higher than the stored one. That makes replays and out-of-order delivery harmless. The 409 is the system working as designed.</p></div>
+</div>
+
+<h3>Pagination</h3>
+<ul>
+<li><code>from</code> + <code>size</code> is fine for early pages but expensive deep (<code>index.max_result_window</code> defaults to 10,000).</li>
+<li>Use <code>search_after</code> with a sort tiebreaker, plus a point-in-time (PIT) for a consistent view, for deep pagination and exports.</li>
+<li>The old <code>scroll</code> API is for batch exports, not user pagination.</li>
+</ul>
+
+<h3>Sizing and shards</h3>
+<ul>
+<li>Aim for shards of roughly <strong>10 to 50 GB</strong>. Many tiny shards ("oversharding") cost heap and cluster-state overhead and are one of the most common causes of unhealthy clusters.</li>
+<li>JVM heap: at most half of RAM (leave the rest for the OS file cache, which Lucene relies on) and below about 31 GB to keep compressed object pointers.</li>
+<li>For logs use <strong>ILM</strong> (Elasticsearch) or <strong>ISM</strong> (OpenSearch): roll over by size/age, move to warm/cold tiers, then delete. Data streams simplify append-only time series.</li>
+</ul>
+
+<div class="widget" data-widget="estimator" data-title="Size the product index" data-dau="2" data-size="2000"><p>Try the storage estimate: 30M documents at about 2 KB each is roughly 60 GB of primary data, so about 4 shards of 15 GB.</p></div>
+
+<h3>Cluster health and disk watermarks</h3>
+<div class="tbl"><table><thead><tr><th>Status</th><th>Meaning</th></tr></thead><tbody>
+<tr><td>Green</td><td>All primaries and replicas assigned</td></tr>
+<tr><td>Yellow</td><td>All primaries assigned, some replicas not (reduced redundancy)</td></tr>
+<tr><td>Red</td><td>Some primaries unassigned: some data unavailable for search or indexing</td></tr>
+</tbody></table></div>
+<p><code>GET _cluster/allocation/explain</code> tells you why a shard is unassigned (disk watermark, node left, allocation filters).</p>
+<div class="tbl"><table><thead><tr><th>Disk usage</th><th>Watermark</th><th>Effect</th></tr></thead><tbody>
+<tr><td>85%</td><td>Low</td><td>No new shards allocated to the node</td></tr>
+<tr><td>90%</td><td>High</td><td>Shards are moved away</td></tr>
+<tr><td>95%</td><td>Flood stage</td><td>Indexes on the node become read-only (<code>index.blocks.read_only_allow_delete</code>)</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="es-5">
+  <p class="qq">A node's disk reaches 96% and writes to indexes on it start failing. What is the cause?</p>
+  <ol>
+    <li>The JVM heap ran out</li>
+    <li data-correct>The flood-stage watermark (95%) set the read-only-allow-delete block</li>
+    <li>The cluster went red because a master left</li>
+  </ol>
+  <div class="why"><p>The error text mentions "disk usage exceeded flood-stage watermark". Heap pressure shows up as GC pauses and circuit breakers, and a lost master causes cluster-state problems, not a per-index read-only block.</p></div>
+</div>
+
+<h3>Elasticsearch vs OpenSearch</h3>
+<p>In 2021 Elastic moved Elasticsearch from Apache 2.0 to dual SSPL/Elastic License. AWS forked 7.10 as OpenSearch (Apache 2.0), now governed by the OpenSearch Software Foundation under the Linux Foundation. In 2024 Elastic added AGPLv3 as a license option. The two have diverged in features and APIs (security, vector search, query languages, observability). Clients and plugins are not always interchangeable, so test before switching.</p>
+
+<h3>Worked example: B2B product search</h3>
+<p>Numbers are illustrative. Requirements: 30M products across 4,000 suppliers; buyers search within their tenant's allowed suppliers; typo tolerance; filters (category, brand, in-stock); facets; autocomplete; p95 under 150 ms; updates visible in a few seconds.</p>
+<details class="try"><summary>Try it yourself first: size the cluster</summary>
+<p>Average doc 2 KB gives about 60 GB of primary data, about 120 GB with one replica. Pick 4 primary shards (about 15 GB each), 1 replica, 3 data nodes of 64 GB RAM with a 30 GB heap.</p></details>
+<p>Mapping, with synonyms and edge n-grams for autocomplete, strict dynamics and an alias:</p>
+<pre><code>PUT products_v1
+{
+  "settings": {
+    "number_of_shards": 4, "number_of_replicas": 1,
+    "analysis": {
+      "filter": {
+        "syn": { "type": "synonym_graph", "synonyms": ["paneer, cottage cheese", "curd, dahi, yogurt"] },
+        "autocomplete_filter": { "type": "edge_ngram", "min_gram": 2, "max_gram": 15 }
+      },
+      "analyzer": {
+        "search_syn": { "tokenizer": "standard", "filter": ["lowercase", "asciifolding", "syn"] },
+        "autocomplete": { "tokenizer": "standard", "filter": ["lowercase", "autocomplete_filter"] }
+      }
+    }
+  },
+  "mappings": {
+    "dynamic": "strict",
+    "properties": {
+      "tenant_ids": { "type": "keyword" },
+      "supplier_id": { "type": "keyword" },
+      "name": { "type": "text", "analyzer": "standard", "search_analyzer": "search_syn",
+        "fields": { "keyword": { "type": "keyword" },
+                    "ac": { "type": "text", "analyzer": "autocomplete", "search_analyzer": "standard" } } },
+      "brand": { "type": "keyword" }, "category": { "type": "keyword" },
+      "in_stock": { "type": "boolean" }, "popularity": { "type": "float" },
+      "updated_at": { "type": "date" }
+    }
+  }
+}
+POST _aliases { "actions": [ { "add": { "index": "products_v1", "alias": "products" } } ] }</code></pre>
+<p>Search: fuzzy text in <code>must</code>, tenant/category/stock in <code>filter</code>, popularity blended in, brand facet:</p>
+<pre><code>GET products/_search
+{
+  "size": 20,
+  "query": { "function_score": {
+    "query": { "bool": {
+      "must":   [ { "multi_match": { "query": "panner tika", "fields": ["name^3", "brand"], "fuzziness": "AUTO" } } ],
+      "filter": [ { "term": { "tenant_ids": "t_812" } }, { "term": { "category": "dairy" } }, { "term": { "in_stock": true } } ]
+    } },
+    "field_value_factor": { "field": "popularity", "modifier": "log1p", "missing": 0 },
+    "boost_mode": "sum"
+  } },
+  "aggs": { "brands": { "terms": { "field": "brand", "size": 10 } } }
+}</code></pre>
+<p>Indexer consuming change events (the elasticsearch-py helpers are similar):</p>
+<pre><code>from opensearchpy import OpenSearch, helpers
+client = OpenSearch(hosts=[{"host": "search.internal", "port": 9200}], use_ssl=True)
+
+def actions(events):
+    for e in events:
+        if e["op"] == "delete":
+            yield {"_op_type": "delete", "_index": "products", "_id": e["id"],
+                   "version": e["version"], "version_type": "external"}
+        else:
+            yield {"_op_type": "index", "_index": "products", "_id": e["id"],
+                   "version": e["version"], "version_type": "external",  # older events can't overwrite newer
+                   "_source": build_doc(e)}
+
+ok, errors = helpers.bulk(client, actions(batch), raise_on_error=False, chunk_size=1000)
+# 409 version conflicts mean a newer version is already indexed: safe to ignore.</code></pre>
+<p>Search from Node.js, with a sort tiebreaker for <code>search_after</code> and a timeout:</p>
+<pre><code>import { Client } from "@elastic/elasticsearch";
+const es = new Client({ node: process.env.ES_URL! });
+
+export async function search(tenant: string, q: string, after?: any[]) {
+  const res = await es.search({
+    index: "products", size: 20,
+    query: { bool: { must: [{ match: { name: { query: q, fuzziness: "AUTO" } } }],
+                     filter: [{ term: { tenant_ids: tenant } }] } },
+    sort: [{ _score: "desc" }, { "name.keyword": "asc" }],   // tiebreaker for search_after
+    search_after: after,
+    timeout: "500ms",
+  });
+  return res.hits.hits;
+}</code></pre>
+<p>Zero-downtime reindex with an alias swap:</p>
+<pre><code>POST _reindex?wait_for_completion=false
+{ "source": { "index": "products_v1" }, "dest": { "index": "products_v2" } }
+
+POST _aliases
+{ "actions": [ { "remove": { "index": "products_v1", "alias": "products" } },
+               { "add":    { "index": "products_v2", "alias": "products" } } ] }</code></pre>
+<p>While reindexing, keep applying live changes to both indexes, or replay changes made since the reindex started.</p>
+
+<div class="order" data-id="es-reindex" data-title="Zero-downtime reindex">
+  <p>Put the steps of a safe mapping change in order.</p>
+  <ol><li>Create products_v2 with the new mapping</li><li>Start _reindex from v1 to v2 (and dual-apply live changes)</li><li>Verify counts and spot-check queries on v2</li><li>Atomically swap the products alias from v1 to v2</li><li>Keep v1 for a while, then delete it</li></ol>
+  <div class="why"><p>The app only talks to the alias, so the swap is one atomic call. You verify before cutting over and keep the old index as a rollback until you trust the new one.</p></div>
+</div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Option</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Elasticsearch</td><td>Most features, strong relevance and vector tooling, Kibana</td><td>License considerations; commercial features</td><td>Advanced search and observability</td></tr>
+<tr><td>OpenSearch</td><td>Apache 2.0, AWS-managed option, Dashboards</td><td>Diverging from Elasticsearch</td><td>Open-source preference, AWS users</td></tr>
+<tr><td>Apache Solr</td><td>Mature Lucene-based search</td><td>Smaller modern ecosystem</td><td>Existing Solr shops</td></tr>
+<tr><td>Meilisearch / Typesense</td><td>Very easy, typo-tolerant instant search</td><td>Less suited to huge scale or complex analytics</td><td>Small to medium product search</td></tr>
+<tr><td>Algolia</td><td>Hosted, great relevance tooling and UI libraries</td><td>Cost at scale; lock-in</td><td>Site search without ops</td></tr>
+<tr><td>PostgreSQL FTS + pg_trgm</td><td>No new system</td><td>Weaker relevance, typo tolerance, scaling</td><td>Simple search inside an existing DB</td></tr>
+<tr><td>Vector DBs (pgvector, Qdrant, Weaviate, Milvus, Pinecone)</td><td>Semantic similarity</td><td>Keyword relevance weaker alone</td><td>Semantic search, RAG; often hybrid with BM25</td></tr>
+</tbody></table></div>
+
+<div class="sort" data-id="es-sort" data-title="Which field type?" data-bins="text|keyword">
+  <p>Pick the best mapping for each use.</p>
+  <ul>
+    <li data-bin="text">Product description searched by users<span class="note">Needs analysis, stemming and BM25 scoring.</span></li>
+    <li data-bin="keyword">Order status used in a filter<span class="note">Exact match, no tokenising.</span></li>
+    <li data-bin="keyword">Brand for facet counts<span class="note">Aggregations need whole values.</span></li>
+    <li data-bin="text">Product name in the search box<span class="note">Matched by words; add a .keyword sub-field for sorting.</span></li>
+    <li data-bin="keyword">User ID / SKU<span class="note">Identifiers must match exactly.</span></li>
+    <li data-bin="text">Support ticket body<span class="note">Free text, searched by terms.</span></li>
+  </ul>
+</div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="es-flood" data-title="Indexing fails: flood stage">
+  <div class="step" data-step="start">
+    <p>Log ingestion starts failing with <code>index [logs-000412] blocked by: [TOO_MANY_REQUESTS/12/disk usage exceeded flood-stage watermark, index has read-only-allow-delete block]</code>. One node is at 96% disk. What first?</p>
+    <button data-go="restart">Restart the node</button>
+    <button data-go="free">Free space (delete old indexes or add disk) and confirm the block clears</button>
+    <button data-go="heap">Raise the JVM heap</button>
+  </div>
+  <div class="step" data-step="restart" data-end="bad"><p>The disk is still full and the block remains. A restart also triggers shard recovery, adding I/O to an already stressed node.</p></div>
+  <div class="step" data-step="heap" data-end="bad"><p>Heap is unrelated to disk watermarks. A bigger heap also steals memory from the file cache Lucene needs.</p></div>
+  <div class="step" data-step="free">
+    <p>Writes recover (newer versions auto-release the block below the high watermark; older ones need <code>index.blocks.read_only_allow_delete: null</code>). How do you prevent a repeat?</p>
+    <button data-go="ilm">ILM/ISM retention and rollover, disk alerts at 75-80%, capacity planning</button>
+    <button data-go="manual">Ask the team to delete old indexes when they remember</button>
+  </div>
+  <div class="step" data-step="ilm" data-end="good"><p>Retention is automated and you are warned long before the low watermark. That fixes the cause, not the symptom.</p></div>
+  <div class="step" data-step="manual" data-end="meh"><p>It works until someone forgets, and the next flood stage arrives at 2 a.m.</p></div>
+</div>
+
+<div class="scenario" data-id="es-stale" data-title="Deleted products still show up">
+  <div class="step" data-step="start">
+    <p>Support reports deleted products still appear in search and some price changes are missing. The app writes to the DB then to Elasticsearch; logs show ES timeouts last week. What do you do?</p>
+    <button data-go="retry">Add retries to the app's ES call</button>
+    <button data-go="cdc">Reindex the affected docs from the DB now, then move to an outbox/CDC indexer with external versioning</button>
+    <button data-go="refresh">Lower refresh_interval</button>
+  </div>
+  <div class="step" data-step="retry" data-end="meh"><p>Helps, but dual writes still fail when the process dies between the two writes, and retries can reorder updates. The design stays fragile.</p></div>
+  <div class="step" data-step="refresh" data-end="bad"><p>Refresh only affects how fast written docs become visible. These documents were never written or deleted at all.</p></div>
+  <div class="step" data-step="cdc" data-end="good"><p>Repair the damage from the source of truth, then make drift impossible to be silent: CDC captures every change, external versions stop older updates winning, and a reconciliation job compares counts/checksums.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Huge cluster state, slow masters, total-fields errors</td><td>Mapping explosion: user-defined JSON keys dynamically mapped</td><td>Stop the producer, <code>dynamic: false</code>; long term strict mappings and a <code>flattened</code> / <code>flat_object</code> field for arbitrary key-values</td></tr>
+<tr><td>High heap, GC, slow cluster-state updates, red/yellow after restart</td><td>Oversharding: daily indexes with 5 shards for 3 years</td><td>Close/delete old indexes, shrink; roll over by size (30-50 GB), fewer shards, data streams</td></tr>
+<tr><td>Export times out, data-node CPU spikes</td><td>Deep pagination such as <code>from=200000&amp;size=100</code></td><td>Block large <code>from</code>; use <code>search_after</code> with PIT and async export jobs</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Search is a derived, rebuildable view. Always be able to reindex from the source of truth, and practise it.</li>
+<li>Explicit mappings and index templates prevent most long-term pain.</li>
+<li>Right-size shards (tens of GB), use aliases and rollover, avoid tiny shards.</li>
+<li>Relevance is a product feature: define metrics (click-through, zero-result rate), test offline, involve product people.</li>
+<li>Keep log/observability clusters separate from product search clusters; the workloads differ.</li>
+<li>Watch disk watermarks and heap closely.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Inverted index</div><div>Map from each term to the documents containing it. Analyzers decide which terms are produced at index and query time.</div></div>
+  <div class="fc"><div>text vs keyword</div><div>text is analysed for full-text search; keyword stores the exact value for filters, sorting and aggregations.</div></div>
+  <div class="fc"><div>BM25</div><div>Default relevance: term frequency with diminishing returns, rarer terms count more, length-normalised.</div></div>
+  <div class="fc"><div>Near real-time</div><div>Docs are searchable after a refresh (about 1 s). The translog gives durability. The DB stays the source of truth.</div></div>
+  <div class="fc"><div>Sync pattern</div><div>CDC/outbox to an indexer, bulk API, document ID = entity ID, external versioning. Reindex through alias swaps.</div></div>
+  <div class="fc"><div>Shard sizing</div><div>About 10-50 GB per shard, heap at most half of RAM and under about 31 GB. Avoid oversharding.</div></div>
+  <div class="fc"><div>Watermarks</div><div>85% stop allocating, 90% move shards away, 95% indexes go read-only.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>What is an inverted index and how does an analyzer affect search results?</summary><div class="a">
+<p>An inverted index maps each term to the list of documents containing it (with frequencies and positions), so a query looks up terms rather than scanning documents.</p>
+<p>The analyzer decides which terms exist: character filters, a tokenizer, then token filters (lowercase, stemming, synonyms, ASCII folding). The same analysis runs on the query, so "Running Shoes" matches "run shoe". Wrong analysers cause missed matches or noisy ones, which is why you tune them per field.</p>
+</div></details>
+<details class="q"><summary>What's the difference between text and keyword fields?</summary><div class="a">
+<p><code>text</code> is analysed into terms for full-text search and scored with BM25. <code>keyword</code> is stored as one exact value, used for filters, sorting and aggregations (IDs, statuses, tags). Often you map both with a multi-field: <code>name</code> as text and <code>name.keyword</code> for sorting and facets.</p>
+</div></details>
+<details class="q"><summary>How would you keep a search index in sync with a relational database?</summary><div class="a">
+<p>Treat the index as a derived view. Avoid dual writes, which diverge when one write fails. Use outbox or CDC (Debezium) feeding an indexer that builds documents and uses the bulk API. Make it idempotent: document ID = entity ID and external versioning with the source's version, so older updates cannot overwrite newer ones and 409s are ignorable.</p>
+<p>Add a periodic reconciliation (counts/checksums) and a full reindex with alias swap to repair drift.</p>
+</div></details>
+<details class="q"><summary>Why shouldn't Elasticsearch be your source of truth?</summary><div class="a">
+<p>Indexing is near real-time, not transactional; there are no multi-document ACID transactions or relational integrity; mapping changes often require reindexing; and cluster problems (red status, oversharding, disk watermarks) can make data unavailable. Keep the authoritative data in a database you can rebuild the index from, and treat the index as disposable.</p>
+</div></details>
+<details class="q"><summary>How do you choose the number of shards for an index?</summary><div class="a">
+<p>Estimate total primary data, then target shards of about 10-50 GB. For 60 GB that is around 4 shards of 15 GB. Remember the primary count is fixed, so allow for growth but avoid many tiny shards, each of which costs heap and cluster-state overhead. Match shard count to data nodes for even spread, and for time-series use rollover by size with ILM/ISM instead of fixed daily indexes.</p>
+</div></details>
+<details class="q"><summary>How do you reindex with zero downtime?</summary><div class="a">
+<p>The app queries an alias. Create a new index (<code>products_v2</code>) with the new mapping, run <code>_reindex</code> from v1, and keep applying live changes to both indexes (or replay the changes since the reindex began). Verify counts and queries, then swap the alias atomically in one <code>_aliases</code> call. Keep the old index briefly for rollback.</p>
+</div></details>
+<details class="q"><summary>Explain the disk watermarks and what happens at flood stage.</summary><div class="a">
+<p>Defaults: at 85% (low) the node gets no new shards; at 90% (high) shards are relocated away; at 95% (flood stage) indexes with shards on that node get <code>read_only_allow_delete</code>, so writes fail with TOO_MANY_REQUESTS. Fix by freeing disk or adding capacity; newer versions auto-release the block, older ones need it cleared manually. Prevent with ILM/ISM retention, alerts at 75-80% and capacity planning.</p>
+</div></details>
+<details class="q"><summary>How would you add typo tolerance and synonyms to product search?</summary><div class="a">
+<p>Typos: use <code>fuzziness: "AUTO"</code> in <code>match</code>/<code>multi_match</code>, and boost exact matches so they still rank first. Synonyms: add a <code>synonym_graph</code> token filter (for example "paneer, cottage cheese") to the <em>search-time</em> analyzer, so you can update synonyms without reindexing. Add ASCII folding, edge n-grams for autocomplete, and measure zero-result rate and click-through before and after.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 24 · Object Storage</div>
+<section id="object-storage" data-toc="Object storage"><h2>Object storage</h2>
+<h3>The idea</h3>
+<p>Object storage (Amazon S3, Google Cloud Storage, Azure Blob Storage, and compatible systems such as MinIO and Ceph) stores files, called <strong>objects</strong>, in flat <strong>buckets</strong>. Each object has a key like <code>invoices/t_812/2026/11/inv-99.pdf</code>. You read and write whole objects over HTTP.</p>
+<p>It is very durable, scales to practically unlimited size, and costs far less per gigabyte than a database or block disk. That makes it the home for uploads, images, video, backups, logs, exports, ML datasets and data lakes.</p>
+<p>It is <strong>not</strong> a filesystem and not a database. There is no in-place edit, no rename (you copy then delete), and every request has more latency than local disk. Using it well means designing keys, access control, lifecycle rules and upload flows that keep your servers out of the data path.</p>
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A giant self-storage warehouse. You rent a unit (bucket); each box has a label (key) and is copied across buildings. You can't change one page inside a box, you swap the whole box. A one-time pass code (pre-signed URL) lets a friend drop off or collect one box without your master key. Rarely used boxes go to a cheaper basement (storage classes), and a rule can discard boxes older than 7 years (lifecycle policy).</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Client
+  participant A as Your API
+  participant S as Object storage
+  participant W as Worker
+  participant D as CDN
+  C->>A: Request upload (name, type, size)
+  A->>C: Pre-signed PUT URL (10 min)
+  C->>S: PUT object directly (multipart if large)
+  S->>W: ObjectCreated event
+  W->>S: Scan, thumbnail, OCR, write derived objects
+  C->>D: GET image via CDN
+  D->>S: Fetch on miss (private origin)
+</pre>
+
+<h3>The object model</h3>
+<ul>
+<li><strong>Bucket:</strong> a container with a unique name (global on S3/GCS; storage account plus container on Azure), living in one region.</li>
+<li><strong>Object:</strong> bytes plus key, metadata (content type, custom headers) and optional tags.</li>
+<li><strong>Flat namespace:</strong> <code>a/b/c.pdf</code> is just a key containing slashes. "Folders" are an illusion made by listing with a prefix and delimiter. Hierarchical-namespace options (ADLS Gen2, GCS hierarchical buckets) give real directories.</li>
+<li><strong>Whole-object writes:</strong> a PUT replaces everything. Appends need special features (Azure append blobs, GCS compose, S3 Express One Zone append) or a different design.</li>
+</ul>
+<div class="quiz" data-id="obj-1">
+  <p class="qq">Your team wants to "rename" a 4 GB object in S3. What really happens?</p>
+  <ol>
+    <li>A metadata-only change, instant and free</li>
+    <li data-correct>The object is copied to the new key and the old one is deleted</li>
+    <li>The bucket is locked while the key is edited in place</li>
+  </ol>
+  <div class="why"><p>Keys are immutable identifiers in a flat namespace, so there is no rename. It is copy plus delete, which costs time and requests. Treating storage like a filesystem is the tempting mistake.</p></div>
+</div>
+
+<h3>Consistency, durability and availability</h3>
+<ul>
+<li>S3 has given strong read-after-write consistency for PUTs, overwrites, deletes and lists since December 2020. GCS and Azure Blob are also strongly consistent. Older "eventually consistent" articles are out of date. CDNs and caches in front can still serve stale copies.</li>
+<li>Data is replicated across devices and facilities. S3 Standard is designed for 11 nines (99.999999999%) durability.</li>
+<li><strong>Durability is not protection from mistakes.</strong> If your code deletes or overwrites an object, it is durably gone. Defend with versioning, Object Lock/retention (WORM), soft delete (GCS, Azure), MFA delete and cross-region replication.</li>
+<li>Redundancy options: single-zone (cheaper), regional multi-zone (default), dual/multi-region (GCS dual-region, Azure GRS/GZRS, S3 CRR).</li>
+</ul>
+<div class="quiz" data-id="obj-2">
+  <p class="qq">A script with a wrong prefix deletes 2 million objects from a bucket with 11-nines durability. What does durability do for you?</p>
+  <ol>
+    <li>Nothing special is needed, the provider keeps hidden copies</li>
+    <li data-correct>Nothing, because durability covers hardware loss, not your own deletes. Versioning or backups are what save you</li>
+    <li>It restores objects automatically within 24 hours</li>
+  </ol>
+  <div class="why"><p>11 nines means the provider will not lose bits to disk or facility failure. A valid DELETE is honoured. Only versioning, soft delete, Object Lock or replicas in another account protect you from yourself.</p></div>
+</div>
+
+<h3>Storage classes and lifecycle</h3>
+<div class="tbl"><table><thead><tr><th>Tier (examples)</th><th>Use</th><th>Trade-off</th></tr></thead><tbody>
+<tr><td>Hot (S3 Standard, GCS Standard, Azure Hot)</td><td>Frequent access</td><td>Highest storage price, no retrieval fee</td></tr>
+<tr><td>Infrequent (S3 Standard-IA, GCS Nearline, Azure Cool)</td><td>About monthly access</td><td>Cheaper storage, retrieval fees, minimum storage duration</td></tr>
+<tr><td>Archive (Glacier Instant/Flexible, GCS Coldline/Archive, Azure Cold/Archive)</td><td>Backups, compliance</td><td>Very cheap; retrieval fees; some need hours to restore</td></tr>
+<tr><td>Deep archive (Glacier Deep Archive)</td><td>Long retention</td><td>Cheapest; retrieval in hours</td></tr>
+<tr><td>Auto-tiering (Intelligent-Tiering, Autoclass)</td><td>Unknown access pattern</td><td>Small monitoring fee; moves objects for you</td></tr>
+</tbody></table></div>
+<p>Lifecycle rules automate it: move to infrequent after 30 days, archive after 180, delete after 7 years; abort incomplete multipart uploads after 7 days; expire non-current versions after 30 days.</p>
+<div class="callout warn"><span class="lbl">Watch out</span><p>Minimum storage durations and per-request fees bite. Millions of tiny objects in a cold tier can cost more than keeping them hot.</p></div>
+<div class="quiz" data-id="obj-3">
+  <p class="qq">You have 200 million 2 KB objects. Moving them all to an archive tier will most likely...</p>
+  <ol>
+    <li>Cut cost dramatically, because archive is the cheapest per GB</li>
+    <li data-correct>Cost more than expected, because per-object transition and request fees and minimum durations dominate tiny objects</li>
+    <li>Fail, because archive tiers reject objects under 1 MB</li>
+  </ol>
+  <div class="why"><p>Per-GB price is only part of the bill. With tiny objects, request and transition charges dwarf the storage saving. Batch small records into bigger files first.</p></div>
+</div>
+
+<h3>Performance</h3>
+<ul>
+<li>First-byte latency is tens of milliseconds, far above local SSD. Throughput per object is high and aggregate throughput across parallel requests is huge.</li>
+<li>AWS documents at least 3,500 write and 5,500 read requests per second per prefix, scaling as you spread load. GCS and Azure advise ramping gradually and avoiding sequential key names at very high rates.</li>
+<li>Parallelism is the main tool: multipart uploads and parallel range GETs (<code>Range: bytes=...</code>).</li>
+<li>Many small files are slow and costly. Batch records into larger files (for analytics, Parquet files of 100 MB to 1 GB).</li>
+<li>Faster options: S3 Express One Zone (single-digit ms in one AZ), caches, local SSD caches.</li>
+</ul>
+
+<h3>Uploads and downloads</h3>
+<p><strong>Pre-signed URLs</strong> (S3), signed URLs (GCS) and SAS tokens (Azure) grant time-limited permission for one operation on one object. The client transfers directly, so your servers never proxy the bytes.</p>
+<ul>
+<li>Keep expiry to minutes.</li>
+<li>Constrain uploads: content type, size limits (S3 presigned POST supports <code>content-length-range</code>; otherwise validate after), and a server-chosen key. Never trust client paths.</li>
+<li>After upload, verify size, type (magic bytes, not extension) and run a virus scan before marking the record available.</li>
+</ul>
+<p><strong>Multipart/resumable uploads</strong> for large files: S3 parts are at least 5 MB (except the last), up to 10,000 parts; upload in parallel, retry failed parts, then complete. GCS uses resumable uploads; Azure uses staged blocks.</p>
+<div class="quiz" data-id="obj-4">
+  <p class="qq">A client uploads via a pre-signed PUT. The file is named <code>report.pdf</code>, but its bytes are an executable. Where do you catch this?</p>
+  <ol>
+    <li>Nowhere, the signed URL proves the file is safe</li>
+    <li>By checking the file extension in the API before signing</li>
+    <li data-correct>In a post-upload worker that reads the magic bytes and scans for malware, before marking the record available</li>
+  </ol>
+  <div class="why"><p>The signature only authorises a write to a key. Extensions and declared content types are client-supplied. Verify actual content after upload and keep the record in a pending state until it passes.</p></div>
+</div>
+
+<h3>Security</h3>
+<ul>
+<li>Block public access by default (S3 Block Public Access, GCS public access prevention, Azure disallow anonymous). Public buckets are the classic leak.</li>
+<li>Least-privilege IAM per bucket/prefix and action.</li>
+<li>Encryption at rest is on by default; use customer-managed KMS keys for control, rotation and audit. Enforce HTTPS with a deny-non-TLS bucket policy.</li>
+<li>Private access from your VPC (S3 gateway/interface endpoints, Private Service Connect, Azure Private Endpoints) keeps traffic off the internet and can save NAT costs.</li>
+<li>CDN with private origin (CloudFront Origin Access Control, Cloud CDN signed requests, Front Door Private Link): users reach data only through the CDN.</li>
+<li>Audit logs: server access logs, CloudTrail data events, Cloud Audit Logs.</li>
+</ul>
+<div class="sort" data-id="obj-sort" data-title="Safe or risky bucket setting?" data-bins="Safe default|Risky">
+  <p>Classify each configuration.</p>
+  <ul>
+    <li data-bin="Risky">Bucket policy allowing GetObject to * "just for the demo"<span class="note">Public read is the classic leak path.</span></li>
+    <li data-bin="Safe default">Block Public Access on at account level<span class="note">Prevents a single bad policy from exposing data.</span></li>
+    <li data-bin="Safe default">Pre-signed URL valid for 5 minutes<span class="note">Short expiry limits the damage of a leaked link.</span></li>
+    <li data-bin="Risky">Cleanup job role with delete rights on the whole bucket<span class="note">A wrong prefix becomes a mass deletion.</span></li>
+    <li data-bin="Safe default">Bucket policy denying non-TLS requests<span class="note">Forces encryption in transit.</span></li>
+    <li data-bin="Risky">Pre-signed URL valid for 30 days<span class="note">A leaked link stays usable for a month.</span></li>
+  </ul>
+</div>
+
+<h3>Events, data lakes and compatible options</h3>
+<ul>
+<li><strong>Events:</strong> S3 Event Notifications (SQS/SNS/Lambda) and EventBridge, GCS Pub/Sub and Eventarc, Azure Event Grid. Typical use: thumbnails, virus scan, OCR, transcoding, indexing. Delivery is at-least-once, late or out of order, so process idempotently (key on bucket + key + version/etag).</li>
+<li><strong>Data lake:</strong> store columnar files (Parquet/ORC) under an open table format (Iceberg, Delta, Hudi); query with Spark, Trino/Athena, BigQuery, Snowflake, ClickHouse or DuckDB. Partition by date or another low-cardinality column and compact to avoid the small-files problem.</li>
+<li><strong>Compatible stores:</strong> MinIO and Ceph RGW (self-hosted), Cloudflare R2 (no egress fees), Backblaze B2, Wasabi. The S3 API is the de facto standard; SDKs usually need only a different endpoint.</li>
+</ul>
+<div class="quiz" data-id="obj-5">
+  <p class="qq">An ObjectCreated event triggers a thumbnail worker. The same event is delivered twice. What should the worker do?</p>
+  <ol>
+    <li data-correct>Be idempotent: key the work on bucket + key + version/etag so a repeat is harmless</li>
+    <li>Assume exactly-once delivery and ignore duplicates</li>
+    <li>Delete the object after processing so a repeat finds nothing</li>
+  </ol>
+  <div class="why"><p>Storage notifications are at-least-once. Idempotent handlers make retries and duplicates safe. Deleting the source would destroy data and still not handle out-of-order events.</p></div>
+</div>
+
+<h3>Worked example: invoice document storage</h3>
+<p>Numbers are illustrative. 60,000 uploads/day (PDF/JPEG, average 1.5 MB, max 25 MB), 8-year retention, recent invoices viewed often, old ones rarely, never lost, never public.</p>
+<details class="try"><summary>Try it yourself first: sketch bucket, keys, flow and lifecycle</summary>
+<ul>
+<li><strong>Bucket</strong> <code>acme-invoices-prod</code>: regional, versioning on, Block Public Access, KMS customer-managed key, TLS-only policy.</li>
+<li><strong>Keys:</strong> <code>t/{tenantId}/{yyyy}/{mm}/{invoiceId}/{original|thumb|ocr}.{ext}</code>. The tenant prefix supports per-tenant policies, exports and deletion requests.</li>
+<li><strong>Upload:</strong> pre-signed PUT, 10-minute expiry, server-generated key, restricted content type.</li>
+<li><strong>Pipeline:</strong> ObjectCreated, then queue, then worker: magic bytes, malware scan, thumbnail, OCR to DB, mark <code>AVAILABLE</code>.</li>
+<li><strong>Lifecycle:</strong> Standard 90 days, then Infrequent, archive after 2 years, expire after 8 years + 30 days; non-current versions expire after 90 days; abort incomplete multipart after 3 days. Object Lock for 8 years if WORM is required. Cross-region replication to a DR bucket.</li>
+<li><strong>Math:</strong> 60,000 x 1.5 MB is about 90 GB/day, about 33 TB/year, about 260 TB over 8 years (before thumbnails). Most data sits in cheap tiers, so design restores for old invoices: a "retrieving, we'll email you" flow for deep archive, or an instant-retrieval archive class.</li>
+</ul></details>
+<pre><code>import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { randomUUID } from "node:crypto";
+
+const s3 = new S3Client({});
+const ALLOWED = new Set(["application/pdf", "image/jpeg", "image/png"]);
+
+export async function createInvoiceUpload(tenantId, contentType, size) {
+  if (!ALLOWED.has(contentType)) throw new BadRequest("unsupported type");
+  if (size &gt; 25 * 1024 * 1024) throw new BadRequest("too large");
+  const invoiceId = randomUUID();
+  const d = new Date();
+  const key = `t/${tenantId}/${d.getUTCFullYear()}/${String(d.getUTCMonth()+1).padStart(2,"0")}/${invoiceId}/original`;
+  const url = await getSignedUrl(s3, new PutObjectCommand({
+    Bucket: "acme-invoices-prod", Key: key, ContentType: contentType,
+    ServerSideEncryption: "aws:kms",
+  }), { expiresIn: 600 });
+  await db.insertInvoice({ invoiceId, tenantId, key, status: "PENDING_UPLOAD", declaredSize: size });
+  return { invoiceId, url };
+}</code></pre>
+<p>GCS and Azure work the same way: <code>blob.generate_signed_url(version="v4", expiration=timedelta(minutes=5), method="GET")</code> on GCS, and a read-only SAS with a short expiry on Azure.</p>
+<pre><code>{ "Rules": [
+  { "ID": "tiering", "Status": "Enabled", "Filter": { "Prefix": "t/" },
+    "Transitions": [ { "Days": 90,  "StorageClass": "STANDARD_IA" },
+                     { "Days": 730, "StorageClass": "GLACIER_IR" } ],
+    "Expiration": { "Days": 2950 },
+    "NoncurrentVersionExpiration": { "NoncurrentDays": 90 } },
+  { "ID": "abort-mpu", "Status": "Enabled", "Filter": {},
+    "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 3 } } ] }</code></pre>
+<pre><code>def looks_like_pdf(b): return b.startswith(b"%PDF-")
+head = s3.get_object(Bucket=b, Key=k, Range="bytes=0-7")["Body"].read()
+if not (looks_like_pdf(head) or head.startswith(b"\xff\xd8\xff") or head.startswith(b"\x89PNG")):
+    quarantine(k)</code></pre>
+<div class="order" data-id="obj-order" data-title="Invoice upload lifecycle">
+  <p>Put the steps of a safe invoice upload in order.</p>
+  <ol><li>API checks auth, type and size, then returns a pre-signed PUT URL</li><li>Client PUTs the file directly to the bucket</li><li>ObjectCreated event lands on a queue</li><li>Worker checks magic bytes and scans for malware</li><li>Record is marked AVAILABLE and the thumbnail is served via CDN</li></ol>
+  <div class="why"><p>Validate before issuing the URL, let the client move the bytes, then verify the actual content asynchronously before exposing anything.</p></div>
+</div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Service</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Amazon S3</td><td>Most mature, many classes, Express One Zone, Object Lock</td><td>Egress and request costs</td><td>On AWS, or you need broad compatibility</td></tr>
+<tr><td>Google Cloud Storage</td><td>Simple classes, Autoclass, dual/multi-region, strong consistency</td><td>Fewer niche features</td><td>On GCP</td></tr>
+<tr><td>Azure Blob</td><td>Hot/Cool/Cold/Archive, ADLS Gen2 hierarchy, immutability policies</td><td>Account/container model differs</td><td>On Azure</td></tr>
+<tr><td>Cloudflare R2</td><td>S3-compatible, no egress fees</td><td>Fewer features</td><td>Egress-heavy public content</td></tr>
+<tr><td>Backblaze B2 / Wasabi</td><td>Low storage cost</td><td>Fewer integrations</td><td>Budget backups and archives</td></tr>
+<tr><td>MinIO / Ceph</td><td>Self-hosted S3 API</td><td>You run durability and scaling</td><td>On-prem, edge, data sovereignty</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="obj-leak" data-title="Researcher reports public invoices">
+  <div class="step" data-step="start">
+    <p>A security researcher emails: customer invoices are reachable at public bucket URLs. A bucket policy allowing <code>s3:GetObject</code> to <code>*</code> was added "temporarily" for a demo, and account-level Block Public Access is off. What do you do first?</p>
+    <button data-go="policy">Remove the public policy and enable Block Public Access, then open an incident</button>
+    <button data-go="delete">Delete the bucket so nothing can leak</button>
+    <button data-go="reply">Reply that it was only for a demo and fix it next sprint</button>
+  </div>
+  <div class="step" data-step="policy">
+    <p>Exposure stops within minutes. Access logs show 3,100 GETs from unknown IPs over 6 days. What next?</p>
+    <button data-go="scope">Pull CloudTrail/access logs to scope what was read, rotate signed links, start the security incident process</button>
+    <button data-go="quiet">Consider it fixed and say nothing</button>
+  </div>
+  <div class="step" data-step="scope" data-end="good"><p>You closed the hole, measured the blast radius from logs, and can notify affected customers accurately. Permanent fix: account-level public access blocks, policy-as-code checks (AWS Config, Terraform policy), and a CDN with private origin for any truly public content.</p></div>
+  <div class="step" data-step="quiet" data-end="meh"><p>The hole is closed, but you don't know what leaked or whether notification duties apply. Regulators and customers will find out anyway, from a worse position.</p></div>
+  <div class="step" data-step="delete" data-end="bad"><p>You destroyed the only copy of customer invoices that must be kept 8 years, turning a leak into a data-loss and compliance incident. Closing access never requires deleting data.</p></div>
+  <div class="step" data-step="reply" data-end="bad"><p>Data keeps being read for another two weeks while customer documents sit public. Public exposure is stop-the-line work.</p></div>
+</div>
+<div class="scenario" data-id="obj-delete" data-title="Cleanup script deleted 2 million objects">
+  <div class="step" data-step="start">
+    <p>A cleanup script with a wrong prefix just removed 2 million objects. Alarms fire on 404 spikes. Versioning is <strong>on</strong>. What do you do?</p>
+    <button data-go="stop">Stop the script and revoke its role, then list delete markers</button>
+    <button data-go="rerun">Re-run the upload job for everything</button>
+    <button data-go="wait">Wait to see whether the provider restores it</button>
+  </div>
+  <div class="step" data-step="stop">
+    <p>Delete markers number 2,013,442 and the previous versions are intact. How do you restore?</p>
+    <button data-go="batch">Batch operation removing delete markers (or copying previous versions), verified on a sample first</button>
+    <button data-go="manual">Restore by hand in the console as users complain</button>
+  </div>
+  <div class="step" data-step="batch" data-end="good"><p>Removing a delete marker brings back the previous version. A batch job is fast and auditable. Follow-up: separate delete role, dry-run mode, Object Lock for compliance data, replication to another account.</p></div>
+  <div class="step" data-step="manual" data-end="meh"><p>It works but takes days at console speed for millions of objects, and humans make errors. Use inventory plus batch operations.</p></div>
+  <div class="step" data-step="rerun" data-end="bad"><p>Uploads from clients are not replayable, many originals exist only in the bucket, and you'd overwrite versions. Never rebuild what you can restore.</p></div>
+  <div class="step" data-step="wait" data-end="bad"><p>The provider will not restore your own valid deletes. Durability is not undo.</p></div>
+</div>
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Check</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Egress cost up 5x</td><td>Serving images straight from bucket, cross-region analytics</td><td>Cost explorer by bucket, request source</td><td>CDN, same-region processing, VPC endpoints, per-bucket cost alerts</td></tr>
+<tr><td>503 Slow Down in bulk import</td><td>Too many requests on one prefix before partitions scaled</td><td>Request rate per prefix</td><td>Backoff with jitter, spread prefixes, ramp up, batch small objects</td></tr>
+<tr><td>Storage grows faster than invoices</td><td>Abandoned uploads, incomplete multipart parts, objects without DB rows</td><td>Inventory report vs DB</td><td>Abort-multipart lifecycle, pending-state expiry and sweeper, monthly reconciliation</td></tr>
+</tbody></table></div>
+<div class="quiz" data-id="obj-6">
+  <p class="qq">Storage grows much faster than the number of invoices in the DB. The best first lifecycle fix is...</p>
+  <ol>
+    <li>Delete everything older than 30 days</li>
+    <li data-correct>Abort incomplete multipart uploads after a few days, and find objects with no DB record using inventory reports</li>
+    <li>Move the whole bucket to deep archive</li>
+  </ol>
+  <div class="why"><p>Abandoned uploads and orphans are the usual cause. Deleting by age risks real data, and archiving hides the cost rather than removing it.</p></div>
+</div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Keep servers out of the data path: pre-signed URLs, CDN delivery, events for processing.</li>
+<li>Design keys for access control and operations (tenant prefixes), not for "folders".</li>
+<li>Protect against your own mistakes: versioning, soft delete, Object Lock, replication to another account, least privilege.</li>
+<li>Lifecycle rules are cost engineering; model retrieval patterns before choosing archive tiers.</li>
+<li>Treat the DB row and the object as a pair with a state machine and periodic reconciliation.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>What is object storage?</div><div>Whole objects in flat buckets over HTTP. Durable, cheap, scalable. No in-place edit or rename.</div></div>
+  <div class="fc"><div>Is S3 eventually consistent?</div><div>No. S3, GCS and Azure Blob give strong read-after-write consistency. CDNs in front can still be stale.</div></div>
+  <div class="fc"><div>Pre-signed URL</div><div>Time-limited permission for one operation on one object, so clients transfer bytes directly. Keep it short-lived and server-keyed.</div></div>
+  <div class="fc"><div>Durability vs mistakes</div><div>11 nines covers hardware loss, not your deletes. Use versioning, Object Lock, soft delete and cross-account replicas.</div></div>
+  <div class="fc"><div>Lifecycle rule</div><div>Automatic tier transitions and expiry. Watch minimum durations and per-request fees on small objects.</div></div>
+  <div class="fc"><div>Small files problem</div><div>Many tiny objects mean overhead and cost. Compact into 100 MB to 1 GB Parquet files.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>How is object storage different from a filesystem and from a database?</summary><div class="a">
+<p>Versus a filesystem: a flat key-to-object map over HTTP, no real directories (prefix listing fakes them), no rename or in-place edit, higher per-request latency, but near-unlimited scale and 11-nines durability. Versus a database: no queries, indexes or transactions across objects, only get/put/list/delete by key plus metadata. It is the cheap, durable place for blobs; the database holds the metadata and relationships that point to them.</p>
+</div></details>
+<details class="q"><summary>How would you let users upload large files without passing through your API servers?</summary><div class="a">
+<p>The API authenticates, checks quota/type/size, picks the key, and returns a short-lived pre-signed URL (or multipart/resumable session). The client uploads parts in parallel directly to storage and completes the upload. An ObjectCreated event triggers async validation. Trade-offs: you lose inline validation, so keep the record <code>PENDING_UPLOAD</code> until the worker verifies magic bytes and scans; add a lifecycle rule to abort stale multipart uploads.</p>
+</div></details>
+<details class="q"><summary>What is a pre-signed URL and what are its security considerations?</summary><div class="a">
+<p>A URL carrying a signature, made with your credentials, that authorises one operation on one object until it expires. Anyone holding it can use it, so keep expiry in minutes, bind it to a server-chosen key and content type, use HTTPS only, avoid logging full URLs, and remember it inherits the signer's permissions. For uploads, enforce size limits (presigned POST policy) and validate content afterwards.</p>
+</div></details>
+<details class="q"><summary>How do storage classes and lifecycle rules reduce cost? What are the traps?</summary><div class="a">
+<p>Rules move aging data to cheaper tiers and delete expired data, cutting per-GB cost; intelligent tiering handles unknown patterns. Traps: retrieval fees and slow restores in archive tiers, minimum storage durations, per-object transition and request fees that dominate tiny objects, and non-current versions or abandoned multipart uploads silently piling up. Model access patterns before choosing tiers.</p>
+</div></details>
+<details class="q"><summary>How do you protect object storage from accidental deletion?</summary><div class="a">
+<p>Layers: versioning (a delete creates a marker you can remove), soft delete, Object Lock/retention for WORM data, MFA delete, least-privilege roles with deletion in a separate role, dry-run modes in scripts, and replication to a separate account or region. Test restores, since an untested backup is a guess.</p>
+</div></details>
+<details class="q"><summary>What's the "small files problem" in data lakes and how do you solve it?</summary><div class="a">
+<p>Millions of tiny files mean list and open overhead dominates query time and request cost. Fix by writing larger columnar files (Parquet, 100 MB to 1 GB), compacting regularly (Iceberg/Delta compaction jobs), partitioning on low-cardinality columns such as date, and using an open table format so metadata avoids expensive listings.</p>
+</div></details>
+<details class="q"><summary>How would you serve private images to users efficiently?</summary><div class="a">
+<p>Keep the bucket private and put a CDN in front using private origin access (CloudFront OAC, signed requests). Authorise users with signed URLs or signed cookies with short expiry, and set cache headers so edges absorb most traffic. This cuts latency and egress cost and keeps your API out of the data path.</p>
+</div></details>
+<details class="q"><summary>Describe an event-driven pipeline that processes uploaded documents, including failure handling.</summary><div class="a">
+<p>ObjectCreated goes to a queue (SQS/Pub/Sub) rather than directly to a worker, to buffer bursts. Workers validate magic bytes, scan, thumbnail and OCR, write derived objects under their own keys, then mark the DB record. Delivery is at-least-once, so make steps idempotent (key on bucket+key+version). Use retries with backoff, a dead-letter queue for poison files, quarantine for failures, alerts on DLQ depth and age, and a reconciliation job comparing inventory with DB rows to catch lost events.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 25 · Spark, Flink and Kafka Streams</div>
+<section id="data-processing" data-toc="Spark, Flink, Kafka Streams"><h2>Data processing: Spark, Flink and Kafka Streams</h2>
+<h3>The idea</h3>
+<p>When data is too big or too fast for one program, you need an engine that splits work across machines and recovers from failures without wrong answers. There are two styles.</p>
+<ul>
+<li><strong>Batch</strong> works on a large, bounded dataset at once: "compute yesterday's sales per outlet". Apache Spark is the most popular engine.</li>
+<li><strong>Stream</strong> works continuously on unbounded data: "flag a supplier whose deliveries are 30% late over the last hour, right now". Apache Flink and Kafka Streams lead here.</li>
+</ul>
+<p>Both share partitioning, shuffling by key, state and failure recovery. Streaming adds time ideas (event time, windows, watermarks) that you must get right.</p>
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Counting votes. Batch: ballot boxes go to a counting centre after the polls close, teams count in parallel and combine totals. Correct, but you know the result next morning. Streaming: each booth reports as votes are cast and a dashboard updates every minute, but some booths report late, so the "10:00 to 10:05" count may need correcting. You must decide how long to wait for stragglers: that is the watermark.</p></div>
+
+<pre class="mermaid">
+flowchart LR
+  K[Kafka topics] --> S["Stream job: keyBy, window, stateful operator"]
+  S --> O[Output topic, DB, alerts]
+  S -.-> CP["State: RocksDB + checkpoints to object storage"]
+  L["Object storage: Parquet / Iceberg"] --> B["Spark job: read, transform, shuffle, aggregate"]
+  B --> W[Warehouse / lake tables]
+</pre>
+
+<h3>The distributed processing model</h3>
+<ol>
+<li>Read input in partitions (file splits, Kafka partitions).</li>
+<li>Transform each record independently (map, filter): "narrow" operations, parallel, no data movement.</li>
+<li><strong>Shuffle</strong>: redistribute records by key so all records with the same key land on one worker (needed for group-by, joins, windows). It crosses the network and is usually the most expensive step.</li>
+<li>Aggregate or join per key.</li>
+<li>Write output.</li>
+</ol>
+<p>The engine schedules tasks, retries failures and (for streaming) saves state.</p>
+<div class="quiz" data-id="dp-1">
+  <p class="qq">Which operation forces a shuffle?</p>
+  <ol>
+    <li>filter on a column</li>
+    <li>mapping a string to upper case</li>
+    <li data-correct>group-by on a key, or a join between two large datasets</li>
+  </ol>
+  <div class="why"><p>Filter and map are narrow: each partition is handled alone. Grouping and joining need every record for a key together, so data moves across the network.</p></div>
+</div>
+
+<h3>Apache Spark</h3>
+<ul>
+<li>Runs on Kubernetes, YARN or standalone, or managed (Databricks, EMR, Glue, Dataproc, Synapse, Fabric).</li>
+<li>Use DataFrames/Spark SQL (optimised by the Catalyst optimizer and Tungsten engine) rather than low-level RDDs. Bindings: PySpark, Scala, Java, R.</li>
+<li><strong>Lazy evaluation:</strong> transformations build a plan; actions (<code>write</code>, <code>count</code>, <code>collect</code>) run it. Partitions drive parallelism; Adaptive Query Execution (AQE) coalesces partitions and handles skewed joins at runtime.</li>
+<li>Structured Streaming runs streams as micro-batches (or continuous mode) with the same DataFrame API.</li>
+<li>Common pains: data skew, too many small files, shuffle spills to disk, <code>collect()</code> pulling huge data to the driver, and Python UDFs slower than built-ins.</li>
+</ul>
+
+<h3>Apache Flink</h3>
+<ul>
+<li>A true streaming engine: one record at a time, millisecond latency; also supports batch.</li>
+<li><strong>State</strong> (counts, windows, joins) lives in memory or RocksDB, partitioned by key.</li>
+<li><strong>Checkpoints:</strong> periodic consistent snapshots of all operator state plus input positions (such as Kafka offsets) in durable storage (S3/GCS/HDFS). On failure Flink restores the last checkpoint and replays input, giving exactly-once state consistency. With transactional sinks (Kafka transactions, two-phase commit) output can be exactly-once too.</li>
+<li><strong>Savepoints:</strong> manual snapshots for upgrades, changing parallelism or migrating.</li>
+<li>APIs: DataStream (Java/Scala/Python), Table API, Flink SQL. Managed: Amazon Managed Service for Apache Flink, Confluent Cloud for Flink, Ververica, Aiven.</li>
+</ul>
+
+<h3>Kafka Streams</h3>
+<ul>
+<li>A Java <strong>library</strong>, not a cluster. Deploy it like any service and scale by running more instances, up to the number of input partitions.</li>
+<li>State stores (local RocksDB) are backed by changelog topics in Kafka. After a restart state is restored from the changelog, which takes time for large state; standby replicas cut that.</li>
+<li>KStream (event stream), KTable (changelog, latest value per key), GlobalKTable (replicated to all instances for lookups).</li>
+<li><code>processing.guarantee=exactly_once_v2</code> gives exactly-once within Kafka. ksqlDB adds a SQL layer.</li>
+<li>Best when data is already in Kafka and the team is JVM-based.</li>
+</ul>
+<p>Try the consumer-group widget: Kafka Streams scales by instances, but never beyond the partition count.</p>
+<div class="widget" data-widget="consumers" data-title="Partitions vs instances"><p>Raise instances above the partition count and watch the extra ones go idle. Then lower the consumer rate and watch lag grow.</p></div>
+<div class="quiz" data-id="dp-2">
+  <p class="qq">A Kafka Streams app reads a topic with 6 partitions. You scale it to 12 instances. What happens?</p>
+  <ol>
+    <li>Throughput doubles</li>
+    <li data-correct>Six instances are active and six sit idle, since parallelism is capped by partitions</li>
+    <li>Kafka automatically creates 6 more partitions</li>
+  </ol>
+  <div class="why"><p>Each partition goes to one task at a time. To scale further you must increase the partition count (with care for key ordering), not the instance count.</p></div>
+</div>
+<div class="quiz" data-id="dp-3">
+  <p class="qq">You need a joined, windowed fraud signal in under 100 ms from Kafka with large keyed state. The best fit is...</p>
+  <ol>
+    <li>A nightly Spark batch job</li>
+    <li data-correct>Flink (or Kafka Streams if JVM-only and small state), with checkpoints</li>
+    <li>dbt models in the warehouse</li>
+  </ol>
+  <div class="why"><p>Millisecond latency with state needs a streaming-first engine. Spark micro-batch typically has second-level latency, and nightly batch or dbt are far too slow.</p></div>
+</div>
+
+<h3>Time in stream processing</h3>
+<p>This is where most streaming bugs live.</p>
+<ul>
+<li><strong>Event time:</strong> when it actually happened (timestamp in the event). <strong>Processing time:</strong> when the engine handles it. <strong>Ingestion time:</strong> when it entered the system.</li>
+<li>Events arrive late and out of order (offline phones, retries, partition lag). Counting by processing time lets a network delay change results, so use event time for business metrics.</li>
+</ul>
+<div class="tbl"><table><thead><tr><th>Window</th><th>Shape</th><th>Example</th></tr></thead><tbody>
+<tr><td>Tumbling</td><td>Fixed, non-overlapping</td><td>Every 5 min: 10:00 to 10:05, 10:05 to 10:10</td></tr>
+<tr><td>Hopping / sliding</td><td>Fixed size, overlapping</td><td>Last 10 min, updated each minute</td></tr>
+<tr><td>Session</td><td>Grouped by activity gap</td><td>Session ends after 30 min of inactivity</td></tr>
+</tbody></table></div>
+<p><strong>Watermarks:</strong> a watermark at time T says "no more events with event time at or before T should arrive". When it passes a window's end, the window can be finalised. A common rule is "max event time seen minus allowed lateness (say 30 s)". Late events can be dropped, sent to a side output, or allowed to update the result (allowed lateness). Waiting longer means more complete but later results.</p>
+<div class="quiz" data-id="dp-4">
+  <p class="qq">Mobile clients upload events up to 10 minutes late. Your windows use processing time. Hourly totals are 3 to 5% low in real time and fixed next day. The right fix is...</p>
+  <ol>
+    <li>Make the dashboard refresh more often</li>
+    <li data-correct>Use event-time windows with a watermark based on measured lateness, send very late events to a side output, and batch-correct periodically</li>
+    <li>Delete late events, since they are noise</li>
+  </ol>
+  <div class="why"><p>Processing time assigns events to the wrong window. Event time plus a watermark tuned to real lateness gives correct windows. Refreshing faster just shows wrong numbers sooner.</p></div>
+</div>
+<div class="sort" data-id="dp-sort" data-title="Event time or processing time?" data-bins="Event time|Processing time">
+  <p>Which clock fits each task?</p>
+  <ul>
+    <li data-bin="Event time">Hourly sales per store for finance<span class="note">Business meaning depends on when sales happened.</span></li>
+    <li data-bin="Processing time">Monitoring the engine's own throughput per minute<span class="note">You care about when the engine did the work.</span></li>
+    <li data-bin="Event time">Late-delivery ratio per supplier<span class="note">An offline phone's delay should not shift the window.</span></li>
+    <li data-bin="Processing time">Alert if no records arrived in the last 30 s of wall time<span class="note">Liveness is about now, not about event timestamps.</span></li>
+    <li data-bin="Event time">User sessions from clickstream<span class="note">Session gaps are defined by user activity times.</span></li>
+  </ul>
+</div>
+
+<h3>State and exactly-once</h3>
+<ul>
+<li>Flink: Chandy-Lamport-style checkpoints plus replayable sources.</li>
+<li>Kafka Streams: transactions plus changelog topics.</li>
+<li>Spark Structured Streaming: checkpoint directory with offsets and state; idempotent or transactional sinks.</li>
+<li>External side effects (calling an API, writing to a non-transactional database) still need idempotency.</li>
+</ul>
+<div class="quiz" data-id="dp-5">
+  <p class="qq">A Flink job with exactly-once checkpoints writes alerts via plain JDBC inserts. After a restart you see duplicate rows. Why?</p>
+  <ol>
+    <li>Checkpoints are broken</li>
+    <li data-correct>Exactly-once covers Flink's state; the non-idempotent sink replayed results after restoring</li>
+    <li>JDBC cannot be used with Flink</li>
+  </ol>
+  <div class="why"><p>After restore, input is replayed from the checkpoint and outputs since then are emitted again. Use idempotent upserts keyed by (supplier, window) or a transactional/two-phase-commit sink.</p></div>
+</div>
+
+<h3>Lambda vs Kappa, and batch vs streaming</h3>
+<div class="grid2">
+<div><h4>Lambda</h4><p>A batch layer computes accurate results over all data; a speed layer gives approximate real-time results; queries merge both. Correct, but you maintain two code paths.</p></div>
+<div><h4>Kappa</h4><p>One stream processor over a replayable log. To recompute, replay the log through a new job version. Simpler, made practical by Kafka retention and Flink. Many real systems are hybrids with batch reconciliation.</p></div>
+</div>
+<div class="tbl"><table><thead><tr><th>Question</th><th>Batch</th><th>Streaming</th></tr></thead><tbody>
+<tr><td>Freshness</td><td>Hours or daily is fine</td><td>Seconds to minutes</td></tr>
+<tr><td>Complexity</td><td>Lower</td><td>Higher (time, state, late data)</td></tr>
+<tr><td>Cost</td><td>Run, then stop</td><td>Always on</td></tr>
+<tr><td>Reprocessing</td><td>Rerun</td><td>Replay log; migrate state</td></tr>
+<tr><td>Examples</td><td>Daily reports, ML training sets, billing</td><td>Fraud, alerting, live dashboards, CDC transforms</td></tr>
+</tbody></table></div>
+<div class="callout tip"><span class="lbl">Tip</span><p>Don't stream because it's modern. If the business reads the report at 9 a.m., a nightly batch is simpler and cheaper.</p></div>
+
+<h3>Worked example: late-delivery detection</h3>
+<p>Numbers are illustrative. About 2,000 delivery events/s arrive in Kafka. Per supplier, compute the share of deliveries completed over 30 minutes late in 1-hour tumbling event-time windows. Alert if it exceeds 30% with at least 20 deliveries. Events can be up to 10 minutes late.</p>
+<details class="try"><summary>Try it yourself first: which window, watermark and state?</summary>
+<p>Tumbling 1-hour windows on <code>completed_at</code> (event time), watermark = event time minus 10 minutes, minimum count 20 to avoid noisy ratios. State is tiny: 4,000 suppliers x one open window (+ grace) x about 100 bytes is under 1 MB. By contrast, deduplicating by <code>delivery_id</code> for 24 hours at 2,000/s holds about 170M keys, which needs RocksDB and TTL. Estimate state before you build.</p></details>
+<pre><code>CREATE TABLE deliveries (
+  supplier_id STRING, delivery_id STRING,
+  scheduled_at TIMESTAMP(3), completed_at TIMESTAMP(3),
+  WATERMARK FOR completed_at AS completed_at - INTERVAL '10' MINUTE
+) WITH ('connector'='kafka','topic'='deliveries.completed',
+        'properties.bootstrap.servers'='kafka:9092',
+        'properties.group.id'='late-detector',
+        'scan.startup.mode'='group-offsets','format'='json');
+
+INSERT INTO late_alerts
+SELECT supplier_id, window_start, window_end, total, late, CAST(late AS DOUBLE)/total
+FROM (
+  SELECT supplier_id, window_start, window_end, COUNT(*) AS total,
+         SUM(CASE WHEN completed_at &gt; scheduled_at + INTERVAL '30' MINUTE THEN 1 ELSE 0 END) AS late
+  FROM TABLE(TUMBLE(TABLE deliveries, DESCRIPTOR(completed_at), INTERVAL '1' HOUR))
+  GROUP BY supplier_id, window_start, window_end)
+WHERE total &gt;= 20 AND CAST(late AS DOUBLE)/total &gt; 0.3;</code></pre>
+<p>The Kafka Streams equivalent uses an event-time extractor, <code>TimeWindows.ofSizeAndGrace(1h, 10m)</code>, an aggregate, and <code>suppress(untilWindowCloses)</code> so each window emits once, with <code>exactly_once_v2</code> and <code>NUM_STANDBY_REPLICAS_CONFIG=1</code>.</p>
+<pre><code>deliveries.groupBy((k, d) -&gt; d.supplierId())
+  .windowedBy(TimeWindows.ofSizeAndGrace(Duration.ofHours(1), Duration.ofMinutes(10)))
+  .aggregate(LateStats::new, (s, d, stats) -&gt; stats.add(d.isLateBy(Duration.ofMinutes(30))))
+  .suppress(Suppressed.untilWindowCloses(Suppressed.BufferConfig.unbounded()))
+  .toStream()
+  .filter((w, s) -&gt; s.total() &gt;= 20 &amp;&amp; s.ratio() &gt; 0.3)
+  .to("alerts.late-suppliers");</code></pre>
+<p>The monthly supplier scorecard is a natural batch job (PySpark):</p>
+<pre><code>d = spark.read.parquet("s3://lake/deliveries/month=2026-11/")
+score = (d.withColumn("late", (F.col("completed_at") &gt; F.col("scheduled_at") + F.expr("INTERVAL 30 MINUTES")).cast("int"))
+          .groupBy("tenant_id", "supplier_id")
+          .agg(F.count("*").alias("total"), F.sum("late").alias("late"))
+          .withColumn("on_time_pct", 1 - F.col("late")/F.col("total")))
+score.repartition("tenant_id").write.mode("overwrite").partitionBy("tenant_id").parquet("s3://lake/scorecards/month=2026-11/")</code></pre>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Engine</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Spark</td><td>Huge ecosystem, SQL, MLlib, Python, lakehouse</td><td>Higher streaming latency; skew and shuffle tuning</td><td>Batch ETL, big transforms, ML pipelines</td></tr>
+<tr><td>Flink</td><td>Low latency, event time, state, exactly-once checkpoints, SQL</td><td>Operational complexity, learning curve</td><td>Complex real-time work with large state</td></tr>
+<tr><td>Kafka Streams</td><td>No cluster, simple deploy, exactly-once in Kafka</td><td>JVM only, Kafka-only I/O, state restore time</td><td>Kafka-centric microservices</td></tr>
+<tr><td>Spark Structured Streaming</td><td>Same API as batch</td><td>Latency of seconds</td><td>Spark shops needing streaming</td></tr>
+<tr><td>Apache Beam / Dataflow</td><td>Portable model; fully managed autoscaling</td><td>Abstraction overhead</td><td>GCP, portability</td></tr>
+<tr><td>ksqlDB / RisingWave / Materialize</td><td>Continuously updated SQL views</td><td>Narrower; licensing varies</td><td>SQL-first real-time views</td></tr>
+<tr><td>dbt</td><td>Simple, testable SQL</td><td>Batch only, warehouse-bound</td><td>Analytics engineering</td></tr>
+<tr><td>Pandas / Polars / DuckDB</td><td>Simple and fast on one machine</td><td>Not distributed</td><td>Data up to tens or hundreds of GB</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="dp-skew" data-title="Spark job stuck at 99%">
+  <div class="step" data-step="start">
+    <p>The nightly job shows 199 of 200 tasks finished in 4 minutes, and task 143 has run for 3 hours with 38 GB shuffle read versus a median of 180 MB. One tenant owns 40% of rows. The SLA is in 30 minutes. What do you do?</p>
+    <button data-go="aqe">Enable AQE skew-join handling and raise shuffle partitions, then rerun</button>
+    <button data-go="mem">Double executor memory for the whole job</button>
+    <button data-go="kill">Kill the stuck task and drop that tenant's rows</button>
+  </div>
+  <div class="step" data-step="aqe">
+    <p>The rerun finishes in 11 minutes. Now the permanent fix?</p>
+    <button data-go="salt">Salt hot keys with a two-stage aggregate, broadcast small join tables, alert on task-time distribution</button>
+    <button data-go="nothing">Leave AQE as the only protection</button>
+  </div>
+  <div class="step" data-step="salt" data-end="good"><p>AQE unblocked you and salting removes the structural skew. Monitoring the max/median task time shows skew before it breaches an SLA.</p></div>
+  <div class="step" data-step="nothing" data-end="meh"><p>Works until a key is hot enough that AQE's split heuristics don't help, or a different join skews. You'll be paged again.</p></div>
+  <div class="step" data-step="mem" data-end="bad"><p>Cost doubles for every task while the single oversized task is still serial. Skew is a distribution problem, not a memory problem.</p></div>
+  <div class="step" data-step="kill" data-end="bad"><p>You silently drop the biggest tenant's data from the reports. Wrong numbers are worse than late numbers.</p></div>
+</div>
+<div class="scenario" data-id="dp-ckpt" data-title="Flink checkpoints keep failing">
+  <div class="step" data-step="start">
+    <p>Flink checkpoint duration climbed from 4 s to 9 min, then timed out. The job restarted 6 times in an hour and consumer lag is 48M records. The JDBC sink shows 100% busy and back-pressure on the upstream operators. First move?</p>
+    <button data-go="sink">Scale or batch the sink, and raise the checkpoint timeout temporarily</button>
+    <button data-go="disable">Disable checkpointing to stop the restarts</button>
+    <button data-go="parallel">Triple the source parallelism</button>
+  </div>
+  <div class="step" data-step="sink">
+    <p>Lag starts to drain and checkpoints complete in 40 s. RocksDB state has grown to 600 GB with no TTL. What now?</p>
+    <button data-go="state">Add state TTL, enable incremental RocksDB checkpoints, consider unaligned checkpoints, and alert on back-pressure and checkpoint duration</button>
+    <button data-go="restore">Restart with empty state</button>
+  </div>
+  <div class="step" data-step="state" data-end="good"><p>Back-pressure from a slow sink delays checkpoint barriers, and unbounded state makes every snapshot bigger. You fixed the cause and added early warning.</p></div>
+  <div class="step" data-step="restore" data-end="bad"><p>Losing state corrupts counts and dedup results, and it replays everything. Never discard state to dodge a tuning problem.</p></div>
+  <div class="step" data-step="disable" data-end="bad"><p>Without checkpoints a failure loses all state and offsets. The restarts were a symptom of back-pressure, not the disease.</p></div>
+  <div class="step" data-step="parallel" data-end="meh"><p>More source parallelism pushes even more data at the saturated sink, worsening back-pressure.</p></div>
+</div>
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Check</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Spark stuck at 99%</td><td>Data skew</td><td>Task time and shuffle-read distribution</td><td>AQE skew join, more partitions, salting, broadcast joins</td></tr>
+<tr><td>Flink checkpoints fail</td><td>Back-pressure, huge state without TTL</td><td>Back-pressure and checkpoint duration metrics</td><td>Scale or batch sink, incremental/unaligned checkpoints, state TTL</td></tr>
+<tr><td>Totals change next day</td><td>Processing-time windows or short watermark</td><td>Late-event rate by source</td><td>Event time, watermark from measured lateness, side output, batch correction</td></tr>
+<tr><td>Kafka Streams takes 40 min to start</td><td>State rebuilt from changelog on empty disks</td><td>Restore logs, state size</td><td>Standby replicas, persistent volumes (StatefulSets), static membership, TTL/compaction</td></tr>
+<tr><td>Duplicate alert rows after restart</td><td>Non-idempotent sink replayed</td><td>Sink semantics</td><td>Idempotent upserts keyed by (supplier, window) or transactional sink</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Start from freshness requirements and choose batch unless the business truly needs streaming.</li>
+<li>Use event time for business metrics and size watermarks from measured lateness.</li>
+<li>Estimate state size before building stateful streaming operators and set TTLs.</li>
+<li>Know where exactly-once ends: sinks and side effects need idempotency.</li>
+<li>Plan reprocessing up front: backfills, bug fixes to past results, state migration (replay Kafka, or rerun batch on the lake).</li>
+<li>Skew and shuffles are the main reasons jobs are slow.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Batch vs streaming</div><div>Batch processes bounded data (Spark). Streaming processes unbounded data continuously (Flink, Kafka Streams).</div></div>
+  <div class="fc"><div>Shuffle</div><div>Redistributing records by key across the network. The expensive core of distributed processing; skew makes it slow.</div></div>
+  <div class="fc"><div>Watermark</div><div>"No more events at or before T should arrive". Closes windows; later events are dropped, side-output or update results.</div></div>
+  <div class="fc"><div>Checkpoint</div><div>Consistent snapshot of state plus input offsets in durable storage, giving exactly-once state after restart.</div></div>
+  <div class="fc"><div>Exactly-once's limit</div><div>It covers engine state, not external side effects. Sinks need idempotency or transactions.</div></div>
+  <div class="fc"><div>Lambda vs Kappa</div><div>Lambda: batch plus speed layer, two code paths. Kappa: replay a log through one stream job. Most systems are hybrid.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Compare batch and stream processing. How do you decide which to use?</summary><div class="a">
+<p>Batch handles bounded data in scheduled runs: cheaper, simpler, easy to rerun. Streaming handles unbounded data continuously for second-level freshness but is always-on and brings time, state and late-data complexity. Decide from the freshness the business actually needs: if the report is read at 9 a.m., use nightly batch; for fraud, alerting or live dashboards, stream. Many systems stream for freshness and batch-correct for accuracy.</p>
+</div></details>
+<details class="q"><summary>What is a shuffle and why is it expensive? How do you handle data skew?</summary><div class="a">
+<p>A shuffle redistributes records by key over the network so a key's records meet on one worker (group-by, joins, windows). It costs network, serialization and disk spills. Skew means one key has a huge share, so one task runs forever. Mitigate with AQE skew handling, more partitions, salting hot keys (random suffix, aggregate in two stages), broadcast joins for small tables, and monitoring task-time distribution.</p>
+</div></details>
+<details class="q"><summary>Explain event time vs processing time. Why does it matter?</summary><div class="a">
+<p>Event time is when something happened; processing time is when the engine sees it. Events arrive late and out of order, so processing-time windows let network delays change business numbers. Event time gives reproducible, correct results but needs watermarks to decide when a window is complete.</p>
+</div></details>
+<details class="q"><summary>What are tumbling, hopping and session windows?</summary><div class="a">
+<p>Tumbling: fixed, non-overlapping (every 5 min). Hopping/sliding: fixed size but overlapping, such as the last 10 minutes updated each minute (each event lands in several windows). Session: dynamic windows closed by an inactivity gap, for example 30 minutes, suited to user activity.</p>
+</div></details>
+<details class="q"><summary>What is a watermark, and what happens to events that arrive after it?</summary><div class="a">
+<p>A watermark is the engine's estimate that no more events at or before time T will arrive, typically max event time seen minus allowed lateness. When it passes a window end the window is finalised. Later events can be dropped, routed to a side output, or applied via allowed lateness that emits corrected results. It is a trade-off between completeness and latency, tuned from measured lateness.</p>
+</div></details>
+<details class="q"><summary>How does Flink achieve exactly-once state consistency?</summary><div class="a">
+<p>It takes periodic distributed snapshots (Chandy-Lamport style) using barriers that flow through the job, capturing all operator state plus source offsets into durable storage. On failure it restores the last checkpoint and replays from those offsets. State is therefore consistent; end-to-end exactly-once also needs transactional (two-phase commit) or idempotent sinks.</p>
+</div></details>
+<details class="q"><summary>When would you choose Kafka Streams over Flink?</summary><div class="a">
+<p>When data is already in Kafka, the team is JVM-based, and you want to ship it as a normal service with no separate cluster, with moderate state. Choose Flink for non-Kafka sources and sinks, very large state, SQL, complex event-time logic, or when you have a platform team to run a cluster. Mind Kafka Streams' state restore time and partition-bound scaling.</p>
+</div></details>
+<details class="q"><summary>Compare Lambda and Kappa architectures.</summary><div class="a">
+<p>Lambda runs a batch layer for accuracy and a speed layer for fast approximate results and merges them, at the cost of two code bases. Kappa uses only a stream processor over a replayable log; recompute by replaying through a new job version. Kappa is simpler and practical with Kafka retention and Flink; in practice teams mix streaming with periodic batch reconciliation on lakehouse tables.</p>
+</div></details>
+</section>

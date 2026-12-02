@@ -1,0 +1,1119 @@
+<div class="callout key"><span class="lbl">In this phase</span><p>You will be able to wrap every remote call in sensible timeouts, retries, circuit breakers and bulkheads; coordinate distributed work safely with leases, fencing tokens and Raft-based leader election; and spread data with consistent hashing while generating unique IDs at scale.</p></div>
+
+<div class="part-label">Chapter 29 · Timeouts, Retries, Circuit Breakers and Bulkheads</div>
+<section id="resilience" data-toc="Timeouts, retries, breakers"><h2>Timeouts, retries, circuit breakers and bulkheads</h2>
+
+<p>In a distributed system the question is never <em>whether</em> a dependency will fail or slow down, but <em>when</em>. Four tools stop one failure spreading into a full outage:</p>
+<ul>
+  <li><strong>Timeouts</strong> stop you waiting forever.</li>
+  <li><strong>Retries</strong> recover from brief, random failures, but must be limited and spaced out or they multiply load at the worst moment.</li>
+  <li><strong>Circuit breakers</strong> stop calling a dependency that is clearly broken, give it time to recover, and let you fail fast.</li>
+  <li><strong>Bulkheads</strong> split resources (threads, connections, pools) so one slow dependency can't use up everything.</li>
+</ul>
+<p>Together, with sensible numbers, they turn "the payment service is slow" into "checkout shows a friendly message" instead of "the whole site is down".</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Calling a busy tax office. <strong>Timeout:</strong> if nobody answers in 2 minutes, you hang up instead of waiting all day. <strong>Retry with backoff:</strong> you try again in 5 minutes, then 15, then an hour, not every 10 seconds, which would only jam their lines. <strong>Circuit breaker:</strong> after 5 failed calls you stop for the day and tell your clients "we'll file tomorrow". <strong>Bulkhead:</strong> your company has separate phone lines for sales and support, so angry callers jamming support don't block sales. (The word comes from ships: watertight compartments stop one leak sinking the ship.)</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TB
+  R["Request, overall deadline 2 s"] --> B{"Bulkhead: free slot in payments pool?"}
+  B -->|no| F1["Reject fast / fallback"]
+  B -->|yes| CB{"Circuit breaker state"}
+  CB -->|open| F2["Fail fast / fallback"]
+  CB -->|"closed or half-open"| C["Call dependency, timeout 400 ms"]
+  C -->|success| OK[Return]
+  C -->|"timeout or 5xx"| RB{"Retry budget left and idempotent?"}
+  RB -->|yes| BJ["Backoff + jitter"] --> C
+  RB -->|no| E["Record failure in breaker, return error or fallback"]
+</pre>
+
+<h3>Timeouts</h3>
+<p><strong>Why:</strong> without a timeout, a slow dependency holds your threads, connections and memory. By Little's Law (in-flight = arrival rate × latency), if latency goes from 50 ms to 30 s, in-flight requests grow 600x. You run out of resources and fail too.</p>
+<div class="tbl"><table><thead><tr><th>Kind</th><th>What it bounds</th></tr></thead><tbody>
+<tr><td>Connect timeout</td><td>Establishing the TCP/TLS connection. Short: about 100 ms to 1 s inside a data center.</td></tr>
+<tr><td>Read / response timeout</td><td>Waiting for the response, or the gap between bytes.</td></tr>
+<tr><td>Overall request timeout</td><td>The whole operation, including retries.</td></tr>
+<tr><td>Idle timeout</td><td>Keep-alive connection lifetime (Chapter 2).</td></tr>
+<tr><td>Database statement and lock timeouts</td><td>A single query or lock wait.</td></tr>
+<tr><td>Queue processing (visibility) timeout</td><td>How long a consumer may hold a message.</td></tr>
+</tbody></table></div>
+<p><strong>Choosing values:</strong></p>
+<ul>
+  <li>Base them on <strong>measured latency</strong>: a little above the dependency's p99 or p99.9 under normal load (p99 = 120 ms → timeout 300 to 500 ms).</li>
+  <li>They must <strong>fit inside the caller's deadline</strong>. If a request has 2 s and calls three dependencies one after another, none of them can have a 2 s timeout.</li>
+  <li><strong>Defaults are often infinite.</strong> Python <code>requests</code> has no timeout unless you pass one; many HTTP clients have no overall timeout. Always set them explicitly.</li>
+</ul>
+<p><strong>Deadline propagation:</strong> pass the <em>remaining</em> time budget down the call chain so downstream services stop work the caller has already abandoned. gRPC does it natively (the <code>grpc-timeout</code> header and context deadlines). Over HTTP, pass a header such as <code>X-Request-Deadline</code> and honour it. Go's <code>context.Context</code>, gRPC Java's <code>Deadline</code> and .NET's <code>CancellationToken</code> make this natural.</p>
+
+<div class="widget" data-widget="queueing" data-title="Why a slow dependency exhausts your pool" data-rate="400" data-svc="50" data-workers="40"><p>Start at 50 ms service time, then raise it toward a few hundred ms. Watch utilisation hit 100% and latency explode: this is what happens to your threads when a dependency slows and you have no timeout.</p></div>
+
+<div class="quiz" data-id="res-to-1">
+  <p class="qq">The gateway times out at 5 s, but services call each other with 30 s timeouts. Users see errors at 5 s, yet logs show the work finishing at 25 s. What is the real fix?</p>
+  <ol>
+    <li>Raise the gateway timeout to 30 s so the work can finish</li>
+    <li data-correct>Propagate deadlines so timeouts shrink deeper in the chain and work is cancelled when the caller gives up</li>
+    <li>Add a retry at the gateway so the second attempt succeeds</li>
+  </ol>
+  <div class="why"><p>Work done after the caller has gone is pure waste, and it often triggers duplicate retries. Each hop should get the remaining budget, minus its own overhead. Raising the gateway timeout makes users wait 30 s and ties up more resources. A gateway retry just doubles the wasted work.</p></div>
+</div>
+
+<h3>Retries</h3>
+<div class="grid2">
+<div><h4>Retries help with</h4><ul>
+  <li>Transient failures: a dropped connection, a brief leader election, a 503 from an instance being replaced, throttling.</li>
+</ul></div>
+<div><h4>Retries hurt when</h4><ul>
+  <li>The dependency is <strong>overloaded</strong>: retries add load (a "retry storm") and keep it down.</li>
+  <li>The error is <strong>permanent</strong> (400, 404, validation).</li>
+  <li>The operation <strong>isn't idempotent</strong> (POST without an idempotency key): retries create duplicates.</li>
+</ul></div>
+</div>
+<p><strong>Rules for safe retries:</strong></p>
+<ol>
+  <li><strong>Retry only retryable errors:</strong> connection errors, timeouts (if idempotent), 502/503/504, 429 (honour <code>Retry-After</code>), gRPC <code>UNAVAILABLE</code>, <code>RESOURCE_EXHAUSTED</code> (with backoff), sometimes <code>DEADLINE_EXCEEDED</code>.</li>
+  <li><strong>Idempotent operations only</strong>, or ones with idempotency keys.</li>
+  <li><strong>Limit attempts:</strong> 2 to 3 in total.</li>
+  <li><strong>Exponential backoff with jitter:</strong> wait <code>base × 2^attempt</code>, capped, randomised. Marc Brooker's 2015 AWS post "Exponential Backoff and Jitter" showed that <strong>full jitter</strong>, <code>sleep = random(0, min(cap, base × 2^attempt))</code>, greatly reduces contention compared with plain exponential backoff.</li>
+  <li><strong>Retry budgets:</strong> cap retries as a fraction of traffic (for example, at most 10% extra requests). Google's SRE book covers per-request limits and per-client budgets; Envoy and Finagle support budgets.</li>
+  <li><strong>Retry at one layer only.</strong> If browser, gateway, service and DB driver each try 3 times, one user action becomes 3<sup>4</sup> = 81 attempts at the bottom.</li>
+  <li><strong>Don't retry past the deadline.</strong> If the caller's budget is gone, stop.</li>
+  <li><strong>Hedged requests</strong> (a variant): for latency-sensitive idempotent reads, if the first request hasn't answered by the p95 time, send a second to another replica and use whichever returns first ("The Tail at Scale", Dean and Barroso, 2013). A little extra load, much lower tail latency.</li>
+</ol>
+
+<div class="widget" data-widget="backoff" data-title="Retry storm: immediate vs backoff vs jitter"><p>Make the server fail for a few seconds, then compare strategies. Immediate retries keep it pinned above capacity; plain exponential backoff makes clients retry in synchronised waves; full jitter spreads them out so the server recovers.</p></div>
+
+<div class="quiz" data-id="res-retry-1">
+  <p class="qq">Browser, API gateway, service and DB driver each retry failed calls up to 3 times. In the worst case, how many attempts can one user click cause at the database?</p>
+  <ol>
+    <li>12</li>
+    <li>3</li>
+    <li data-correct>81</li>
+    <li>9</li>
+  </ol>
+  <div class="why"><p>Retries multiply across layers, they don't add: 3 × 3 × 3 × 3 = 81. That's why you retry at one layer only (usually the one closest to the failing call, with the best knowledge of idempotency) and use retry budgets. 12 is the tempting "add them up" answer.</p></div>
+</div>
+
+<div class="quiz" data-id="res-retry-2">
+  <p class="qq">Why does adding jitter to exponential backoff help, even though the average wait stays similar?</p>
+  <ol>
+    <li data-correct>Clients that failed together stop retrying together, so retries spread out instead of arriving in synchronised spikes</li>
+    <li>Random waits are shorter on average, so requests succeed sooner</li>
+    <li>Jitter makes the server prioritise retried requests</li>
+  </ol>
+  <div class="why"><p>Without jitter, thousands of clients that failed at the same instant all wait exactly 100 ms, 200 ms, 400 ms and hit the server in waves, each wave as big as the original spike. Randomising the wait desynchronises them, turning spikes into a smooth trickle the recovering server can absorb.</p></div>
+</div>
+
+<h3>Circuit breakers</h3>
+<p>A circuit breaker wraps calls to a dependency and tracks failures. It was popularised by Michael Nygard's <em>Release It!</em>.</p>
+<div class="tbl"><table><thead><tr><th>State</th><th>Behaviour</th></tr></thead><tbody>
+<tr><td><strong>Closed</strong></td><td>Calls pass through; failures are counted in a sliding window (by count or time).</td></tr>
+<tr><td><strong>Open</strong></td><td>The failure rate or slow-call rate crossed a threshold (for example 50% of the last 20 calls). Calls fail immediately without touching the dependency, for a cool-down (for example 30 s).</td></tr>
+<tr><td><strong>Half-open</strong></td><td>After the cool-down, a few trial calls go through. Success → closed; failure → open again.</td></tr>
+</tbody></table></div>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> Closed
+  Closed --> Open: failure rate over threshold
+  Open --> HalfOpen: wait duration elapsed
+  HalfOpen --> Closed: trial calls succeed
+  HalfOpen --> Open: trial call fails
+</pre>
+<p><strong>Benefits:</strong> fail fast (protects your threads and your users' time), give the dependency room to recover, and enable fallbacks.</p>
+<p><strong>Settings to think about:</strong> minimum calls before evaluating; failure-rate threshold; slow-call threshold (calls slower than X count as failures); wait duration in open; number of half-open trial calls; which exceptions count (don't count 4xx client errors).</p>
+<p><strong>Per what?</strong> One breaker per dependency, or per endpoint, or per host. A single global breaker for "the payments API" may open when only one region is failing. Service meshes implement a related idea, <strong>outlier detection</strong>: eject individual bad hosts from the load-balancing pool.</p>
+
+<div class="widget" data-widget="breaker" data-title="Circuit breaker state machine"><p>Break the dependency and watch the breaker trip open, fail fast during the cool-down, then probe in half-open. Heal the dependency during the cool-down to see it close again.</p></div>
+
+<div class="quiz" data-id="res-cb-1">
+  <p class="qq">One customer starts sending malformed requests; the recommendations dependency answers them with 400. Ten minutes later the recommendations breaker is open for <em>all</em> customers. What went wrong?</p>
+  <ol>
+    <li>The cool-down was too short</li>
+    <li data-correct>4xx client errors were counted as dependency failures</li>
+    <li>The half-open state allowed too many trial calls</li>
+    <li>The breaker should have been global instead of per-endpoint</li>
+  </ol>
+  <div class="why"><p>A 400 means the <em>request</em> was bad, not that the dependency is unhealthy. Counting it lets one client trip the breaker for everyone. Ignore 4xx in failure counts (Resilience4j <code>ignoreExceptions</code>) and handle abusive clients with per-tenant limits.</p></div>
+</div>
+
+<h3>Bulkheads</h3>
+<p><strong>The problem:</strong> your service calls payments, recommendations and inventory from one shared pool of 200 threads. Recommendations gets slow; all 200 threads end up waiting on it; payments and inventory can't run. One slow, non-critical dependency took down everything.</p>
+<p><strong>Bulkheads</strong> give each dependency or class of work its own limited resources:</p>
+<ul>
+  <li><strong>Thread-pool bulkhead:</strong> a separate pool per dependency (classic Hystrix style).</li>
+  <li><strong>Semaphore bulkhead:</strong> cap concurrent calls per dependency. Cheaper; good for async code.</li>
+  <li><strong>Connection pool</strong> per dependency or database.</li>
+  <li><strong>Separate worker pools per queue</strong> (Chapter 15).</li>
+  <li><strong>Infrastructure bulkheads:</strong> separate clusters, cells (Chapter 4), node pools or databases for critical versus non-critical work.</li>
+</ul>
+<p>When a bulkhead is full, <strong>reject immediately</strong> (or fall back) rather than queueing without limit.</p>
+
+<h3>Fallbacks</h3>
+<div class="tbl"><table><thead><tr><th>Fallback</th><th>Example</th></tr></thead><tbody>
+<tr><td>Cached or stale data</td><td>"Prices as of 2 minutes ago"</td></tr>
+<tr><td>Default values</td><td>Generic recommendations instead of personalised ones</td></tr>
+<tr><td>Degraded feature</td><td>Hide the reviews section</td></tr>
+<tr><td>Queue for later</td><td>"We'll email your invoice"</td></tr>
+<tr><td>Clear error</td><td>For critical operations where a guess would be wrong. Payments: never fake success.</td></tr>
+</tbody></table></div>
+<p>Chapter 38 covers fallbacks and graceful degradation in depth.</p>
+
+<div class="sort" data-id="res-fallback-sort" data-title="Which fallback?" data-bins="Stale cache|Default or hide|Queue for later|Fail clearly">
+  <p>The dependency for each feature is down. Pick the right fallback.</p>
+  <ul>
+    <li data-bin="Stale cache">Product price on the listing page<span class="note">A 2-minute-old price is fine to browse with, as long as it's re-validated at payment.</span></li>
+    <li data-bin="Default or hide">Personalised recommendations<span class="note">Optional feature: show generic best-sellers or hide the section.</span></li>
+    <li data-bin="Default or hide">Product reviews widget<span class="note">Hide it; the page still works.</span></li>
+    <li data-bin="Queue for later">Generating and emailing a PDF invoice<span class="note">Not time-critical: accept the request and process when the service is back.</span></li>
+    <li data-bin="Fail clearly">Charging the customer's card<span class="note">Never fake a payment success; show a clear error and let them retry.</span></li>
+    <li data-bin="Stale cache">Delivery ETA estimate on the order page<span class="note">Last known ETA with a "last updated" note beats an error.</span></li>
+  </ul>
+</div>
+
+<h3>Putting numbers together: a time budget</h3>
+<p>User request deadline: <strong>2,000 ms</strong>. Before revealing, try to fit auth, inventory, pricing and payment into it.</p>
+<details class="try"><summary>Try it yourself first, then reveal the worked answer</summary>
+<div class="tbl"><table><thead><tr><th>Step</th><th>Setting</th><th>Worst case</th></tr></thead><tbody>
+<tr><td>Auth check (cached)</td><td>20 ms budget</td><td>20 ms</td></tr>
+<tr><td>Inventory</td><td>Timeout 300 ms, 1 retry with backoff</td><td>~650 ms</td></tr>
+<tr><td>Pricing</td><td>Timeout 300 ms, 1 retry with backoff</td><td>~650 ms</td></tr>
+<tr><td>Inventory and pricing <strong>in parallel</strong></td><td></td><td>~650 ms</td></tr>
+<tr><td>Payment</td><td>Timeout 1,000 ms; no automatic retry (or retry with idempotency key only if time remains)</td><td>1,000 ms</td></tr>
+<tr><td><strong>Total</strong></td><td>20 + 650 + 1,000</td><td><strong>≈ 1,670 ms &lt; 2,000 ms</strong></td></tr>
+</tbody></table></div>
+<p>If the numbers don't fit, change the design (parallelise, cache, make something async). Don't just raise timeouts.</p>
+</details>
+
+<h3>Worked example: resilient checkout calls</h3>
+<p><em>Numbers are illustrative.</em> The same ideas in four languages and in a service mesh.</p>
+<details class="try"><summary>Show the code</summary>
+<p><strong>Java with Resilience4j.</strong> Count-based window of 20, evaluate after 10 calls, open at 50% failures or 50% slow calls (over 500 ms), 30 s open, 3 trial calls, 4xx ignored. Retry twice with randomised exponential backoff; a semaphore bulkhead of 40 that rejects immediately; a 300 ms time limiter; stale-price fallback.</p>
+<pre><code>CircuitBreakerConfig cbConfig = CircuitBreakerConfig.custom()
+    .slidingWindowType(CircuitBreakerConfig.SlidingWindowType.COUNT_BASED)
+    .slidingWindowSize(20)
+    .minimumNumberOfCalls(10)
+    .failureRateThreshold(50)
+    .slowCallDurationThreshold(Duration.ofMillis(500))
+    .slowCallRateThreshold(50)
+    .waitDurationInOpenState(Duration.ofSeconds(30))
+    .permittedNumberOfCallsInHalfOpenState(3)
+    .ignoreExceptions(ClientErrorException.class)   // 4xx don't count as dependency failures
+    .build();
+CircuitBreaker pricingCb = CircuitBreaker.of("pricing", cbConfig);
+
+RetryConfig retryConfig = RetryConfig.custom()
+    .maxAttempts(2)
+    .intervalFunction(IntervalFunction.ofExponentialRandomBackoff(Duration.ofMillis(50), 2.0, 0.5))
+    .retryExceptions(IOException.class, TimeoutException.class, ServiceUnavailableException.class)
+    .build();
+Retry pricingRetry = Retry.of("pricing", retryConfig);
+
+Bulkhead pricingBulkhead = Bulkhead.of("pricing",
+    BulkheadConfig.custom().maxConcurrentCalls(40).maxWaitDuration(Duration.ZERO).build());
+
+TimeLimiter timeLimiter = TimeLimiter.of(Duration.ofMillis(300));
+
+Supplier&lt;Price&gt; call = () -&gt; pricingClient.getPrice(sku);   // client also has a 300 ms socket timeout
+Supplier&lt;Price&gt; decorated = Decorators.ofSupplier(call)
+    .withBulkhead(pricingBulkhead)
+    .withCircuitBreaker(pricingCb)
+    .withRetry(pricingRetry)
+    .withFallback(List.of(CallNotPermittedException.class, BulkheadFullException.class, IOException.class),
+                  e -&gt; priceCache.getLastKnown(sku))   // stale price, re-validated at payment
+    .decorate();</code></pre>
+<div class="callout warn"><span class="lbl">Watch out</span><p>Decorator order matters. Here the retry wraps the circuit breaker, so the breaker records every attempt. Some teams prefer the reverse. Be deliberate, and test it.</p></div>
+<p><strong>Go with context deadlines and full-jitter backoff.</strong> Each attempt gets 300 ms; the loop stops the moment the caller's deadline is reached.</p>
+<pre><code>func callWithRetry(ctx context.Context, attempts int, base, max time.Duration,
+    fn func(ctx context.Context) error) error {
+    var err error
+    for i := 0; i &lt; attempts; i++ {
+        attemptCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+        err = fn(attemptCtx)
+        cancel()
+        if err == nil || !isRetryable(err) {
+            return err
+        }
+        backoff := time.Duration(rand.Int63n(int64(min(max, base&lt;&lt;i)))) // full jitter
+        select {
+        case &lt;-time.After(backoff):
+        case &lt;-ctx.Done(): // caller's deadline reached: stop retrying
+            return ctx.Err()
+        }
+    }
+    return err
+}
+
+// Overall request budget set once at the edge:
+ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+defer cancel()
+err := callWithRetry(ctx, 2, 50*time.Millisecond, 400*time.Millisecond, pricing.Get)</code></pre>
+<p><strong>Node.js with opossum and a <code>p-limit</code> semaphore bulkhead.</strong> Recommendations are optional, so the fallback degrades quietly.</p>
+<pre><code>import CircuitBreaker from "opossum";
+import pLimit from "p-limit";
+
+const recsLimit = pLimit(20);   // bulkhead: max 20 concurrent calls
+async function fetchRecs(userId: string) {
+  const res = await fetch(`http://recs.internal/users/${userId}`, { signal: AbortSignal.timeout(250) });
+  if (res.status &gt;= 500) throw new Error(`recs ${res.status}`);
+  return res.json();
+}
+
+const recsBreaker = new CircuitBreaker((id: string) =&gt; recsLimit(() =&gt; fetchRecs(id)), {
+  timeout: 300, errorThresholdPercentage: 50, resetTimeout: 30_000, volumeThreshold: 10,
+});
+recsBreaker.fallback(() =&gt; ({ items: [], degraded: true }));   // optional feature: degrade quietly
+
+app.get("/home", async (req, res) =&gt; {
+  const [orders, recs] = await Promise.all([ordersFor(req.user), recsBreaker.fire(req.user.id)]);
+  res.json({ orders, recommendations: recs });
+});</code></pre>
+<p><strong>Python with tenacity and explicit per-phase timeouts.</strong> Note that 5xx responses are turned into an exception so they become retryable.</p>
+<pre><code>import httpx
+from tenacity import retry, stop_after_attempt, wait_random_exponential, retry_if_exception_type
+
+client = httpx.Client(timeout=httpx.Timeout(connect=0.2, read=0.3, write=0.3, pool=0.1))
+
+@retry(stop=stop_after_attempt(2), wait=wait_random_exponential(multiplier=0.05, max=0.4),
+       retry=retry_if_exception_type((httpx.ConnectError, httpx.ReadTimeout, RetryableStatus)))
+def get_stock(sku: str) -&gt; dict:
+    r = client.get(f"http://inventory.internal/stock/{sku}")
+    if r.status_code in (502, 503, 504):
+        raise RetryableStatus(r.status_code)
+    r.raise_for_status()
+    return r.json()</code></pre>
+<p><strong>Service mesh (Istio)</strong>: timeouts, retries, connection limits and outlier detection configured outside the code.</p>
+<pre><code>apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata: { name: pricing }
+spec:
+  hosts: [pricing]
+  http:
+  - route: [{ destination: { host: pricing } }]
+    timeout: 1s
+    retries: { attempts: 2, perTryTimeout: 300ms, retryOn: "connect-failure,refused-stream,unavailable,503" }
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata: { name: pricing }
+spec:
+  host: pricing
+  trafficPolicy:
+    connectionPool: { http: { http2MaxRequests: 200, maxRequestsPerConnection: 100 } }   # bulkhead-like limits
+    outlierDetection: { consecutive5xxErrors: 5, interval: 10s, baseEjectionTime: 30s, maxEjectionPercent: 50 }</code></pre>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Language or layer</th><th>Features</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Resilience4j</td><td>Java, Kotlin</td><td>Circuit breaker, retry, bulkhead, rate limiter, time limiter</td><td>Successor to Netflix Hystrix (maintenance mode)</td></tr>
+<tr><td>Polly</td><td>.NET</td><td>Retry, circuit breaker, timeout, bulkhead, hedging (resilience pipelines)</td><td>Integrated with Microsoft.Extensions.Resilience</td></tr>
+<tr><td>opossum, cockatiel</td><td>Node.js</td><td>Circuit breakers; cockatiel adds retry, bulkhead, timeout</td><td></td></tr>
+<tr><td>tenacity, pybreaker, stamina</td><td>Python</td><td>Retries; circuit breakers</td><td></td></tr>
+<tr><td>sony/gobreaker, failsafe-go, hashicorp/go-retryablehttp</td><td>Go</td><td>Circuit breaker; retries</td><td>Use <code>context</code> for deadlines</td></tr>
+<tr><td>Envoy, Istio, Linkerd</td><td>Proxy / mesh</td><td>Timeouts, retries, retry budgets, outlier detection, connection limits</td><td>Language-agnostic; beware double retries with app code</td></tr>
+<tr><td>AWS SDKs, Google client libraries</td><td>Clients</td><td>Built-in retry modes (standard, adaptive), backoff</td><td>Know their defaults</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="res-retry-storm" data-title="The database is back, the API isn't">
+  <div class="step" data-step="start">
+    <p>03:12. The primary Postgres fails over; the new primary is healthy by 03:12:20. But at 03:25 the API is still returning 503s, and the DB shows connection attempts at 10x normal with CPU pinned on auth handshakes. Mobile clients, the gateway and the service all retry. What do you do first?</p>
+    <button data-go="scaledb">Scale the database up to absorb the load</button>
+    <button data-go="shed">Shed load at the edge and disable retries at the gateway</button>
+    <button data-go="restart">Restart every API pod to clear stuck connections</button>
+  </div>
+  <div class="step" data-step="scaledb" data-end="bad"><p>Resizing a database mid-incident takes minutes and may cause another failover. The load isn't real demand; it's retries multiplying across layers. You'd be paying to feed the storm.</p></div>
+  <div class="step" data-step="restart">
+    <p>Pods restart, all at once, and every one opens a full connection pool immediately while client retries keep pouring in. Connection attempts spike even higher. What now?</p>
+    <button data-go="shed">Shed load at the edge and disable gateway retries</button>
+    <button data-go="scaledb">Scale the database</button>
+  </div>
+  <div class="step" data-step="shed">
+    <p>Within 2 minutes connection attempts drop, the DB catches up, and error rates fall to normal by 03:31. Postmortem: what is the durable fix?</p>
+    <button data-go="good">Retry at one layer only; exponential backoff with full jitter; retry budgets; circuit breakers around the DB client</button>
+    <button data-go="moreretry">Increase retry attempts so requests eventually succeed during failovers</button>
+    <button data-go="longer">Make the DB failover faster</button>
+  </div>
+  <div class="step" data-step="good" data-end="good"><p>Right. The DB recovered in 20 s; the 15-minute outage was self-inflicted by synchronised retries at every layer. One retrying layer, full jitter, a budget (say 10% extra traffic), and a breaker that fails fast while the DB is down let the system recover as fast as its dependency does.</p></div>
+  <div class="step" data-step="moreretry" data-end="bad"><p>More attempts means more amplification. With 4 layers, going from 3 to 5 attempts each moves the worst case from 81 to 625 attempts per user action.</p></div>
+  <div class="step" data-step="longer" data-end="meh"><p>Nice to have, but the failover was already fast (20 s). The problem was what clients did afterwards. Without fixing retries, the next blip causes the same long outage.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Incident</th><th>What you see</th><th>Why</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>No timeout, full outage</td><td>Service stops responding; thread pool exhausted; reports-api is slow</td><td>HTTP client had no read timeout; every thread waited on reports</td><td>Restart; block calls to reports via feature flag</td><td>Explicit timeouts on every client (lint rule or wrapper library); bulkhead per dependency; circuit breaker</td></tr>
+<tr><td>Retry storm prolongs an outage</td><td>DB recovers in 20 s, API stays down 15 min; DB connection attempts 10x</td><td>Every layer retried immediately without jitter</td><td>Shed load at the edge; disable gateway retries</td><td>One retry layer; full jitter; retry budgets; circuit breakers</td></tr>
+<tr><td>Breaker never opens</td><td>Dependency down 10 min; p99 = timeout</td><td>Breaker counted only exceptions but the client returned error responses as normal objects; or minimum call volume too high for low traffic</td><td>Force the breaker open or toggle a feature flag</td><td>Count 5xx and timeouts as failures; slow-call thresholds; tune volume thresholds; fault-inject in staging</td></tr>
+<tr><td>Breaker opens on client errors</td><td>One customer's malformed requests open the breaker for everyone</td><td>400s counted as failures</td><td>Reset the breaker</td><td>Ignore 4xx in failure counts; per-tenant limits for abusive clients</td></tr>
+<tr><td>Downstream timeouts longer than the caller's</td><td>Users see errors at 5 s; backend finishes at 25 s; wasted work and duplicate retries</td><td>Gateway 5 s, service-to-service 30 s, no deadline propagation</td><td>Lower downstream timeouts</td><td>Deadline propagation; timeouts shrink deeper in the chain; cancel work when the caller gives up</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+  <li>Every network call needs a timeout chosen from data, and timeouts must shrink down the call chain.</li>
+  <li>Retries are a loaded gun: idempotent only, few attempts, backoff with jitter, budgets, one layer.</li>
+  <li>Circuit breakers and bulkheads protect you; fallbacks protect your users. Decide fallbacks with product people.</li>
+  <li>Classify dependencies as critical or optional. Optional ones must never take down critical paths.</li>
+  <li>Test resilience by injecting latency and errors (Chapter 69) to see whether your settings actually work.</li>
+  <li>Prefer configuring resilience centrally (shared client libraries or the mesh) for consistency, but avoid double layers.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Timeouts</div><div>Prevent resource exhaustion. Set from measured latency (a bit above p99) and fit inside the caller's deadline. Never trust library defaults.</div></div>
+  <div class="fc"><div>Deadline propagation</div><div>Pass the remaining budget downstream (gRPC deadlines, a header in HTTP) so services stop work the caller already gave up on.</div></div>
+  <div class="fc"><div>Safe retry rules</div><div>Retryable errors only, idempotent only, 2 to 3 attempts, exponential backoff with full jitter, a retry budget, one layer, never past the deadline.</div></div>
+  <div class="fc"><div>Circuit breaker states</div><div>Closed (count failures) → Open (fail fast for a cool-down) → Half-open (a few trial calls) → Closed or back to Open.</div></div>
+  <div class="fc"><div>Bulkhead</div><div>Separate pools or semaphores per dependency so one slow dependency can't take every thread. Reject when full, don't queue forever.</div></div>
+  <div class="fc"><div>Hedged request</div><div>For idempotent reads, send a second request to another replica if the first hasn't answered by p95; use the first reply. Cuts tail latency.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Why are timeouts essential? How do you choose a timeout value?</summary><div class="a">
+  <p>Without a timeout, a slow dependency holds threads, connections and memory indefinitely. By Little's Law, in-flight work = rate × latency, so a latency jump from 50 ms to 30 s means 600x more in-flight requests and your service exhausts its pools and fails too. Timeouts bound that.</p>
+  <p><strong>Choosing:</strong> separate connect (short, 100 ms to 1 s in a DC) and read timeouts, plus an overall timeout including retries. Set read timeouts from measured latency, a little above p99 or p99.9 under normal load (p99 120 ms → 300 to 500 ms). Then check they fit the caller's budget: sequential calls must sum under the deadline, including retries. Never rely on defaults (Python <code>requests</code> has none). Revisit them as latency profiles change.</p>
+</div></details>
+<details class="q"><summary>What is deadline propagation and why does it matter?</summary><div class="a">
+  <p>Instead of each hop having an independent timeout, the edge sets an absolute deadline and every call passes the <em>remaining</em> budget downstream. gRPC does this natively via the <code>grpc-timeout</code> header and context deadlines; over HTTP you pass something like <code>X-Request-Deadline</code>, and in code you use Go <code>context</code>, gRPC Java <code>Deadline</code> or .NET <code>CancellationToken</code>.</p>
+  <p>It matters because without it, downstream services keep working after the caller has given up: the user got an error at 5 s while the backend finished at 25 s. That's wasted capacity during exactly the overload that caused the slowness, and it often triggers duplicate retries. With propagation, timeouts naturally shrink deeper in the chain, work is cancelled, and retries stop when no time remains.</p>
+</div></details>
+<details class="q"><summary>When should you retry and when should you not? What is jitter and why does it help?</summary><div class="a">
+  <p><strong>Retry:</strong> transient failures (connection reset, brief leader election, 502/503/504, 429 with <code>Retry-After</code>, gRPC <code>UNAVAILABLE</code>) on idempotent operations, within the deadline, at most 2 to 3 attempts, at one layer, under a retry budget.</p>
+  <p><strong>Don't retry:</strong> permanent errors (400, 404, validation), non-idempotent operations without an idempotency key, when the dependency is overloaded (retries make it worse; a breaker should be open), or when the deadline is used up.</p>
+  <p><strong>Jitter</strong> randomises the backoff delay. Clients that failed together otherwise retry in lockstep waves at 100, 200, 400 ms, each wave hitting a recovering server as hard as the original spike. Full jitter, <code>random(0, min(cap, base × 2^attempt))</code>, spreads retries out; Brooker's 2015 AWS analysis showed it greatly reduces contention and total work.</p>
+</div></details>
+<details class="q"><summary>Explain how a circuit breaker works, including the half-open state.</summary><div class="a">
+  <p>It wraps calls to one dependency and keeps a sliding window of outcomes.</p>
+  <ul>
+    <li><strong>Closed:</strong> calls pass through; failures (5xx, timeouts, slow calls over a threshold, but not 4xx) are counted. Once a minimum number of calls has been seen, if the failure or slow-call rate exceeds the threshold (for example 50% of the last 20), it opens.</li>
+    <li><strong>Open:</strong> calls fail immediately with no network call, usually going to a fallback. This protects your threads and gives the dependency room to recover. Lasts a wait duration (for example 30 s).</li>
+    <li><strong>Half-open:</strong> after the wait, a small number of trial calls (say 3) are allowed through. If they succeed, the breaker closes; if any fails, it opens again for another wait.</li>
+  </ul>
+  <p>Scope it per dependency, endpoint or host; mesh outlier detection does the per-host version. Pitfalls: not counting error responses returned as values, volume thresholds too high for low-traffic services, and counting client errors.</p>
+</div></details>
+<details class="q"><summary>What is a bulkhead? Give an example of a failure it prevents.</summary><div class="a">
+  <p>A bulkhead isolates resources per dependency or class of work, like watertight compartments in a ship. <strong>Example:</strong> a service shares 200 threads across payments, recommendations and inventory. Recommendations slows down; all 200 threads block on it; checkout fails even though payments and inventory are healthy. With bulkheads (say recommendations limited to 20 concurrent calls via a semaphore or its own pool), the 21st recommendations call is rejected immediately and falls back to generic content, while payments and inventory keep their capacity.</p>
+  <p>Forms: thread pools per dependency, semaphores, separate connection pools, worker pools per queue, and at infrastructure level separate clusters, node pools or cells for critical work. When full, reject or fall back rather than queue without bound.</p>
+</div></details>
+<details class="q"><summary>What is a retry storm and how do you prevent it?</summary><div class="a">
+  <p>A retry storm is when retries, not real demand, overwhelm a dependency. A brief failure causes every client to retry; with multiple retrying layers the load multiplies (3 attempts at 4 layers = 81x); without jitter, retries arrive in synchronised waves; and the dependency can't recover. In one incident the DB failed over in 20 s but the API stayed down 15 minutes.</p>
+  <p><strong>Prevent it:</strong> retry at one layer only; small attempt limits; exponential backoff with full jitter; retry budgets (retries at most about 10% of traffic); circuit breakers so you stop calling a dead dependency; honour <code>Retry-After</code>; load shedding at the edge. <strong>In the moment:</strong> shed load at the edge and switch off retries at intermediate layers.</p>
+</div></details>
+<details class="q"><summary>Your service calls three dependencies within a 1-second budget. How do you set timeouts and retries?</summary><div class="a">
+  <p><strong>Clarify:</strong> are the calls independent (can they run in parallel)? Which are critical vs optional? Which are idempotent? What are their p99 latencies?</p>
+  <p><strong>Approach:</strong> reserve some budget for your own work (say 100 ms), leaving about 900 ms. Run independent calls in parallel. If A and B are independent with p99 around 100 ms, give each a 250 ms per-attempt timeout and one jittered retry (worst case about 550 ms), running together. If C depends on their results, it gets what's left (about 300 ms) and retries only if the deadline allows. Propagate the deadline so each call knows the real remaining time and stops retrying when it's gone.</p>
+  <p>Add a breaker and bulkhead per dependency, and fallbacks for the optional ones (stale cache, default). If the numbers still don't fit, change the design: cache, parallelise, or make a call async. Don't just raise timeouts past the budget.</p>
+</div></details>
+<details class="q"><summary>What are hedged requests and when would you use them?</summary><div class="a">
+  <p>A hedged request sends the same request to a second replica if the first hasn't responded within a threshold (typically the p95 latency), and uses whichever reply arrives first, cancelling the other. Described in Dean and Barroso's "The Tail at Scale" (2013).</p>
+  <p>Use it for <strong>latency-sensitive, idempotent reads</strong> against replicated data, especially with fan-out where one slow shard sets the whole request's latency. Because you hedge only after p95, extra load is about 5%, while the tail (p99, p99.9) drops sharply. Don't hedge non-idempotent writes, and don't hedge when the dependency is overloaded (it adds load); cap hedges with a budget. Polly supports hedging natively.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 30 · Locks, Leader Election, Raft, ZooKeeper and etcd</div>
+<section id="coordination" data-toc="Locks, leaders, Raft"><h2>Locks, leader election, Raft, ZooKeeper and etcd</h2>
+
+<p>Some jobs must be done by exactly one process at a time: only one node runs the nightly billing job, only one worker processes invoice #42, only one database node accepts writes. In a single program you'd use a mutex. Across machines that can crash, pause, or lose the network, you need <strong>distributed coordination</strong>: distributed locks, leases and leader election.</p>
+<p>These are built on <strong>consensus</strong> algorithms such as Raft and Paxos, which let a group of machines agree on a value even when some fail. You almost never implement consensus yourself; you use etcd, ZooKeeper or Consul. But you must understand their guarantees and limits, above all this one: <strong>a lock holder can lose its lock without knowing it</strong>. That's why fencing tokens exist.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A meeting with a talking stick. Only the person holding the stick may speak (a <strong>lock</strong>). If the holder falls asleep, the group can't wait forever, so the stick has a timer: tap it every 30 seconds or it's taken back (a <strong>lease</strong>). Choosing a chair needs a majority vote (<strong>consensus</strong>); if half the room is stuck in another building (a <strong>partition</strong>), the smaller group can't elect anyone, so there are never two chairs. And each chair gets a numbered badge, #7 then #8, so if old chair #7 wakes up and gives orders, staff check the number and ignore it (a <strong>fencing token</strong>).</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart LR
+  A[Worker A] -->|"acquire lease, token 34"| L
+  B[Worker B] -->|"watch key; after A's lease expires, token 35"| L
+  subgraph CS["etcd / ZooKeeper / Consul (3 or 5 nodes)"]
+    L[Raft leader] -->|replicate log| F1[Follower]
+    L -->|replicate log| F2[Follower]
+  end
+  A -->|"write with token 34"| S[("Storage: accept only if token &gt;= last seen")]
+  B -->|"write with token 35"| S
+</pre>
+
+<h3>Why distributed locking is hard</h3>
+<p>On one machine, if a process holding a mutex dies, the OS releases it. Across machines:</p>
+<ul>
+  <li>A holder can <strong>crash</strong>, so the lock must expire. That makes it a <strong>lease</strong>, not a forever lock.</li>
+  <li>A holder can <strong>pause</strong> (GC, VM migration, CPU starvation, swapping) for longer than the lease. The lease expires, someone else gets the lock, then the paused process wakes up still believing it holds it.</li>
+  <li><strong>Networks delay messages</strong>; a release or renewal may arrive late.</li>
+  <li><strong>Clocks drift</strong> (Chapter 31), so time-based expiry is approximate.</li>
+</ul>
+<div class="callout key"><span class="lbl">Key idea</span><p>A leased lock guarantees at most one holder <em>as seen by the lock service</em>, not at most one process <em>acting</em> at any instant. If correctness depends on mutual exclusion, the protected resource itself must check a fencing token.</p></div>
+
+<h3>Two reasons to lock</h3>
+<p>Martin Kleppmann's 2016 article "How to do distributed locking" separates two cases:</p>
+<div class="grid2">
+<div><h4>Efficiency locks</h4><p>Prevent duplicate work (two workers generating the same report). If the lock occasionally fails, work happens twice: a cost, not a disaster. A simple Redis lock is fine.</p></div>
+<div><h4>Correctness locks</h4><p>Prevent corruption (two writers updating the same account inconsistently). Occasional failure is unacceptable. Use a consensus-backed lock <em>plus</em> fencing tokens, or redesign to avoid the lock (transactions, conditional writes, single-writer partitioning).</p></div>
+</div>
+
+<div class="sort" data-id="lock-kind-sort" data-title="Efficiency or correctness?" data-bins="Efficiency lock|Correctness lock">
+  <p>For each use, what kind of lock is it?</p>
+  <ul>
+    <li data-bin="Efficiency lock">Only one instance warms the product cache after a deploy<span class="note">If two warm it, you waste some CPU. Nothing breaks.</span></li>
+    <li data-bin="Correctness lock">Only one writer updates a customer's wallet balance<span class="note">Two writers can lose an update or double-spend: corruption.</span></li>
+    <li data-bin="Efficiency lock">Only one worker regenerates the daily sales report<span class="note">Duplicate generation costs compute but produces the same report.</span></li>
+    <li data-bin="Correctness lock">Only one node generates and sends monthly invoices<span class="note">Duplicates bill customers twice; needs fencing plus unique constraints.</span></li>
+    <li data-bin="Efficiency lock">Only one crawler fetches a given URL this hour<span class="note">A duplicate fetch is wasted bandwidth, not wrong data.</span></li>
+    <li data-bin="Correctness lock">Only one process writes to a shared file in object storage<span class="note">Interleaved writes corrupt the file; use conditional writes or fencing.</span></li>
+  </ul>
+</div>
+
+<h3>Fencing tokens</h3>
+<p>Every time the lock is granted, the lock service hands out a <strong>monotonically increasing number</strong>. The holder sends it with every write to the protected resource. The resource remembers the highest token it has seen and <strong>rejects writes with a lower token</strong>.</p>
+<p><strong>Example:</strong> A gets token 33 and pauses. Its lease expires. B gets token 34 and writes. A wakes and writes with 33 → rejected.</p>
+<ul>
+  <li><strong>Sources of tokens:</strong> etcd revisions (a key's <code>mod_revision</code> or create revision), ZooKeeper's <code>zxid</code> or sequential node numbers, or a database sequence.</li>
+  <li><strong>The resource must support the check:</strong> <code>UPDATE ... WHERE last_token &lt; :token</code>, or conditional writes in object storage or DynamoDB.</li>
+</ul>
+
+<div class="quiz" data-id="coord-fence-1">
+  <p class="qq">Worker A holds a lock with a 10 s lease and checks "lease still valid?" right before each write. Why does it <em>still</em> need fencing tokens?</p>
+  <ol>
+    <li>Because checking the lease is too slow to do before every write</li>
+    <li data-correct>A pause (GC, VM stall) can happen between the check and the write, so the lease may expire after the check passed</li>
+    <li>Because lock services sometimes grant the same token twice</li>
+  </ol>
+  <div class="why"><p>"Check then act" has a gap. A 25 s GC pause right after a successful check means A writes long after its lease expired and B took over. Only the resource, checking the token at the moment of the write, can reject the stale writer. Tokens are strictly increasing by design, so duplicates aren't the issue.</p></div>
+</div>
+
+<h3>Leases</h3>
+<p>A lease is a lock with a time limit that the holder must renew (heartbeat) before it expires.</p>
+<div class="tbl"><table><thead><tr><th>Lease length</th><th>Upside</th><th>Downside</th></tr></thead><tbody>
+<tr><td>Short</td><td>Faster failover when the holder dies</td><td>More renewals; more false expirations during pauses</td></tr>
+<tr><td>Long</td><td>Fewer false expirations</td><td>Slower failover</td></tr>
+</tbody></table></div>
+<p>Holders should stop protected work if they can't renew in time, and check remaining lease time before each critical action. But a pause can happen right after the check, so fencing still matters.</p>
+
+<h3>Leader election</h3>
+<p>Leader election is a lock on "being the leader". The leader does work that must be singular: running schedulers, assigning partitions, accepting writes. Followers watch and take over if the leader's lease expires.</p>
+<div class="tbl"><table><thead><tr><th>Approach</th><th>How</th></tr></thead><tbody>
+<tr><td>Coordination service</td><td>etcd's election API (<code>concurrency.Election</code> in Go); ZooKeeper ephemeral sequential nodes (lowest number leads; each node watches the one just before it, avoiding a herd effect); Consul sessions with KV locks.</td></tr>
+<tr><td>Kubernetes Lease</td><td><code>coordination.k8s.io/v1</code> Lease objects used by controllers (client-go <code>leaderelection</code>, controller-runtime). Backed by the API server and etcd.</td></tr>
+<tr><td>Database-based</td><td>A row with <code>leader_id</code> and <code>expires_at</code> updated with conditional writes, or PostgreSQL advisory locks (session-scoped, released if the connection drops). Simple and fine for many app-level singletons, with the same pause caveats.</td></tr>
+<tr><td>Built in</td><td>Many systems elect leaders internally with Raft: Kafka KRaft, CockroachDB, MongoDB's election protocol, Consul, etcd itself.</td></tr>
+</tbody></table></div>
+
+<h3>Consensus: what it solves</h3>
+<p>Consensus means several nodes agree on a single value, or a sequence of values (a replicated log), such that:</p>
+<ul>
+  <li><strong>Agreement:</strong> all correct nodes decide the same value.</li>
+  <li><strong>Validity:</strong> the value was proposed by someone.</li>
+  <li><strong>Termination:</strong> a decision is eventually made, as long as a majority can communicate.</li>
+</ul>
+<p>The <strong>FLP impossibility result</strong> (Fischer, Lynch, Paterson, 1985) shows no deterministic algorithm can guarantee consensus in a fully asynchronous system if even one process may crash. Practical algorithms (Paxos, Raft) are <strong>always safe</strong>, and <strong>live</strong> when the network behaves reasonably, using timeouts.</p>
+<p><strong>Majority quorums:</strong> with 2f + 1 nodes, the system tolerates f failures. 3 nodes tolerate 1; 5 tolerate 2. Even numbers don't help: 4 nodes still tolerate only 1 (a majority of 4 is 3). Use odd numbers. More nodes means more fault tolerance but slower writes (more acknowledgements).</p>
+
+<div class="widget" data-widget="quorum" data-title="Majority quorums"><p>Set N to 3, 4 and 5 with W and R as a majority. Notice that 4 nodes need 3 acks and tolerate only 1 failure, the same as 3 nodes. Raft writes are W = majority.</p></div>
+
+<div class="quiz" data-id="coord-odd-1">
+  <p class="qq">Your team proposes going from a 3-node to a 4-node etcd cluster "for more fault tolerance". What happens?</p>
+  <ol>
+    <li>It now tolerates 2 failures instead of 1</li>
+    <li data-correct>It still tolerates only 1 failure, and writes need 3 acks instead of 2, so it's slower with no gain</li>
+    <li>It can now survive a 2–2 network partition with both sides writing</li>
+  </ol>
+  <div class="why"><p>A majority of 4 is 3, so losing 2 nodes loses quorum, exactly like 3 nodes losing 2. You pay for an extra node and an extra ack per write. In a 2–2 split, <em>neither</em> side has a majority, so nothing can be written. Go to 5 nodes to tolerate 2 failures.</p></div>
+</div>
+
+<h3>Raft in plain words</h3>
+<p>Raft (Ongaro and Ousterhout, 2014, "In Search of an Understandable Consensus Algorithm") was designed to be easier to understand than Paxos. It runs inside etcd, Consul, CockroachDB, TiKV, Kafka KRaft, RabbitMQ quorum queues and many more.</p>
+<ol>
+  <li><strong>Roles:</strong> each node is a leader, follower or candidate.</li>
+  <li><strong>Terms:</strong> time is split into numbered terms, each with at most one leader.</li>
+  <li><strong>Election:</strong> followers expect heartbeats from the leader. A follower that hears nothing for a <strong>randomised election timeout</strong> (150 to 300 ms in the paper's examples) becomes a candidate, increments the term, votes for itself and asks for votes. A node votes for at most one candidate per term, and only for a candidate whose log is at least as up to date as its own. A majority of votes makes a leader. Randomised timeouts make split votes rare.</li>
+  <li><strong>Log replication:</strong> clients send commands to the leader, which appends them to its log and sends them to followers. Once a <strong>majority</strong> has stored an entry it is <strong>committed</strong>; the leader applies it to its state machine and replies. Followers apply committed entries in order.</li>
+  <li><strong>Safety:</strong> the voting rule guarantees a new leader has every committed entry. Followers' conflicting uncommitted entries are overwritten by the leader's log.</li>
+  <li><strong>Partitions:</strong> a leader cut off from the majority can't commit anything. The majority side elects a new leader with a higher term. When the partition heals, the old leader sees the higher term and steps down.</li>
+</ol>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Client
+  participant L as Leader (term 5)
+  participant F1 as Follower 1
+  participant F2 as Follower 2
+  C->>L: SET x=3
+  L->>L: append entry
+  L->>F1: AppendEntries
+  L->>F2: AppendEntries
+  F1-->>L: ok
+  Note over L,F1: majority (L + F1) has it, committed
+  L->>L: apply x=3
+  L-->>C: success
+  F2-->>L: ok (late)
+</pre>
+<p><strong>Paxos</strong> (Leslie Lamport) is the older family (Multi-Paxos for logs), used in Google's Chubby and Spanner. Raft and Multi-Paxos are similar in power; Raft is more prescriptive. <strong>ZAB</strong> (ZooKeeper Atomic Broadcast) is ZooKeeper's own protocol.</p>
+
+<div class="order" data-id="raft-order" data-title="A Raft leader change and a write">
+  <p>The leader crashes. Put the events in order, ending with a committed write.</p>
+  <ol>
+    <li>A follower's randomised election timeout fires with no heartbeat received</li>
+    <li>It becomes a candidate, increments the term and votes for itself</li>
+    <li>It requests votes; peers with a log no more up to date grant them</li>
+    <li>With a majority of votes it becomes leader and starts sending heartbeats</li>
+    <li>A client command arrives; the leader appends it and sends AppendEntries</li>
+    <li>A majority has stored the entry, so it is committed, applied and acknowledged</li>
+  </ol>
+  <div class="why"><p>Election always comes first: missing heartbeats trigger a timeout, the candidate bumps the term and self-votes, and peers only vote for candidates whose log is at least as current, which is what guarantees the new leader has all committed entries. Only a leader accepts writes, and an entry is committed once a majority stores it, not when every follower has it.</p></div>
+</div>
+
+<div class="quiz" data-id="coord-raft-1">
+  <p class="qq">A 5-node Raft cluster partitions into {old leader, 1 follower} and {3 followers}. What happens to a write sent to the old leader?</p>
+  <ol>
+    <li>It commits, because the old leader is still leader for its term</li>
+    <li data-correct>It can't commit (only 2 of 5 acks); the majority side elects a new leader with a higher term, and the old leader steps down when the partition heals</li>
+    <li>Both sides commit writes and Raft merges them after healing</li>
+  </ol>
+  <div class="why"><p>Committing needs a majority (3 of 5). The minority side can append but never commit, so clients time out. The 3-node side elects a leader in a higher term and keeps serving. On healing, the old leader sees the higher term, steps down, and its uncommitted entries are overwritten. Raft never has two sides committing, which is the whole point.</p></div>
+</div>
+
+<h3>The coordination services</h3>
+<div class="tbl"><table><thead><tr><th>Service</th><th>What it gives you</th><th>Watch out for</th></tr></thead><tbody>
+<tr><td><strong>etcd</strong> (Raft)</td><td>Key-value store behind Kubernetes. Linearizable reads and writes, leases (keys deleted when the lease expires), watches, transactions (compare-and-swap), monotonic revisions (great for fencing), election and lock helpers.</td><td>Metadata only: request size limit around 1.5 MB, default DB quota 2 GB, configurable to about 8 GB recommended. fsync on every commit, so it needs fast SSDs; monitor <code>wal_fsync_duration</code>.</td></tr>
+<tr><td><strong>ZooKeeper</strong> (ZAB)</td><td>Hierarchical znodes; ephemeral nodes (deleted when the session ends); sequential nodes; one-time watches. Recipes via Apache Curator: locks, leader election, barriers, counters.</td><td>Older JVM ops model; subtle session semantics. Long history in Hadoop, HBase, older Kafka (now KRaft), Solr, ClickHouse (ClickHouse Keeper is a compatible replacement).</td></tr>
+<tr><td><strong>Consul</strong> (Raft)</td><td>Service discovery, health checks and KV; sessions for locks; multi-datacenter.</td><td>More than you need just for locks; good when you also want discovery and a mesh.</td></tr>
+</tbody></table></div>
+<p><strong>Others:</strong> Google Chubby (internal; the classic 2006 lock-service paper), Kubernetes Leases, database advisory locks, Redis (not consensus-based by default; see the Redlock debate in Chapter 10), and DynamoDB conditional writes (lock tables with lease expiry; AWS ships a DynamoDB Lock Client).</p>
+
+<h3>Avoiding locks altogether</h3>
+<p>Often the best distributed lock is no lock:</p>
+<ul>
+  <li><strong>Partition the work</strong> so each key has one owner (Kafka partitions, consistent hashing in Chapter 31). One consumer per partition gives natural mutual exclusion per key.</li>
+  <li><strong>Use the database's concurrency control:</strong> transactions, <code>SELECT ... FOR UPDATE SKIP LOCKED</code> to claim jobs, conditional updates, unique constraints.</li>
+  <li><strong>Make operations idempotent</strong> so duplicates are harmless and an efficiency lock is enough.</li>
+  <li><strong>Single-writer principle:</strong> route all writes for an entity to one process (actor model: Akka, Orleans, Durable Objects).</li>
+</ul>
+
+<h3>Worked example: a singleton scheduler with leader election</h3>
+<p><em>Illustrative.</em> A "billing-run" service runs 3 replicas for availability, but only one may generate monthly invoices. If the leader dies, another takes over within about 15 s. Invoices must <strong>never</strong> be generated twice. Design it before revealing.</p>
+<details class="try"><summary>Try it yourself first, then reveal the worked answer</summary>
+<p><strong>Design:</strong></p>
+<ol>
+  <li>Leader election via etcd (or a Kubernetes Lease) with a 10 s lease.</li>
+  <li>The leader takes a fencing token: the etcd revision of its election key.</li>
+  <li>Invoice writes go to PostgreSQL with a check against the highest token seen for the run, plus a unique constraint on <code>(tenant_id, billing_period)</code> as the final idempotency safety net.</li>
+</ol>
+<p><strong>Go with etcd election.</strong> <code>Campaign</code> blocks until we lead; <code>sess.Done()</code> fires when the lease is lost, and we stop work immediately.</p>
+<pre><code>cli, _ := clientv3.New(clientv3.Config{Endpoints: []string{"etcd-1:2379", "etcd-2:2379", "etcd-3:2379"}})
+sess, _ := concurrency.NewSession(cli, concurrency.WithTTL(10)) // 10 s lease, auto-renewed
+defer sess.Close()
+
+elec := concurrency.NewElection(sess, "/billing-run/leader")
+if err := elec.Campaign(ctx, hostname); err != nil { log.Fatal(err) } // blocks until leader
+
+resp, _ := elec.Leader(ctx)
+fencingToken := resp.Kvs[0].CreateRevision // monotonic across leaders
+
+go func() {
+    &lt;-sess.Done() // lease lost (long pause or network issue)
+    log.Println("lost leadership; stopping work")
+    cancelWork()
+}()
+
+runBillingWith(ctxWork, fencingToken)</code></pre>
+<p><strong>Fencing check in the database.</strong> The claim only succeeds if no newer leader has claimed the run; every invoice write checks the token is still current.</p>
+<pre><code>CREATE TABLE billing_runs (
+  period        text PRIMARY KEY,
+  fencing_token bigint NOT NULL,
+  status        text NOT NULL
+);
+
+-- Leader claims the run; succeeds only if no newer leader has claimed it
+INSERT INTO billing_runs(period, fencing_token, status) VALUES ('2026-11', :token, 'RUNNING')
+ON CONFLICT (period) DO UPDATE SET fencing_token = EXCLUDED.fencing_token, status = 'RUNNING'
+WHERE billing_runs.fencing_token &lt; EXCLUDED.fencing_token AND billing_runs.status &lt;&gt; 'DONE';
+
+-- Every invoice write checks the token is still current
+INSERT INTO invoices(tenant_id, period, amount)
+SELECT :tenant, :period, :amount
+WHERE EXISTS (SELECT 1 FROM billing_runs WHERE period = :period AND fencing_token = :token)
+ON CONFLICT (tenant_id, period) DO NOTHING;   -- idempotent safety net</code></pre>
+<p><strong>Kubernetes Lease election</strong> (client-go, Fabric8, Spring Cloud Kubernetes): frameworks expose "on granted" and "on revoked" callbacks. Do work only between them, and stop immediately on revoke.</p>
+<p><strong>Python efficiency lock with Redis</strong>, acceptable for avoiding duplicate cache warming. The release script deletes the key only if it still holds <em>our</em> token.</p>
+<pre><code>import uuid
+RELEASE = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
+
+def with_efficiency_lock(r, name, ttl_ms, fn):
+    token = str(uuid.uuid4())
+    if not r.set(f"lock:{name}", token, nx=True, px=ttl_ms):
+        return False                                 # someone else is doing it
+    try:
+        fn()
+        return True
+    finally:
+        r.eval(RELEASE, 1, f"lock:{name}", token)   # release only our own lock</code></pre>
+<p><strong>PostgreSQL advisory lock</strong> for a simple app-level singleton. It is session-scoped, so you must hold the same connection.</p>
+<pre><code>const client = await pool.connect();   // session-scoped: hold this connection
+const { rows } = await client.query("SELECT pg_try_advisory_lock(hashtext('nightly-export')) AS ok");
+if (rows[0].ok) {
+  try { await runNightlyExport(); }
+  finally { await client.query("SELECT pg_advisory_unlock(hashtext('nightly-export'))"); client.release(); }
+} else {
+  client.release();                    // another instance holds it
+}</code></pre>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Consensus</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>etcd</td><td>Raft</td><td>Simple KV, leases, watches, revisions; Kubernetes-native</td><td>Small data only; disk-latency sensitive</td><td>Coordination, config, leader election (especially near Kubernetes)</td></tr>
+<tr><td>ZooKeeper + Curator</td><td>ZAB</td><td>Mature recipes; ephemeral and sequential nodes</td><td>Older ops model; JVM; subtle session semantics</td><td>Existing Hadoop or JVM ecosystems</td></tr>
+<tr><td>Consul</td><td>Raft</td><td>Service discovery + KV + health + multi-DC</td><td>More than you need for locks alone</td><td>You also need service discovery</td></tr>
+<tr><td>Kubernetes Lease</td><td>(etcd)</td><td>Built in; libraries handle it</td><td>Tied to API server health and latency</td><td>Controllers and K8s-native singletons</td></tr>
+<tr><td>PostgreSQL advisory locks / row leases</td><td>DB transactions</td><td>No new system</td><td>Tied to DB availability; PgBouncer transaction mode breaks session locks</td><td>App-level singletons with an existing DB</td></tr>
+<tr><td>DynamoDB lock client / conditional writes</td><td>DynamoDB</td><td>Managed; works serverless</td><td>Lease and clock caveats</td><td>AWS serverless coordination</td></tr>
+<tr><td>Redis <code>SET NX PX</code> / Redlock</td><td>None (single node) / debated</td><td>Very simple, fast</td><td>Not safe for correctness without fencing</td><td>Efficiency locks only</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="coord-two-leaders" data-title="Duplicate invoices after a GC pause">
+  <div class="step" data-step="start">
+    <p>Monday morning, support has 140 tickets: tenants received two November invoices. Logs show billing-run pod <code>b-0</code> logged "leader, token 812" at 02:00, then nothing until 02:00:31, when it resumed writing. Meanwhile <code>b-2</code> logged "leader, token 813" at 02:00:12. GC logs on <code>b-0</code> show a 25 s stop-the-world pause. The lease is 10 s. What first?</p>
+    <button data-go="lease">Raise the lease to 60 s so pauses don't cause expiry</button>
+    <button data-go="cleanup">Stop the run, void and refund the duplicate invoices, notify affected tenants</button>
+    <button data-go="gc">Tune the JVM GC so pauses never exceed 10 s</button>
+  </div>
+  <div class="step" data-step="lease">
+    <p>That reduces the chance but doesn't fix customers who were double-billed, and a 60 s lease means a minute of no leader when a pod really dies. You still need to deal with the 140 tenants. What now?</p>
+    <button data-go="cleanup">Void and refund the duplicates first</button>
+  </div>
+  <div class="step" data-step="gc">
+    <p>Good hygiene, but customers are still holding two invoices, and no GC tuning guarantees a pause bound (VM migrations and swapping pause processes too). Deal with the damage first?</p>
+    <button data-go="cleanup">Yes, void and refund the duplicates</button>
+  </div>
+  <div class="step" data-step="cleanup">
+    <p>Duplicates are voided by 11:00 (the Chapter 82 playbook). Now the permanent fix. Which design guarantees this can't recur?</p>
+    <button data-go="fence">Fencing tokens checked by the database on every write, a unique constraint on (tenant_id, period), stop work on lease loss, and tune GC</button>
+    <button data-go="redis">Switch the leader election to a Redlock across 5 Redis nodes</button>
+    <button data-go="check">Have the leader check its lease before each invoice write</button>
+  </div>
+  <div class="step" data-step="fence" data-end="good"><p>Correct. You accept that a paused holder will wake up believing it leads, and make the <em>resource</em> reject it: writes carrying token 812 fail once 813 has claimed the run. The unique constraint makes even a fencing bug harmless, and stopping work on <code>sess.Done()</code> narrows the window further.</p></div>
+  <div class="step" data-step="redis" data-end="bad"><p>Redlock has the same fundamental problem: after a pause, the old holder doesn't know its lock expired. Without fencing at the resource, any lock service, consensus-backed or not, allows this.</p></div>
+  <div class="step" data-step="check" data-end="meh"><p>Narrows the window but doesn't close it: a pause can hit right after the check passes. Only a check at the resource, at write time, is safe.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Incident</th><th>What you see</th><th>Why</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Two leaders after a GC pause</td><td>Duplicate monthly invoices</td><td>25 s GC pause; 10 s lease expired; new leader started; old one woke and kept writing</td><td>Remove duplicates (Chapter 82); refund or void</td><td>Fencing tokens checked by the DB; unique constraints; stop work on lease loss; tune GC</td></tr>
+<tr><td>etcd slow, Kubernetes unstable</td><td>API server slow; controllers lose leases; pods restart; etcd logs "apply request took too long"</td><td>etcd on shared network disks with high fsync latency; DB grown large with many events</td><td>Defragment etcd; reduce noisy controllers; move to faster disks</td><td>Dedicated SSDs; monitor fsync and backend commit durations; compaction and quota settings; managed control planes</td></tr>
+<tr><td>Lost quorum</td><td>Coordination cluster rejects writes; elections stop; dependents can't elect leaders</td><td>2 of 3 nodes in the same zone, which failed</td><td>Restore nodes; last resort, the documented DR procedure (restore etcd from snapshot, force a new cluster), which is risky</td><td>Spread across 3 zones; 5 nodes for critical clusters; regular snapshots; tested restore runbook</td></tr>
+<tr><td>Lock never released</td><td>Nightly job hasn't run for 3 days; lock key with no TTL</td><td>Lock without expiry; holder crashed</td><td>Delete the stale lock after confirming no holder is running</td><td>Always leases or TTLs; monitor lock age; alert when singleton jobs miss their schedule</td></tr>
+<tr><td>Advisory locks broken by a pooler</td><td>Two instances both "hold" the same PostgreSQL advisory lock</td><td>PgBouncer in transaction mode reassigns server connections between transactions; session locks don't follow the client</td><td>Stop one instance</td><td>Direct (session-mode) connection, <code>pg_try_advisory_xact_lock</code> inside a transaction, or a lease table</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+  <li>First ask: can we avoid the lock? Partitioning, idempotency and database constraints are simpler and safer.</li>
+  <li>Classify locks as efficiency or correctness. Correctness locks need consensus plus fencing at the resource.</li>
+  <li>Leases expire and processes pause. Design for a holder that thinks it still holds the lock.</li>
+  <li>Use proven coordination services. Never implement consensus yourself for production.</li>
+  <li>Run coordination clusters with odd sizes across failure domains, on fast disks, with monitoring and backups. They are tier-0 infrastructure.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Distributed lock = lease</div><div>It must expire because holders crash. A paused holder can keep acting after its lease expired and someone else took over.</div></div>
+  <div class="fc"><div>Fencing token</div><div>A monotonic number issued with each grant and sent with every write. The resource rejects any token lower than the highest it has seen.</div></div>
+  <div class="fc"><div>Efficiency vs correctness lock</div><div>Efficiency: duplicates only waste work, a Redis lock is fine. Correctness: duplicates corrupt data, so consensus plus fencing, or no lock at all.</div></div>
+  <div class="fc"><div>Raft election</div><div>Randomised timeout → candidate bumps term, votes for itself → peers vote once per term for an up-to-date log → majority wins.</div></div>
+  <div class="fc"><div>Raft commit</div><div>Leader appends, replicates via AppendEntries; an entry is committed once a majority stores it, then applied and acknowledged.</div></div>
+  <div class="fc"><div>Why odd cluster sizes</div><div>2f+1 nodes tolerate f failures. 4 nodes tolerate 1, like 3, but need more acks. Use 3 or 5, across zones.</div></div>
+  <div class="fc"><div>Avoiding locks</div><div>Partition so each key has one owner, use DB transactions and SKIP LOCKED, make operations idempotent, single-writer actors.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Why is a distributed lock harder than a local mutex?</summary><div class="a">
+  <p>A local mutex lives in one OS that sees everything: if the holder dies, the kernel releases it, and there's no network between them. Across machines:</p>
+  <ul>
+    <li>Holders crash without releasing, so locks must expire: they become leases.</li>
+    <li>Holders pause (GC, VM migration, swapping) longer than the lease, then wake believing they still hold it.</li>
+    <li>Messages (renewals, releases) are delayed or lost.</li>
+    <li>Clocks drift, so expiry times are approximate.</li>
+    <li>The lock service itself must be fault tolerant, which needs consensus.</li>
+  </ul>
+  <p>The result: a lease guarantees one holder <em>as the lock service sees it</em>, not one actor at any instant. For correctness, the resource must enforce it with fencing tokens.</p>
+</div></details>
+<details class="q"><summary>What is a fencing token and how does it prevent corruption?</summary><div class="a">
+  <p>A strictly increasing number the lock service issues with every grant (etcd revision, ZooKeeper zxid or sequential node number, a DB sequence). The holder attaches it to every write. The protected resource stores the highest token seen and rejects writes with a lower one.</p>
+  <p>Example: A gets 33 and pauses; its lease expires; B gets 34 and writes; A wakes and writes with 33, which is rejected because 34 has been seen. It works because the check happens at the resource, at the moment of the write, closing the gap that any client-side "am I still the holder?" check leaves. The resource must support it: <code>UPDATE ... WHERE last_token &lt; :token</code>, or conditional writes in DynamoDB or object storage.</p>
+</div></details>
+<details class="q"><summary>Explain the difference between an efficiency lock and a correctness lock.</summary><div class="a">
+  <p>From Kleppmann's 2016 analysis. An <strong>efficiency lock</strong> prevents duplicate work, like two workers building the same report or warming the same cache. If it fails occasionally, you waste some compute. A simple Redis <code>SET NX PX</code> with a token-checked release is fine.</p>
+  <p>A <strong>correctness lock</strong> prevents corruption, like two writers updating an account or two leaders sending invoices. Occasional failure is unacceptable, so you need a consensus-backed lock (etcd, ZooKeeper) <em>and</em> fencing tokens checked by the resource, plus idempotency constraints as a safety net. Better still, redesign so you don't need a lock: transactions, conditional writes, or single-writer partitioning.</p>
+</div></details>
+<details class="q"><summary>Describe how Raft elects a leader and commits a log entry.</summary><div class="a">
+  <p><strong>Election:</strong> nodes are followers, candidates or leaders, and time is divided into terms. The leader sends heartbeats. A follower that hears nothing within a randomised election timeout (e.g. 150 to 300 ms) becomes a candidate, increments the term, votes for itself and sends RequestVote. Each node grants at most one vote per term, and only to a candidate whose log is at least as up to date as its own. With a majority, the candidate becomes leader for that term. Randomised timeouts make split votes rare; if one happens, a new term starts.</p>
+  <p><strong>Commit:</strong> the client sends a command to the leader, which appends it to its log and sends AppendEntries to followers. Once a majority (including the leader) has stored it, it's committed; the leader applies it to its state machine and replies. Followers learn the commit index and apply in order. The voting rule ensures any future leader has all committed entries; conflicting uncommitted entries on followers are overwritten. A leader isolated in a minority can't commit and steps down when it sees a higher term.</p>
+</div></details>
+<details class="q"><summary>Why do consensus clusters use an odd number of nodes?</summary><div class="a">
+  <p>Decisions need a majority. With 2f+1 nodes you tolerate f failures: 3 tolerate 1, 5 tolerate 2. Adding a node to make it even doesn't raise tolerance: 4 nodes need 3 for a majority, so they still tolerate only 1, while every write waits for one more ack and there's one more machine to run. Even sizes also allow symmetric splits (2–2) where neither side has a majority. So use 3 for most clusters and 5 for critical ones, spread across failure domains: 2 of 3 nodes in one zone means a zone failure loses quorum.</p>
+</div></details>
+<details class="q"><summary>How would you ensure a scheduled job runs on only one of several replicas?</summary><div class="a">
+  <p><strong>Clarify:</strong> what happens if it runs twice? Is that wasteful or harmful?</p>
+  <ul>
+    <li><strong>Cheapest:</strong> don't run the scheduler in every replica; use a Kubernetes CronJob with <code>concurrencyPolicy: Forbid</code> or an external scheduler. That still needs idempotency, since retries can rerun it.</li>
+    <li><strong>Leader election:</strong> etcd election, a Kubernetes Lease (client-go <code>leaderelection</code>), ZooKeeper via Curator, or a DB lease row / advisory lock if you already have Postgres. Only the leader schedules; stop immediately when leadership is revoked.</li>
+    <li><strong>If duplicates are harmful</strong> (invoices): take a fencing token from the election, have every write check it in the DB, and add unique constraints such as <code>(tenant_id, period)</code> so a duplicate is a no-op.</li>
+    <li><strong>Operate it:</strong> leases with TTLs (never locks without expiry), monitor lock age, alert when the job misses its schedule. With PgBouncer in transaction mode, use transaction-level advisory locks or a lease table.</li>
+  </ul>
+</div></details>
+<details class="q"><summary>Compare etcd, ZooKeeper and Consul.</summary><div class="a">
+  <ul>
+    <li><strong>etcd:</strong> Raft-based flat KV store, the backbone of Kubernetes. Linearizable ops, leases, watches, transactions and monotonic revisions (ideal fencing tokens). Built for small metadata (about 1.5 MB requests, 2 GB default quota); very sensitive to fsync latency. Default choice near Kubernetes.</li>
+    <li><strong>ZooKeeper:</strong> ZAB protocol, hierarchical znodes with ephemeral and sequential nodes and one-time watches; Curator provides battle-tested recipes. Mature but older JVM ops model with subtle session semantics. Choose it inside existing Hadoop/HBase/Solr ecosystems.</li>
+    <li><strong>Consul:</strong> Raft-based, combining service discovery, health checks, KV, sessions for locks, multi-datacenter support, and a mesh. Choose it when you want discovery too; overkill for locks alone.</li>
+  </ul>
+  <p>All need odd-sized clusters across zones, fast disks, monitoring and backups.</p>
+</div></details>
+<details class="q"><summary>Is a Redis lock safe for protecting a bank balance update? Why or why not?</summary><div class="a">
+  <p>No, not on its own. A single Redis node isn't consensus-based: with async replication, a failover can lose the lock key and grant it to a second client. Redlock (multiple independent nodes) is debated because it relies on timing assumptions. And even with a perfect lock service, a client that pauses past its TTL will wake up and write while another client holds the lock; no lock service can prevent that without fencing.</p>
+  <p>For a balance, avoid the distributed lock entirely: use a database transaction with row locking or a conditional update (<code>UPDATE accounts SET balance = balance - :amt WHERE id = :id AND balance &gt;= :amt AND version = :v</code>), record transfers idempotently with unique transaction IDs, or route all writes for an account to a single writer. Use Redis locks only as efficiency locks.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 31 · Consistent Hashing, Unique IDs and Clocks</div>
+<section id="hashing-ids-clocks" data-toc="Hashing, IDs, clocks"><h2>Consistent Hashing, Unique IDs and Clocks</h2>
+
+<h3>The idea</h3>
+<p>Three small-looking problems appear in every distributed system.</p>
+<ul>
+<li><strong>Consistent hashing:</strong> which server holds this key, such that adding or removing a server moves only a small share of keys? Essential for caches, sharded databases and load balancing.</li>
+<li><strong>Unique IDs:</strong> how can many machines create identifiers that never collide without asking a central counter?</li>
+<li><strong>Clocks:</strong> what time is it, and which event came first? Hard, because every clock drifts, jumps and disagrees.</li>
+</ul>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p><strong>Hashing:</strong> a round table with seats 0 to 359. Each guest (key) sits at their number and is served by the next waiter (server) clockwise. A new waiter takes guests from just one neighbour. <strong>IDs:</strong> each post office prints receipts with its branch code, the date and a counter, so no two branches collide and nobody phones head office. <strong>Clocks:</strong> office wristwatches are each seconds off. Two memos marked "10:00:03" cannot be ordered by trusting the watches.</p></div>
+
+<pre class="mermaid">
+flowchart LR
+  K1["key: user 42"] --> H[Hash function]
+  K2["key: user 77"] --> H
+  H --> R["Hash ring 0 .. 2^32"]
+  R --> A["Node A: vnodes A1 A2 A3"]
+  R --> B["Node B: vnodes B1 B2 B3"]
+  R --> C["Node C: vnodes C1 C2 C3"]
+  D["New node D"] -. takes only nearby ranges .-> R
+</pre>
+
+<h3>Why hash(key) mod N fails</h3>
+<p>With N servers, <code>hash(key) % N</code> spreads keys evenly. Change N from 4 to 5 and roughly 80% of keys map to a different server. For a cache that means a flood of misses and a stampede on the database. For a sharded database it means moving most of the data.</p>
+
+<h3>Consistent hashing</h3>
+<p>Introduced by Karger et al. (1997) for distributed web caches.</p>
+<ol>
+<li>Hash each node to a position on a ring (for example 0 to 2<sup>32</sup>-1).</li>
+<li>Hash each key onto the same ring.</li>
+<li>A key belongs to the first node clockwise from it.</li>
+<li>Adding a node takes only the keys between it and its predecessor (about 1/N of all keys). Removing a node hands its keys to its successor.</li>
+</ol>
+<div class="widget" data-widget="hashring" data-title="Consistent hashing vs mod N"><p>Add and remove nodes and compare how many keys move under mod N versus the ring. Then raise the virtual node count and watch the load balance.</p></div>
+
+<div class="quiz" data-id="hash31-1">
+  <p class="qq">A cache cluster grows from 4 nodes to 5. Roughly what share of keys move with mod N versus a consistent hash ring?</p>
+  <ol>
+    <li>About 20% for both</li>
+    <li data-correct>About 80% with mod N, about 20% with the ring</li>
+    <li>About 20% with mod N, about 80% with the ring</li>
+    <li>About 50% for both</li>
+  </ol>
+  <div class="why"><p>With mod N the divisor changes, so most hash results land elsewhere (about 80% here). On the ring only the new node's arc changes owner, about 1/5 of the keys. The tempting "both 20%" ignores that mod N reshuffles everything.</p></div>
+</div>
+
+<h3>Virtual nodes, replication and weighting</h3>
+<ul>
+<li><strong>Virtual nodes (vnodes):</strong> with only a few nodes the arcs are uneven. Give each physical node many ring positions (100 to 256). Load evens out, and when a node leaves, its keys scatter over many nodes instead of landing on one neighbour.</li>
+<li><strong>Weighting:</strong> bigger machines get more vnodes.</li>
+<li><strong>Replication:</strong> store each key on the next R distinct physical nodes clockwise (Dynamo, Cassandra).</li>
+</ul>
+<p>Used by Memcached clients (ketama), Dynamo, Cassandra, Riak, ScyllaDB, Envoy ring hash and Maglev, HAProxy and Nginx consistent hashing, and chat systems routing users to servers.</p>
+
+<div class="quiz" data-id="hash31-2">
+  <p class="qq">Why give each physical node many virtual nodes?</p>
+  <ol>
+    <li>To increase the replication factor</li>
+    <li>To make hashing cryptographically secure</li>
+    <li data-correct>To even out range sizes and spread a departing node's keys across many nodes</li>
+    <li>To avoid hashing the keys at all</li>
+  </ol>
+  <div class="why"><p>One position per node gives random, uneven arcs, and a failure dumps the whole arc on a single neighbour, which may overload. Many vnodes average out the arcs and spread the handoff. They have nothing to do with replication or security.</p></div>
+</div>
+
+<h3>Alternatives and bounded loads</h3>
+<div class="tbl"><table><thead><tr><th>Scheme</th><th>How it works</th><th>Trade-off</th></tr></thead><tbody>
+<tr><td>Rendezvous (HRW)</td><td>Score = hash(key, node) for each node; pick highest</td><td>No ring; O(N) per lookup, fine for small N; only keys on a changed node move</td></tr>
+<tr><td>Jump consistent hash (Google, 2014)</td><td>Tiny function mapping a key to a bucket number</td><td>Perfectly balanced and fast, but nodes can only be added or removed at the end of a numbered list</td></tr>
+<tr><td>Maglev (Google, 2016)</td><td>Lookup table built from node preferences</td><td>Very fast lookups; used in load balancers</td></tr>
+<tr><td>Fixed logical partitions plus directory</td><td>Many fixed partitions assigned to nodes in a map</td><td>Often simplest for databases</td></tr>
+</tbody></table></div>
+<p><strong>Bounded loads</strong> (Mirrokni, Thorup, Zadimoghaddam, 2016): plain consistent hashing can still overload a node owning hot keys. This variant caps each node's load and spills to the next node. HAProxy exposes it as <code>hash-balance-factor</code>.</p>
+
+<h3>Unique ID generation</h3>
+<p>Weigh these requirements:</p>
+<ul>
+<li><strong>Uniqueness</strong> across machines without coordination.</li>
+<li><strong>Size:</strong> 64-bit fits a BIGINT and indexes well; 128-bit is larger.</li>
+<li><strong>Time ordering:</strong> keeps B-tree inserts near the end of the index and gives rough sort by creation.</li>
+<li><strong>Unpredictability:</strong> sequential IDs leak volume and enable enumeration if authorization is weak.</li>
+<li><strong>Readability:</strong> short codes for invoices.</li>
+</ul>
+<div class="tbl"><table><thead><tr><th>Scheme</th><th>Size</th><th>Time-ordered</th><th>Coordination</th><th>Notes</th></tr></thead><tbody>
+<tr><td>DB auto-increment / sequence</td><td>64-bit</td><td>Yes</td><td>Central DB</td><td>Simple; bottleneck across shards; leaks volume</td></tr>
+<tr><td>Block allocation (hi/lo)</td><td>64-bit</td><td>Roughly</td><td>Occasional</td><td>Each app reserves a block, such as 1,000 IDs</td></tr>
+<tr><td>UUIDv4</td><td>128-bit</td><td>No</td><td>None</td><td>Ubiquitous; random inserts hurt B-tree locality (esp. InnoDB clustered PKs)</td></tr>
+<tr><td>UUIDv7 (RFC 9562, 2024)</td><td>128-bit</td><td>Yes (ms timestamp + random)</td><td>None</td><td>Modern default for 128-bit IDs</td></tr>
+<tr><td>ULID</td><td>128-bit</td><td>Yes</td><td>None</td><td>26-char Base32, lexicographically sortable</td></tr>
+<tr><td>Snowflake (Twitter, 2010)</td><td>64-bit</td><td>Yes</td><td>Worker ID assignment</td><td>41-bit ms time + 10-bit worker + 12-bit sequence (4,096 IDs/ms/worker)</td></tr>
+<tr><td>Sonyflake, Instagram-style</td><td>64-bit</td><td>Yes</td><td>Worker or shard ID</td><td>Different bit splits; Instagram embedded the logical shard ID</td></tr>
+<tr><td>KSUID</td><td>160-bit</td><td>Yes (second resolution)</td><td>None</td><td>Used by Segment</td></tr>
+<tr><td>NanoID / short codes</td><td>Configurable</td><td>No</td><td>None (check collisions)</td><td>Short public codes; compute collision probability</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="hash31-3">
+  <p class="qq">Why do random UUIDv4 primary keys hurt write performance on a clustered B-tree (such as InnoDB) compared with UUIDv7?</p>
+  <ol>
+    <li data-correct>Random keys insert at arbitrary pages, causing page splits and cache misses; time-ordered keys append near the end</li>
+    <li>UUIDv4 is longer than UUIDv7</li>
+    <li>UUIDv4 requires a central coordinator</li>
+    <li>UUIDv4 values collide more often</li>
+  </ol>
+  <div class="why"><p>Both are 128-bit and coordination-free. The difference is ordering: UUIDv7 starts with a millisecond timestamp so new rows land in the hot right-hand edge of the index, while v4 scatters inserts across the whole tree.</p></div>
+</div>
+
+<h3>Snowflake layout and pitfalls</h3>
+<pre><code>| 1 bit unused | 41 bits: ms since custom epoch | 10 bits: worker id | 12 bits: sequence |</code></pre>
+<p>41 bits of milliseconds is about 69 years from your chosen epoch. Pitfalls:</p>
+<ul>
+<li><strong>Duplicate worker IDs</strong> cause collisions. Assign them from config, a Kubernetes StatefulSet ordinal or a coordination service.</li>
+<li><strong>Clock moving backwards</strong> (after an NTP correction) can reissue old values. Implementations should wait or refuse.</li>
+</ul>
+<p><strong>Recommendations.</strong> Internal keys on a single DB: BIGINT sequences are fine. Distributed generation: UUIDv7, or Snowflake-style 64-bit if you need compact integers. Public IDs: do not expose guessable sequences, and always enforce authorization. Human-facing numbers such as invoices often need gapless per-tenant sequences: use a counter row in a transaction (<code>UPDATE counters SET n = n + 1 ... RETURNING n</code>) and accept the contention.</p>
+
+<div class="sort" data-id="hash31-sort" data-title="Pick the ID scheme" data-bins="Sequence / counter|UUIDv7 or Snowflake|Random (v4 / NanoID)">
+  <p>Which scheme fits each need best?</p>
+  <ul>
+    <li data-bin="Sequence / counter">Gapless per-tenant invoice numbers required by law<span class="note">Only a transactional counter guarantees no gaps; accept the row contention.</span></li>
+    <li data-bin="UUIDv7 or Snowflake">Primary key for orders created by 50 services in several regions<span class="note">Coordination-free and time-ordered keeps index inserts local.</span></li>
+    <li data-bin="Random (v4 / NanoID)">Short unguessable share link for a document<span class="note">Unpredictability matters more than ordering; check collision odds for the length.</span></li>
+    <li data-bin="UUIDv7 or Snowflake">Compact 64-bit IDs for a huge table with many writers<span class="note">Snowflake fits a BIGINT; just manage worker IDs.</span></li>
+    <li data-bin="Sequence / counter">Single Postgres, internal table, no public exposure<span class="note">A BIGINT sequence is simplest and smallest.</span></li>
+  </ul>
+</div>
+
+<h3>Physical clocks</h3>
+<p>Every machine has a quartz clock that drifts, commonly tens of parts per million (seconds per day). <strong>NTP</strong> syncs to reference servers (milliseconds over the internet, better inside a data centre). Clouds offer precise services (Amazon Time Sync, Google's leap-smearing NTP, Azure time sync), and <strong>PTP</strong> gives microsecond sync on supporting hardware.</p>
+<ul>
+<li><strong>Skew:</strong> two machines disagree by ms to seconds, more if NTP is broken.</li>
+<li><strong>Jumps:</strong> NTP can step a clock; VMs can jump after migration or pause.</li>
+<li><strong>Leap seconds:</strong> an occasional extra second (none since 2016; the 2022 decision is to stop by 2035). Several services broke on June 30, 2012. Google and AWS smear the second over hours.</li>
+</ul>
+<div class="grid2">
+<div><h4>Wall clock</h4><p><code>Date.now()</code>, <code>time.time()</code>, <code>System.currentTimeMillis()</code>. Can jump. Use for human-facing and stored "when it happened" timestamps.</p></div>
+<div><h4>Monotonic clock</h4><p><code>performance.now()</code>, <code>time.monotonic()</code>, <code>System.nanoTime()</code>. Never goes backwards. Use for durations and timeouts.</p></div>
+</div>
+<ul>
+<li>Never measure elapsed time with wall-clock differences.</li>
+<li>Never order events across machines by comparing timestamps; last-write-wins with skew silently loses data.</li>
+<li>Store UTC, convert at display, and store the user's time zone separately when business rules need it.</li>
+</ul>
+
+<div class="quiz" data-id="hash31-4">
+  <p class="qq">You time an API call with <code>Date.now()</code> before and after. Metrics occasionally show negative latency. Why?</p>
+  <ol>
+    <li>The API returned before it was called</li>
+    <li data-correct>NTP stepped the wall clock backwards mid-call; use a monotonic clock</li>
+    <li>The server's cache was cold</li>
+    <li>Date.now() has only second resolution</li>
+  </ol>
+  <div class="why"><p>The wall clock can be adjusted at any moment. A monotonic clock only moves forward, so differences are always valid durations. Resolution is a separate, minor issue.</p></div>
+</div>
+
+<h3>Logical clocks</h3>
+<p>When you need order (what could have caused what) rather than real time, use logical clocks.</p>
+<h4>Lamport timestamps (1978)</h4>
+<ul>
+<li>Each process keeps a counter, increments it before each event and sends it with messages.</li>
+<li>On receive: <code>counter = max(local, received) + 1</code>.</li>
+<li>If A happened-before B then L(A) &lt; L(B). The reverse does not hold, so a smaller number does not prove causality.</li>
+<li>Ties broken by process ID give a total order consistent with causality, but concurrency cannot be detected.</li>
+</ul>
+<h4>Vector clocks</h4>
+<ul>
+<li>Each process holds a vector of counters, one per process. Increment your own entry on each event; merge by element-wise max on receive.</li>
+<li>If every entry of V1 is at most V2, V1 happened-before V2. If neither dominates, the events are concurrent: a conflict.</li>
+<li>Used by Dynamo-style stores and Riak. They grow with participants, so version vectors (per replica) and dotted version vectors keep them manageable.</li>
+</ul>
+<h4>Hybrid clocks and TrueTime</h4>
+<ul>
+<li><strong>HLC (Kulkarni, 2014):</strong> physical time plus a logical counter: close to wall-clock yet respects causality. Used by CockroachDB, YugabyteDB, MongoDB cluster time.</li>
+<li><strong>TrueTime (Spanner, 2012):</strong> GPS and atomic clocks give each server an interval [earliest, latest] with bounded uncertainty (a few ms). Spanner waits out the uncertainty before committing ("commit wait"), giving globally meaningful timestamps and external consistency. AWS ClockBound and Aurora DSQL use precise time similarly.</li>
+</ul>
+
+<div class="quiz" data-id="hash31-5">
+  <p class="qq">Vector clocks V1 = [2, 1, 0] and V2 = [1, 2, 0]. What do they tell you?</p>
+  <ol>
+    <li>V1 happened before V2</li>
+    <li>V2 happened before V1</li>
+    <li data-correct>The events are concurrent: neither vector dominates the other</li>
+    <li>They are the same event</li>
+  </ol>
+  <div class="why"><p>V1 is larger in the first entry, V2 in the second, so neither is less than or equal to the other everywhere. That means no causal path either way, and a Dynamo-style store would keep both as siblings for merging. A Lamport timestamp could not reveal this.</p></div>
+</div>
+
+<h3>Worked example: ring routing and ID generation</h3>
+<p>Illustrative code.</p>
+<details class="try"><summary>Try it yourself first: with a ring of 4 cache nodes and 100,000 keys, what share should move when you add a fifth?</summary>
+<p>About 1/5, or 20%, versus roughly 80% with mod N. Here is a ring with virtual nodes that proves it:</p>
+<pre><code>import { createHash } from "node:crypto";
+function h32(s: string): number {
+  return createHash("md5").update(s).digest().readUInt32BE(0);
+}
+export class HashRing {
+  private ring: { pos: number; node: string }[] = [];
+  constructor(nodes: string[], private vnodes = 160) { nodes.forEach((n) =&gt; this.add(n)); }
+  add(node: string) {
+    for (let i = 0; i &lt; this.vnodes; i++) this.ring.push({ pos: h32(`${node}#${i}`), node });
+    this.ring.sort((a, b) =&gt; a.pos - b.pos);
+  }
+  remove(node: string) { this.ring = this.ring.filter((e) =&gt; e.node !== node); }
+  get(key: string): string {
+    const p = h32(key);
+    let lo = 0, hi = this.ring.length - 1;
+    if (p &gt; this.ring[hi].pos) return this.ring[0].node;   // wrap around
+    while (lo &lt; hi) {                                      // first pos &gt;= p
+      const mid = (lo + hi) &gt;&gt; 1;
+      if (this.ring[mid].pos &lt; p) lo = mid + 1; else hi = mid;
+    }
+    return this.ring[lo].node;
+  }
+}
+// add "cache-e" to 4 nodes and 100k keys: about 20% move, vs about 80% with mod N</code></pre>
+<p>Rendezvous hashing is much shorter:</p>
+<pre><code>import hashlib
+def rendezvous(key: str, nodes: list[str]) -&gt; str:
+    return max(nodes, key=lambda n: int.from_bytes(
+        hashlib.sha1(f"{n}:{key}".encode()).digest()[:8], "big"))</code></pre>
+<p>A Snowflake generator in Go. Note that it refuses to run if the clock goes backwards, and waits when the 4,096 per-ms sequence is exhausted:</p>
+<pre><code>func (s *Snowflake) Next() (int64, error) {
+    s.mu.Lock(); defer s.mu.Unlock()
+    now := time.Now().UnixMilli()
+    if now &lt; s.lastMs {
+        return 0, fmt.Errorf("clock moved backwards by %d ms", s.lastMs-now) // refuse, don't duplicate
+    }
+    if now == s.lastMs {
+        s.seq = (s.seq + 1) &amp; 0xFFF                    // 12 bits
+        if s.seq == 0 { for now &lt;= s.lastMs { now = time.Now().UnixMilli() } }
+    } else { s.seq = 0 }
+    s.lastMs = now
+    return ((now - s.epochMs) &lt;&lt; 22) | (s.workerID &lt;&lt; 12) | s.seq, nil
+}</code></pre>
+<p>UUIDv7: Python 3.14+ has <code>uuid.uuid7()</code> (earlier use <code>uuid6</code> or <code>uuid-utils</code>); Java can use java-uuid-generator's <code>Generators.timeBasedEpochGenerator()</code>; PostgreSQL 18 has a native <code>uuidv7()</code>.</p>
+<pre><code>class LamportClock:
+    def __init__(self): self.t = 0
+    def tick(self): self.t += 1; return self.t              # local event or send
+    def receive(self, remote_t): self.t = max(self.t, remote_t) + 1; return self.t
+
+// correct duration measurement
+const start = performance.now();           // monotonic
+await doWork();
+const ms = performance.now() - start;      // NOT Date.now() - startDate</code></pre>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Need</th><th>Options</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Consistent hashing</td><td>ketama (Memcached clients), Go stathat/consistent, Guava <code>consistentHash</code> (jump-style), Envoy ring hash / Maglev</td><td>Prefer library or proxy support over custom code</td></tr>
+<tr><td>ID generation</td><td>UUIDv7 libs, PostgreSQL 18 <code>uuidv7()</code>, ULID libs, Snowflake (Sonyflake, Baidu UidGenerator), DB sequences</td><td>Ensure worker ID uniqueness for Snowflake</td></tr>
+<tr><td>Time sync</td><td>chrony / ntpd, cloud time services, PTP</td><td>Monitor offset; alert on drift</td></tr>
+<tr><td>Logical / hybrid time</td><td>Built into CockroachDB, YugabyteDB, MongoDB, Spanner; HLC libraries</td><td>Rarely hand-rolled</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="hash31-stampede" data-title="Adding a cache node melts the database">
+  <div class="step" data-step="start">
+    <p>You add a 9th Memcached node to a cluster of 8. DB load spikes 5x and stays high for 20 minutes. Cache hit rate fell from 95% to 10% at the moment of the change. What do you do now?</p>
+    <button data-go="remove">Remove the new node immediately</button>
+    <button data-go="shed">Rate limit the DB-bound traffic and warm the hottest keys</button>
+    <button data-go="scaledb">Scale up the database</button>
+  </div>
+  <div class="step" data-step="remove" data-end="meh"><p>That changes N again and reshuffles most keys a second time, causing a second wave of misses. The cluster needs a pause, not another topology change.</p></div>
+  <div class="step" data-step="scaledb" data-end="bad"><p>Resizing takes time you do not have, and the root cause (about 8 in 9 keys remapped by <code>hash % N</code>) remains for the next resize.</p></div>
+  <div class="step" data-step="shed">
+    <p>The DB stabilises as the cache refills. How do you prevent a repeat?</p>
+    <button data-go="ketama">Switch clients to consistent hashing (ketama), add nodes off-peak, add stampede protection</button>
+    <button data-go="never">Never add nodes again</button>
+  </div>
+  <div class="step" data-step="ketama" data-end="good"><p>With a ring only about 1/9 of the keys move, so misses are a modest bump instead of a flood. Off-peak changes and request coalescing (single-flight) protect the database further.</p></div>
+  <div class="step" data-step="never" data-end="bad"><p>Capacity needs change. Avoiding growth just moves the incident to a bigger, worse time.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Unique-key violations; records overwritten</td><td>Two pods share a Snowflake worker ID, or the clock stepped back after NTP</td><td>Restart one pod with a different ID. For good: worker IDs from StatefulSet ordinal or a coordinator; refuse on backwards clock; monitor offset</td></tr>
+<tr><td>Profile changes vanish in multi-node setup</td><td>Last-write-wins on wall-clock; one node was 3 s fast</td><td>Restore from audit logs. For good: version numbers, conditional writes, vector clocks or HLC; alert on NTP offset</td></tr>
+<tr><td>Negative latencies; timeouts fire at once or never</td><td>Durations measured with wall clock during an NTP step</td><td>Ignore bad samples. For good: monotonic clocks for all durations and timeouts, plus lint rules</td></tr>
+<tr><td>One cache node at 100% CPU, others 30%</td><td>Few vnodes give uneven ranges, plus a few very hot keys</td><td>Local L1 cache for hot keys. For good: more vnodes, bounded-load hashing, replicate hot keys, detect hot keys</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Prefer proven placement schemes (library or proxy consistent hashing, fixed logical partitions) over clever custom ones.</li>
+<li>Choose IDs deliberately by size, ordering, privacy and human use. UUIDv7 is a strong default for distributed systems.</li>
+<li>Never trust cross-machine wall-clock comparisons for correctness. Use versions, logical clocks or a single authority.</li>
+<li>Monotonic clocks for durations, UTC for storage, and clock offset as a monitored production metric.</li>
+<li>Know where your database gets its ordering (single leader log, HLC, TrueTime). It explains its consistency guarantees.</li>
+</ul></div>
+
+<div class="order" data-id="hash31-order" data-title="Receiving a message with a Lamport clock">
+  <p>Put the steps of a Lamport-clock exchange between A and B in order.</p>
+  <ol><li>A increments its counter before sending</li><li>A attaches its counter value to the message</li><li>B receives the message</li><li>B sets its counter to max(local, received)</li><li>B adds 1 to get the receive event's timestamp</li></ol>
+  <div class="why"><p>The sender ticks and stamps. The receiver takes the max so its time is never behind anything that could have caused the event, then adds one so the receive is strictly after the send.</p></div>
+</div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>hash mod N problem</div><div>Changing N remaps most keys (about 80% going from 4 to 5), causing cache stampedes or huge data moves.</div></div>
+  <div class="fc"><div>Consistent hashing</div><div>Nodes and keys on one ring; a key goes to the next node clockwise. Adding a node moves about 1/N of keys.</div></div>
+  <div class="fc"><div>Virtual nodes</div><div>Many ring positions per physical node to even out load and spread failures. Weight by capacity.</div></div>
+  <div class="fc"><div>Snowflake layout</div><div>41-bit ms timestamp, 10-bit worker ID, 12-bit sequence. Needs unique worker IDs and a clock that never goes backwards.</div></div>
+  <div class="fc"><div>UUIDv7 vs v4</div><div>v7 is time-ordered, keeping index inserts local; v4 is random and fragments B-trees.</div></div>
+  <div class="fc"><div>Wall vs monotonic clock</div><div>Wall clock can jump: for timestamps. Monotonic never goes backwards: for durations and timeouts.</div></div>
+  <div class="fc"><div>Lamport vs vector clocks</div><div>Lamport orders consistently with causality but cannot show concurrency. Vector clocks can detect concurrent updates.</div></div>
+  <div class="fc"><div>HLC and TrueTime</div><div>HLC pairs physical time with a logical counter. TrueTime exposes an uncertainty interval and waits it out before commit.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Why is hash(key) % N a bad way to assign keys to cache servers? How does consistent hashing help?</summary><div class="a">
+<p>When N changes, nearly every key remaps (about 80% going from 4 to 5; 8 of 9 from 8 to 9). On a cache that causes a mass of misses and a database stampede; on a sharded DB it forces moving most data.</p>
+<p>Consistent hashing places nodes and keys on a ring and assigns each key to the next node clockwise, so adding or removing a node moves only about 1/N of keys. With vnodes the load stays even. Alternatives are rendezvous, jump hash or fixed logical partitions with a directory.</p>
+</div></details>
+<details class="q"><summary>What are virtual nodes and why are they used?</summary><div class="a">
+<p>Each physical node is placed at many ring positions (100 to 256). A single position per node gives uneven arcs, and a failure drops its whole arc onto one neighbour. Vnodes average out the arc sizes, spread a departing node's keys across many nodes, and let stronger machines take more vnodes (weighting). The cost is a larger ring to store and search, and more metadata to maintain.</p>
+</div></details>
+<details class="q"><summary>Compare UUIDv4, UUIDv7, ULID and Snowflake IDs.</summary><div class="a">
+<ul>
+<li><strong>UUIDv4:</strong> 128-bit, random, no coordination, but random inserts hurt B-tree locality.</li>
+<li><strong>UUIDv7:</strong> 128-bit, ms timestamp prefix plus random; time-ordered, coordination-free, my default for distributed systems.</li>
+<li><strong>ULID:</strong> 128-bit, time-ordered, 26-char Base32 and lexicographically sortable.</li>
+<li><strong>Snowflake:</strong> 64-bit (41 time, 10 worker, 12 sequence), compact and time-ordered, but needs unique worker IDs and sane clocks.</li>
+</ul>
+<p>Pick by size, ordering, privacy and whether humans read them.</p>
+</div></details>
+<details class="q"><summary>How does a Snowflake ID generator work, and what can cause duplicates?</summary><div class="a">
+<p>Each ID packs a millisecond timestamp since a custom epoch (41 bits, about 69 years), a worker ID (10 bits) and a per-millisecond sequence (12 bits, 4,096 IDs per ms per worker). The generator increments the sequence within the same millisecond and waits for the next millisecond when it overflows.</p>
+<p>Duplicates come from two workers sharing a worker ID (copied config, hostname hash collision) or from the clock stepping backwards after an NTP correction. Prevent them with unique assignment (StatefulSet ordinal or coordination service), refusing or waiting when time goes backwards, and monitoring offset.</p>
+</div></details>
+<details class="q"><summary>Why shouldn't you use wall-clock time to measure durations?</summary><div class="a">
+<p>The wall clock can be stepped by NTP, adjusted by VM migration or pause, or shifted by leap seconds, so a difference can be negative or wrong. Timeouts built on it may fire instantly or never. Use a monotonic clock (<code>performance.now()</code>, <code>time.monotonic()</code>, <code>System.nanoTime()</code>) for durations and timeouts, and keep wall time in UTC only for "when did it happen" records.</p>
+</div></details>
+<details class="q"><summary>Explain Lamport timestamps. What can't they tell you?</summary><div class="a">
+<p>Each process keeps a counter, increments it for each event, sends it with messages, and on receive sets it to max(local, received) + 1. If A happened-before B then L(A) &lt; L(B), and tie-breaking by process ID yields a total order consistent with causality.</p>
+<p>The converse fails: L(A) &lt; L(B) does not mean A caused B, so Lamport clocks cannot detect concurrent events. For that you need vector clocks.</p>
+</div></details>
+<details class="q"><summary>How do vector clocks detect concurrent updates?</summary><div class="a">
+<p>Each process keeps one counter per participant, bumps its own on each event, and merges by element-wise max on receive. To compare two versions: if every entry of one is at most the other's, it happened before. If neither dominates (one is bigger somewhere, the other elsewhere), the updates were concurrent and are a conflict, so the store keeps siblings for the application or a CRDT to merge.</p>
+<p>The cost is vector size growing with participants; version vectors per replica and dotted version vectors reduce it.</p>
+</div></details>
+<details class="q"><summary>How does Google Spanner use TrueTime to provide strong consistency?</summary><div class="a">
+<p>GPS and atomic clocks give each server a time interval [earliest, latest] with a small bounded uncertainty (a few ms). When committing, Spanner picks a timestamp and then waits until that timestamp is certainly in the past on every server ("commit wait"). Any transaction that starts afterwards must get a later timestamp, so timestamp order matches real-time order across the globe: external consistency.</p>
+<p>The price is a few ms of added commit latency, and the need for specialised time hardware. Others (AWS ClockBound, Aurora DSQL) use precise clocks similarly; CockroachDB uses HLC with weaker guarantees.</p>
+</div></details>
+<details class="q"><summary>Is a Redis lock safe for protecting a bank balance update? Why or why not?</summary><div class="a">
+  <p>No, not on its own. A single Redis node isn't consensus-based: with async replication, a failover can lose the lock key and grant it to a second client. Pauses and clock jumps can also let a lock expire while the holder still thinks it holds it. Redlock (multiple independent nodes) is debated for the same timing reasons.</p>
+  <p>For a balance, avoid the distributed lock: use a database transaction with row locking or a conditional update (<code>UPDATE accounts SET balance = balance - :amt WHERE id = :id AND balance &gt;= :amt</code>), plus an idempotency key. If a lock is needed, use fencing tokens so the storage rejects stale holders.</p>
+</div></details>
+</section>

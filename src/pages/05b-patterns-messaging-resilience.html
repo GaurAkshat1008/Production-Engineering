@@ -1,0 +1,1626 @@
+<div class="callout key"><span class="lbl">In this phase</span><p>You will be able to pick the right messaging, caching and resilience pattern for a concrete problem, name its failure modes before they bite, and explain how gateways, BFFs, sidecars, meshes and the strangler fig shape a system of services.</p></div>
+
+<div class="part-label">Chapter 36 · Messaging Patterns</div>
+<section id="messaging" data-toc="Messaging patterns"><h2>Messaging patterns</h2>
+
+<p>Earlier phases introduced queues, topics and streams as tools. This chapter is the catalogue of reusable patterns you build on top of them. Most come from Hohpe and Woolf's <em>Enterprise Integration Patterns</em> (2003), which is still the standard reference.</p>
+<p>Each pattern is short, but read the failure modes carefully. A messaging pattern is easy to draw on a whiteboard; the lessons are in what goes wrong at 3 a.m.: lost messages, duplicates, reordering, poison messages and runaway backlogs.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Think of a postal system. Pub/sub is a newsletter mailing list. Competing consumers are several clerks sharing one in-tray. The DLQ is the undeliverable-mail room. Retry topics are "try again later" trays. A claim check is the ticket you get for a bulky parcel. Priority is the express lane. Request-reply is a letter with a self-addressed envelope.</p></div>
+
+<pre class="mermaid">
+flowchart LR
+  P[Producer] -->|outbox| T[(Topic)]
+  T --> S1[Sub A: competing workers]
+  T --> S2[Sub B: notifier]
+  S2 -->|fails| R[Retry topics]
+  R -->|still failing| D[(DLQ)]
+  D -->|fixed, replay| T
+</pre>
+
+<p>The ten patterns, at a glance:</p>
+<div class="tbl"><table><thead><tr><th>Pattern</th><th>Problem it solves</th><th>One-line idea</th></tr></thead><tbody>
+<tr><td>Publish-subscribe</td><td>Many parties care about one event</td><td>Publish once; each subscriber gets its own copy</td></tr>
+<tr><td>Competing consumers</td><td>One worker can't keep up</td><td>Many identical workers share one queue</td></tr>
+<tr><td>Dead letter queue</td><td>A poison message loops forever</td><td>Park it after N failures; alert, fix, replay</td></tr>
+<tr><td>Retry topics with delays</td><td>A dependency is down for minutes</td><td>Retry later in tiers without blocking the main flow</td></tr>
+<tr><td>Claim check</td><td>Payload too big for the broker</td><td>Store the blob; send a reference</td></tr>
+<tr><td>Priority queue</td><td>Urgent work stuck behind bulk work</td><td>Separate lanes, weighted consumption</td></tr>
+<tr><td>Request-reply</td><td>Need an answer from a queue-only service</td><td>Correlation ID + reply-to address + timeout</td></tr>
+<tr><td>Per-key ordering</td><td>Events for one entity applied out of order</td><td>Route by key; process one key at a time</td></tr>
+<tr><td>Deduplication</td><td>Same event processed twice</td><td>Stable source ID; dedupe at the consumer</td></tr>
+<tr><td>Backpressure</td><td>Producers outrun consumers</td><td>Bounded buffers, pull, pause, reject</td></tr>
+</tbody></table></div>
+
+<h3>1. Publish-subscribe</h3>
+<p><strong>Problem.</strong> When an invoice is approved, accounting sync, supplier notification and analytics all need to know. Invoicing calls each one directly. Adding a fourth consumer (a fraud check) means changing and redeploying invoicing, and when analytics is down, approvals fail.</p>
+<p><strong>Solution.</strong> The producer publishes <code>InvoiceApproved</code> once to a topic. Each subscriber has its own subscription (its own cursor or its own queue) and gets its own copy. Like a newsletter: one issue sent, one copy per inbox.</p>
+<ul>
+<li>Publish through an outbox so the event isn't lost if the process dies after the DB commit.</li>
+<li>A slow or failing subscriber only grows <em>its own</em> backlog.</li>
+<li>Add a subscriber without touching the producer: a new Kafka consumer group, a new SNS/Pub/Sub subscription, or a new RabbitMQ queue bound to a fanout or topic exchange.</li>
+</ul>
+<pre><code>// RabbitMQ: fanout exchange, one durable quorum queue per subscriber
+await ch.assertExchange("invoice-events", "fanout", { durable: true });
+for (const q of ["accounting-sync", "supplier-notify", "analytics"]) {
+  await ch.assertQueue(q, { durable: true, arguments: { "x-queue-type": "quorum" } });
+  await ch.bindQueue(q, "invoice-events", "");
+}</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>An event matters to many parties, and the list will grow.</td>
+<td>Exactly one handler must act (that's a command: use a queue). The producer needs a result (request-reply).</td>
+<td>Non-durable subscriptions (Redis Pub/Sub) lose messages while offline. Each subscriber needs its own DLQ. Schema changes hit subscribers you don't know about (schema registry, versioning). Misconfigured filters silently drop events.</td>
+</tr></tbody></table></div>
+<p>Tools: Kafka/Redpanda consumer groups, SNS + SQS fan-out, Google Pub/Sub, Azure Service Bus topics and Event Grid, RabbitMQ fanout/topic exchanges, NATS, EventBridge, Redis Pub/Sub (non-durable).</p>
+
+<div class="quiz" data-id="msg-pubsub">
+  <p class="qq">Your analytics subscriber (Redis Pub/Sub) was down for 10 minutes during a deploy. What happened to the invoice events published in that window?</p>
+  <ol>
+    <li>They are waiting in the subscriber's queue and will be delivered on restart</li>
+    <li>They were redirected to the DLQ automatically</li>
+    <li data-correct>They are gone: Redis Pub/Sub only delivers to subscribers connected at publish time</li>
+    <li>The producer blocked until the subscriber came back</li>
+  </ol>
+  <div class="why"><p>Redis Pub/Sub is fire-and-forget: no storage, no cursor. In Kafka the consumer group's committed offset would let it resume where it stopped, as long as retention covers the gap. "Waiting in the queue" is true for durable subscriptions (SQS, RabbitMQ durable queues, Kafka), which is exactly why you pick those for events that matter.</p></div>
+</div>
+
+<h3>2. Competing consumers</h3>
+<p><strong>Problem.</strong> OCR jobs arrive at 40/s at peak, and one worker handles 3/s. The single worker falls hours behind.</p>
+<p><strong>Solution.</strong> Run many identical workers on the same queue. Each message goes to exactly one of them, so throughput scales by adding workers. Like several cashiers serving one shared line. (Here you'd need at least 14 workers, plus headroom.)</p>
+<ol>
+<li>The broker hides a delivered message until it's acknowledged (SQS visibility timeout, a lease, RabbitMQ "unacked").</li>
+<li>On ack it's removed. On crash or timeout it reappears and another worker gets it.</li>
+<li>Autoscale workers on backlog size or the age of the oldest message (KEDA, cloud autoscalers).</li>
+<li>In Kafka, parallelism inside one consumer group is capped by the partition count. In a classic queue it's essentially unlimited.</li>
+</ol>
+<pre><code># KEDA: scale the worker Deployment on SQS backlog (one replica per 20 waiting messages)
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: { name: ocr-workers }
+spec:
+  scaleTargetRef: { name: ocr-worker }
+  minReplicaCount: 2
+  maxReplicaCount: 60
+  triggers:
+  - type: aws-sqs-queue
+    metadata: { queueURL: "https://sqs.ap-south-1.amazonaws.com/123/ocr-jobs", queueLength: "20", awsRegion: ap-south-1 }</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Tasks are independent of each other.</td>
+<td>Strict global ordering is required (use per-key ordering instead).</td>
+<td>Visibility timeout shorter than processing time → duplicates (extend the lease or heartbeat). Large prefetch lets one worker hoard messages. More workers can overload the downstream DB (cap concurrency). Many workers starting at once cause a thundering herd. Consumers <em>must</em> be idempotent.</td>
+</tr></tbody></table></div>
+<p>Tools: any queue (SQS, RabbitMQ, Pub/Sub, Service Bus, BullMQ, Celery, Sidekiq). Kafka consumer groups are bounded by partitions; Kafka's newer share groups (KIP-932) add queue-style consumption.</p>
+
+<div class="widget" data-widget="consumers" data-title="Partitions vs consumers in a group"><p>Set 6 partitions and raise consumers from 3 to 10. Watch consumers 7 to 10 sit idle, and see how lag grows once the arrival rate beats what the partitions can drain.</p></div>
+
+<div class="quiz" data-id="msg-compete">
+  <p class="qq">A Kafka topic has 12 partitions. Lag is growing, and the team scales the consumer group from 12 to 24 pods. What happens?</p>
+  <ol>
+    <li>Throughput roughly doubles</li>
+    <li data-correct>12 pods sit idle; throughput doesn't change unless you add partitions or speed up each consumer</li>
+    <li>Each partition is now split between two consumers</li>
+    <li>Kafka rejects the extra consumers</li>
+  </ol>
+  <div class="why"><p>Within one consumer group, each partition is assigned to exactly one consumer, so 12 partitions give at most 12 active consumers. The extras join the group and wait as hot spares. To go faster, add partitions (planned carefully, since keys remap) or make each consumer faster (batching, async I/O within key order). A plain queue like SQS doesn't have this cap.</p></div>
+</div>
+
+<h3>3. Dead letter queue (DLQ)</h3>
+<p><strong>Problem.</strong> One malformed invoice message throws every time. It's redelivered forever, burning CPU, and in an ordered queue it blocks everything behind it. This is a <em>poison message</em>.</p>
+<p><strong>Solution.</strong> After a set number of failures, or immediately for an unprocessable message, move it to a separate dead letter queue for inspection and later replay. The main flow keeps moving. Like the post office's undeliverable-mail room.</p>
+<ol>
+<li>Track attempts: SQS <code>ApproximateReceiveCount</code>, RabbitMQ quorum <code>x-delivery-count</code>, or your own header.</li>
+<li>Classify errors. <strong>Permanent</strong> (validation, unknown schema) → DLQ immediately. <strong>Transient</strong> (timeouts) → retry with backoff, DLQ after N.</li>
+<li>Store the original message plus context: exception, stack trace, attempt count, timestamps, consumer version.</li>
+<li>Alert on DLQ depth above zero (or on its rate).</li>
+<li>Build tooling to inspect, fix and replay ("redrive").</li>
+</ol>
+<pre><code>// SQS redrive policy on the main queue
+{ "RedrivePolicy": { "deadLetterTargetArn": "arn:aws:sqs:ap-south-1:123:ocr-jobs-dlq", "maxReceiveCount": "5" } }
+
+// Kafka: application-level DLQ topic with error headers
+if (isPermanent(e) || attempts(msg) &gt;= 5) {
+  await producer.send({ topic: "orders.events.dlq", messages: [{ key: msg.key, value: msg.value,
+    headers: { ...msg.headers, "x-error": String(e.message).slice(0, 500),
+               "x-failed-at": new Date().toISOString(), "x-consumer": "billing@1.42.0" } }] });
+} else throw e;   // hand it to the retry mechanism</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Always, for any important asynchronous processing.</td>
+<td>As a substitute for fixing bugs. A DLQ that fills silently is just a slower way to lose data.</td>
+<td>Nobody watches it (alert!). DLQ retention shorter than the time to fix (set long retention). Replay causes duplicates (idempotency) or out-of-order effects (check versions). Replaying into a still-broken consumer loops (fix first, replay in small batches). DLQ messages hold PII (access control, retention).</td>
+</tr></tbody></table></div>
+<p>Tools: SQS redrive (and redrive-to-source), RabbitMQ DLX, Service Bus dead-letter subqueues, Pub/Sub dead-letter topics, BullMQ failed set, Kafka Connect <code>errors.deadletterqueue.topic.name</code>, Spring Kafka <code>DeadLetterPublishingRecoverer</code>.</p>
+
+<div class="quiz" data-id="msg-dlq">
+  <p class="qq">A message fails with "unknown schema version 7". How should the consumer treat it?</p>
+  <ol>
+    <li>Retry it 5 times with exponential backoff, then DLQ</li>
+    <li>Ack it and log a warning, since it can't be processed</li>
+    <li data-correct>Send it straight to the DLQ with error context: retrying a permanent error only wastes time</li>
+    <li>Nack it so the broker redelivers it to another consumer</li>
+  </ol>
+  <div class="why"><p>An unknown schema won't fix itself in 10 seconds, so it's a permanent error: dead-letter it immediately, with headers explaining why, and alert. Retrying wastes capacity and (in ordered flows) delays everything behind it. Acking and logging silently loses the data. Redelivery to another consumer just repeats the failure, unless that consumer runs a newer version, which is a deploy problem, not a retry strategy.</p></div>
+</div>
+
+<h3>4. Retry topics and queues with delays</h3>
+<p><strong>Problem.</strong> The ERP API is down for 20 minutes. Immediate redelivery hammers it and pushes messages to the DLQ within seconds. In Kafka, retrying in place blocks the partition and stalls every other order.</p>
+<p><strong>Solution.</strong> On failure, move the message to a retry topic that delays redelivery, in tiers such as 10 s, 1 min, 10 min. The main flow continues and transient failures get time to heal. Like a "try again later" tray with labelled slots.</p>
+<pre class="mermaid">
+flowchart LR
+  O[orders] -->|fail 1| R1[orders.retry.10s]
+  R1 -->|fail 2| R2[orders.retry.1m]
+  R2 -->|fail 3| R3[orders.retry.10m]
+  R3 -->|fail 4| D[(orders.dlq)]
+  R1 & R2 & R3 -->|success| OK[Done]
+</pre>
+<ol>
+<li>Republish with headers: attempt count, original topic, first-failure time, error.</li>
+<li>Retry consumers wait until <code>failedAt + delay</code>. Kafka: pause the partition or sleep until due (a retry topic is roughly time-ordered). RabbitMQ: TTL + dead-letter exchange back to main. SQS: <code>DelaySeconds</code> up to 15 minutes. Pub/Sub: retry policy with exponential backoff. Service Bus: scheduled messages.</li>
+<li>After the last tier, go to the DLQ.</li>
+<li>Add jitter so retries don't land in synchronised bursts.</li>
+</ol>
+<pre><code>// Spring Kafka: non-blocking retries via delayed retry topics
+@RetryableTopic(attempts = "4",
+    backoff = @Backoff(delay = 10_000, multiplier = 6.0, maxDelay = 600_000),
+    dltStrategy = DltStrategy.FAIL_ON_ERROR,
+    exclude = { ValidationException.class })   // permanent errors go straight to the DLT
+@KafkaListener(topics = "orders")
+public void listen(OrderEvent e) { erpClient.post(e); }</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Downstream failures are transient.</td>
+<td>Per-key ordering is critical. Moving message 1 to a retry topic while message 2 proceeds reorders them.</td>
+<td>Reordering. Retry topics with no consumer (messages stuck). Delays drift longer under backlog (fine, but monitor). Retrying permanent errors (classify). Multiplying load on a struggling dependency (use a circuit breaker to pause consumption).</td>
+</tr></tbody></table></div>
+<div class="callout warn"><span class="lbl">Watch out</span><p>For ordered flows, either retry in place (accepting that the key or partition blocks), or <strong>park</strong> every later message for the same key until the failed one succeeds.</p></div>
+
+<div class="quiz" data-id="msg-retry">
+  <p class="qq">Events for order o1 arrive as OrderPaid then OrderShipped. OrderPaid fails and goes to a 1-minute retry topic. What's the risk?</p>
+  <ol>
+    <li>None: retry topics preserve the original offsets</li>
+    <li data-correct>OrderShipped is processed first, so the downstream sees "shipped" for an unpaid order</li>
+    <li>OrderShipped is also moved to the retry topic automatically</li>
+    <li>The partition blocks for 1 minute</li>
+  </ol>
+  <div class="why"><p>Non-blocking retries buy throughput by giving up ordering. The main consumer moves on to OrderShipped. If order matters per key, park all later o1 messages until OrderPaid succeeds, or retry in place. Blocking the partition is what you get <em>without</em> retry topics.</p></div>
+</div>
+
+<h3>5. Claim check</h3>
+<p><strong>Problem.</strong> OCR results of up to 8 MB (JSON with page images) were put straight into messages. Kafka rejected them (default max about 1 MB), SQS caps messages at 256 KB, and when the limits were raised, broker memory and network suffered.</p>
+<p><strong>Solution.</strong> Store the payload in object storage under an immutable unique key, and send a small message with a reference: URI, size, checksum, content type. Like a coat check: hand over the coat, carry the ticket.</p>
+<pre><code>const key = `claims/ocr/${invoiceId}/${randomUUID()}.json`;
+await s3.send(new PutObjectCommand({ Bucket: "msg-payloads", Key: key, Body: body }));   // 1. upload first
+await producer.send({ topic: "ocr.completed", messages: [{ key: invoiceId,                 // 2. then publish
+  value: JSON.stringify({ invoiceId, payloadUri: `s3://msg-payloads/${key}`, sha256: sha(body), size: body.length }) }] });
+
+# consumer: fetch and verify
+data = s3.get_object(Bucket="msg-payloads", Key=uri_key)["Body"].read()
+assert hashlib.sha256(data).hexdigest() == msg["sha256"]</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Payloads above a few hundred KB, binary blobs, or data only some consumers need.</td>
+<td>Small events: it adds latency and another dependency.</td>
+<td>Payload deleted before the consumer reads it (lifecycle retention must exceed message retention plus replay windows). Consumer lacks storage permission. Published but upload failed (upload first, then publish, or use an outbox). Sensitive blobs without access control or encryption.</td>
+</tr></tbody></table></div>
+<p>Tools: S3/GCS/Azure Blob with any broker; the Amazon SQS Extended Client Library automates it for SQS; Service Bus Premium supports large messages.</p>
+
+<div class="quiz" data-id="msg-claim">
+  <p class="qq">Why upload the payload <em>before</em> publishing the claim-check message?</p>
+  <ol>
+    <li>Object storage is faster than the broker</li>
+    <li>So the checksum can be computed by S3</li>
+    <li data-correct>If you publish first, a consumer can receive a reference to an object that doesn't exist yet (or never will, if the upload fails)</li>
+    <li>Brokers require the URI to resolve at publish time</li>
+  </ol>
+  <div class="why"><p>Upload-then-publish means every message points at a real object. If the upload succeeds and the publish fails, you just have an orphan blob that lifecycle rules clean up, which is harmless. The reverse order produces messages pointing at nothing.</p></div>
+</div>
+
+<h3>6. Priority queue</h3>
+<p><strong>Problem.</strong> A nightly bulk sync enqueues 200,000 low-priority jobs. A restaurant clicks "Sync now" for an urgent order and waits 3 hours behind them.</p>
+<p><strong>Solution.</strong> Process urgent work first, like ER triage. Two ways:</p>
+<ul>
+<li><strong>Broker priority:</strong> RabbitMQ <code>x-max-priority</code> queues; priorities in BullMQ, Sidekiq, Celery.</li>
+<li><strong>Separate queues</strong> (more common, works everywhere): <code>high</code>, <code>normal</code>, <code>low</code>. Workers poll high first or use weighted polling (Sidekiq-style), plus some capacity dedicated to high so it's never starved.</li>
+<li>Prevent low-priority starvation with weighted fairness or <strong>aging</strong> (raise the priority of old messages).</li>
+</ul>
+<pre><code>// BullMQ: lower number = higher priority
+await syncQueue.add("sync", { supplierId }, { priority: 1 });    // user-triggered
+await syncQueue.add("sync", { supplierId }, { priority: 10 });   // nightly bulk
+
+# Celery: separate queues, dedicated workers for 'high'
+# worker A: celery -A app worker -Q high -c 8
+# worker B: celery -A app worker -Q high,low -c 16</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Work classes have different urgency.</td>
+<td>Strict FIFO is required. Fine-grained levels (keep it to 5 at most).</td>
+<td>Low-priority starvation. Prefetch defeats priority: a worker already holding 100 low messages can't take the new high one (keep prefetch small). "Everything is high priority" inflation (govern who can set it). Priority inversion when high jobs depend on low ones.</td>
+</tr></tbody></table></div>
+
+<h3>7. Request-reply over messaging</h3>
+<p><strong>Problem.</strong> The pricing engine is a slow, batch-oriented service reachable only through a queue, but the quote API needs an answer within 3 seconds.</p>
+<p><strong>Solution.</strong> Send a request with a <strong>correlation ID</strong>, a <strong>reply-to</strong> address and an expiry. Wait for a reply carrying the same correlation ID. Like a letter with a reference number and a self-addressed envelope.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant R as Requester
+  participant Q as Request queue
+  participant P as Pricing service
+  R->>Q: PriceRequest corrId=c1, replyTo=replies.inst7, expires 3s
+  Q->>P: deliver
+  P->>R: PriceReply corrId=c1 (to replies.inst7)
+  Note over R: match c1, resolve waiting call. No reply in 3s: timeout, fallback, ignore late reply
+</pre>
+<ol>
+<li>Each requester instance has its own reply queue (exclusive or temporary), or uses a shared reply topic with filtering.</li>
+<li>The requester keeps a map of pending correlation IDs → promises, each with a timeout.</li>
+<li>Late replies have an unknown correlation ID and are discarded.</li>
+</ol>
+<pre><code>export function requestPrice(req: object, timeoutMs = 3000) {
+  const corr = randomUUID();
+  return new Promise((resolve, reject) =&gt; {
+    const t = setTimeout(() =&gt; { pending.delete(corr); reject(new Error("pricing timeout")); }, timeoutMs);
+    pending.set(corr, (v) =&gt; { clearTimeout(t); resolve(v); });
+    ch.sendToQueue("pricing.requests", Buffer.from(JSON.stringify(req)),
+      { correlationId: corr, replyTo: "amq.rabbitmq.reply-to", expiration: String(timeoutMs) });
+  });
+}</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>The responder is reachable only through messaging, or you want load-levelling with a reply.</td>
+<td>Plain HTTP/gRPC would do. A broker adds latency and complexity to a synchronous need.</td>
+<td>Requester restarts and loses its pending map (orphaned requests; make them idempotent). Reply queue deleted while the responder sends. No expiry → requests processed long after the caller gave up. Shared reply queue across scaled requesters mismatches replies (per-instance queues or correlation filtering).</td>
+</tr></tbody></table></div>
+<p>Tools: RabbitMQ direct reply-to, Spring AMQP <code>convertSendAndReceive</code>, Spring Kafka <code>ReplyingKafkaTemplate</code>, NATS request-reply (built in), JMS temporary queues, Service Bus sessions, MassTransit request client.</p>
+
+<h3>8. Message ordering (per-key sequencing)</h3>
+<p><strong>Problem.</strong> OrderCancelled was processed before OrderPaid for the same order, so downstream showed a paid order as active and shipped it.</p>
+<p><strong>Solution.</strong> Guarantee order only where it matters: per entity. Route all messages with the same key to the same ordered lane and process one at a time per key, while other keys run in parallel. Like a bank teller who handles one customer's transactions in sequence while other tellers serve other customers.</p>
+<ol>
+<li>Choose the key (order ID, account ID).</li>
+<li>Route by key: Kafka message key → partition, SQS FIFO <code>MessageGroupId</code>, Pub/Sub ordering key, Service Bus sessions, RabbitMQ single active consumer or consistent-hash exchange.</li>
+<li>Producers must publish in order: one producer per key, or sequence numbers. Kafka's idempotent producer keeps order with up to 5 in-flight requests.</li>
+<li>Consumers defend anyway: version numbers in events; ignore stale versions; or buffer and reorder for short windows.</li>
+</ol>
+<pre><code># SQS FIFO: same MessageGroupId =&gt; ordered; dedup ID suppresses duplicates for 5 minutes
+sqs.send_message(QueueUrl=FIFO_URL, MessageBody=json.dumps(evt),
+                 MessageGroupId=evt["orderId"], MessageDeduplicationId=evt["eventId"])
+
+-- Consumer-side defence: apply only newer versions
+UPDATE orders_view SET status=$2, version=$3 WHERE id=$1 AND version &lt; $3</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>State transitions per entity must be applied in order.</td>
+<td>Global ordering: it kills parallelism. If events carry full state plus a version, consumers can often tolerate disorder instead.</td>
+<td>Hot keys cap throughput (one key = one sequential lane). Retries and DLQs reorder. Repartitioning moves keys (temporary disorder). Multiple producers per key race. Async processing inside a partition breaks order unless keyed.</td>
+</tr></tbody></table></div>
+
+<div class="quiz" data-id="msg-order">
+  <p class="qq">To speed up a Kafka consumer, a developer processes each polled batch with <code>Promise.all</code>. Throughput doubles, but downstream sees some orders "cancelled then paid". Why?</p>
+  <ol>
+    <li>Kafka delivers messages out of order within a partition</li>
+    <li data-correct>Parallel processing inside a partition lets two events for the same key finish in either order</li>
+    <li>The idempotent producer was disabled</li>
+    <li>The consumer committed offsets too late</li>
+  </ol>
+  <div class="why"><p>Kafka preserves order within a partition, but only if you process it sequentially. Concurrency inside the consumer breaks that unless you key it: run in parallel across keys, sequentially within a key (Confluent Parallel Consumer does exactly this). Version checks in the write are the second line of defence.</p></div>
+</div>
+
+<h3>9. Message deduplication</h3>
+<p><strong>Problem.</strong> Producer retries after timeouts and consumer redeliveries cause the same PaymentCaptured event to be processed up to 3 times.</p>
+<p><strong>Solution.</strong> Give every message a stable unique ID <em>at its source</em>, reuse it across retries, and discard repeats: at the broker where supported, and <strong>always</strong> at the consumer. Like a cheque number: the bank won't cash the same cheque twice.</p>
+<div class="tbl"><table><thead><tr><th>Layer</th><th>How</th><th>Limit</th></tr></thead><tbody>
+<tr><td>Producer</td><td>ID created once: outbox row ID or a business key like <code>payment:{pspChargeId}</code>. Kafka idempotent producer dedupes producer retries per partition/session.</td><td>A new ID per retry defeats everything downstream.</td></tr>
+<tr><td>Broker (optional)</td><td>SQS FIFO dedup ID (5-minute window), Service Bus duplicate detection (configurable window), Pub/Sub exactly-once (pull, regional).</td><td>Windows expire; consumer redeliveries aren't covered.</td></tr>
+<tr><td>Consumer (required)</td><td>Inbox table, unique constraints, version checks, recorded in the same transaction as the effect.</td><td>None, if done in one transaction.</td></tr>
+</tbody></table></div>
+<pre><code>// Fast pre-check in Redis, DB unique constraint as source of truth
+const seen = await redis.set(`dedup:billing:${evt.eventId}`, "1", "EX", 86400, "NX");
+if (seen === null) return;   // probably a duplicate
+await db.query(`INSERT INTO inbox(consumer, event_id) VALUES ('billing',$1)`, [evt.eventId]);</code></pre>
+<p>Content-based dedup (hashing the payload) is a fallback when sources have no IDs, and risky when two legitimate messages can be identical.</p>
+<p><strong>Failure modes:</strong> new IDs generated on retry; dedup store in an evicting cache (keys silently lost); dedup window shorter than the redelivery delay; dedup record written in a separate transaction from the effect, so a crash between them double-applies.</p>
+
+<div class="quiz" data-id="msg-dedup">
+  <p class="qq">You use SQS FIFO with <code>MessageDeduplicationId</code>. Do consumers still need an inbox or unique constraint?</p>
+  <ol>
+    <li>No: FIFO queues guarantee exactly-once processing</li>
+    <li data-correct>Yes: the broker window is 5 minutes and doesn't cover a consumer that processed a message but crashed before deleting it</li>
+    <li>Only if the queue has more than one consumer</li>
+    <li>Only for messages larger than 256 KB</li>
+  </ol>
+  <div class="why"><p>Broker dedup stops duplicate <em>sends</em> inside a window. A consumer that does the work, then dies before deleting the message, gets it again after the visibility timeout. Only consumer-side idempotency, recorded atomically with the effect, closes that gap. "Exactly-once" is always end-to-end idempotency in disguise.</p></div>
+</div>
+
+<h3>10. Backpressure</h3>
+<p><strong>Problem.</strong> A POS integration sends 20,000 sales events/s at dinner time. The consumer reads as fast as it can and writes to PostgreSQL. The database saturates, every other feature slows, and the consumer runs out of memory buffering events.</p>
+<p><strong>Solution.</strong> When a downstream stage can't keep up, signal upstream to slow down, buffer within bounds, or shed, instead of accepting unlimited work. Like a conveyor belt that slows when the packing station is full.</p>
+<ul>
+<li><strong>Pull-based consumption:</strong> consumers fetch only what they can handle (Kafka poll, SQS receive). Natural backpressure.</li>
+<li><strong>Bounded buffers and concurrency:</strong> bounded in-memory queues, worker pools, connection pools. Never unbounded lists.</li>
+<li><strong>Pause/resume:</strong> stop fetching when buffers or downstream latency cross a threshold (Kafka <code>pause()</code>/<code>resume()</code>).</li>
+<li><strong>Producer feedback:</strong> return 429/503 at the edge when queues are over limit; producers back off.</li>
+<li><strong>Adaptive concurrency:</strong> AIMD (additive increase, multiplicative decrease) driven by downstream latency.</li>
+<li><strong>Batching</strong> for downstream efficiency; <strong>shedding</strong> low-value work under overload.</li>
+</ul>
+<p>Reactive Streams (Java Flow, Reactor, RxJava, Akka/Pekko Streams) formalise this: the subscriber calls <code>request(n)</code> to say how much it can take.</p>
+<pre><code>// Bounded worker pool: the channel is the buffer; senders block when it's full
+jobs := make(chan Event, 1000)
+for i := 0; i &lt; 16; i++ {
+    go func() { for e := range jobs { writeWithTimeout(e) } }()
+}
+for msg := range source { jobs &lt;- msg }   // blocks when 1000 events are waiting</code></pre>
+<p><strong>Failure modes:</strong> unbounded in-memory queues (OOM); backpressure that blocks the thread Kafka needs for heartbeats (triggers a rebalance); pausing too long (lag grows, so alert); producers ignoring 429s (retry storms); buffers hidden inside libraries (HTTP client queues, log buffers).</p>
+
+<div class="quiz" data-id="msg-bp">
+  <p class="qq">Your consumer blocks in its message handler while waiting for the database to recover. Two minutes later, the whole consumer group rebalances repeatedly. What went wrong?</p>
+  <ol>
+    <li>The database dropped the connection pool</li>
+    <li>Backpressure doesn't work with Kafka</li>
+    <li data-correct>The consumer stopped polling for longer than <code>max.poll.interval.ms</code>, so Kafka thought it was dead</li>
+    <li>Partitions were rebalanced because lag exceeded a threshold</li>
+  </ol>
+  <div class="why"><p>Blocking the poll loop is a bad way to apply backpressure in Kafka: the broker evicts the consumer and its partitions move, causing more churn. Use <code>pause()</code> on the partitions, keep polling (which returns nothing for paused partitions) and keep heartbeating, then <code>resume()</code> when the downstream is healthy.</p></div>
+</div>
+
+<h3>Which pattern solves it?</h3>
+<div class="sort" data-id="msg-sort" data-title="Match the messaging problem to the pattern" data-bins="Pub/sub|Competing consumers|DLQ or retry topics|Claim check">
+  <p>Each problem is solved mainly by one of these patterns. Sort them.</p>
+  <ul>
+    <li data-bin="Pub/sub">A fraud-check team wants every InvoiceApproved event without a change to invoicing<span class="note">New subscription, producer untouched.</span></li>
+    <li data-bin="Competing consumers">Video transcode jobs arrive faster than one worker can process them<span class="note">Independent tasks: add identical workers on one queue.</span></li>
+    <li data-bin="DLQ or retry topics">A partner API is down for 15 minutes and messages are hitting it in a tight loop<span class="note">Transient failure: delay retries in tiers so the main flow keeps moving.</span></li>
+    <li data-bin="Claim check">A 12 MB scanned PDF needs to reach three processing services<span class="note">Too big for brokers: store it, send the reference.</span></li>
+    <li data-bin="DLQ or retry topics">One malformed message crashes the consumer every time it's delivered<span class="note">Poison message: park it, alert, fix, replay.</span></li>
+    <li data-bin="Pub/sub">Search indexing, email and analytics all react to ProductUpdated<span class="note">Many independent reactions to one event.</span></li>
+    <li data-bin="Competing consumers">SQS backlog age is 40 minutes at peak and CPU on the single worker is pegged<span class="note">Scale out workers, autoscaled on backlog age.</span></li>
+  </ul>
+</div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Need</th><th>Kafka</th><th>RabbitMQ</th><th>SQS / SNS</th><th>Pub/Sub, Service Bus</th></tr></thead><tbody>
+<tr><td>Fan-out</td><td>New consumer group</td><td>Fanout/topic exchange + queue</td><td>SNS → SQS per subscriber</td><td>Subscription per consumer; topics</td></tr>
+<tr><td>Competing consumers</td><td>Bounded by partitions (share groups in newer versions)</td><td>Unlimited on a queue</td><td>Unlimited</td><td>Unlimited</td></tr>
+<tr><td>DLQ</td><td>App-level topic, Connect DLQ, Spring recoverer</td><td>DLX</td><td>Redrive policy</td><td>Dead-letter topic / subqueue</td></tr>
+<tr><td>Delayed retry</td><td>Retry topics, pause until due</td><td>TTL + DLX, delayed-message plugin</td><td><code>DelaySeconds</code> (≤15 min), visibility</td><td>Retry policy; scheduled enqueue</td></tr>
+<tr><td>Ordering</td><td>Per partition, by key</td><td>Single active consumer, consistent hash</td><td>FIFO <code>MessageGroupId</code></td><td>Ordering keys; sessions</td></tr>
+<tr><td>Broker dedup</td><td>Idempotent / transactional producer</td><td>None built in</td><td>FIFO 5-min window</td><td>Exactly-once (Pub/Sub); duplicate detection (Service Bus)</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="msg-erp-down" data-title="The ERP is down and the DLQ is filling">
+  <div class="step" data-step="start">
+    <p>14:05. Alert: <code>orders.dlq</code> depth jumped from 0 to 3,200 in four minutes. Logs show <code>ERPClient: 503 Service Unavailable</code> on every call. The consumer redelivers immediately and dead-letters after 5 attempts, which takes about 2 seconds. The ERP vendor's status page says "degraded, ETA 30 min". What do you do first?</p>
+    <button data-go="replay">Replay the DLQ now so customers aren't affected</button>
+    <button data-go="pause">Pause the ERP consumer (or open a breaker around the ERP) so new messages wait in the main topic</button>
+    <button data-go="raise">Raise maxReceiveCount from 5 to 500</button>
+  </div>
+  <div class="step" data-step="replay" data-end="bad"><p>The ERP is still down, so every replayed message fails 5 more times in 2 seconds and lands back in the DLQ, now with duplicated error headers and twice the noise. You've also added load to a vendor that's trying to recover. Rule: never replay into a still-broken dependency. Fix or wait first, then replay in small batches.</p></div>
+  <div class="step" data-step="raise" data-end="meh"><p>Messages stop reaching the DLQ, but each one is now retried 500 times in a tight loop. You burn CPU, hammer the ERP with thousands of requests per second, and in Kafka you'd block the partition. It hides the symptom and makes the dependency's recovery harder. Immediate redelivery is the real bug.</p></div>
+  <div class="step" data-step="pause">
+    <p>Consumption stops; the main topic's lag grows but nothing is lost (retention is 7 days). DLQ depth holds at 3,200. 14:40: the ERP recovers. How do you clean up and prevent a repeat?</p>
+    <button data-go="good">Resume the consumer; redrive the DLQ in batches of 100 with idempotent writes; then add tiered retry topics (10 s, 1 min, 10 min, with jitter) and a breaker that pauses consumption</button>
+    <button data-go="bulk">Resume and redrive all 3,200 DLQ messages at once</button>
+    <button data-go="drop">Purge the DLQ: the orders will be resent by customers anyway</button>
+  </div>
+  <div class="step" data-step="good" data-end="good"><p>This is the textbook path. Pausing stopped the damage, the DLQ kept the failed messages safe, and replay was done carefully: in batches, with idempotent consumers, so any message that also got through on a later attempt isn't applied twice. The lasting fix is separating transient from permanent errors: transient ones go through delayed retry tiers with jitter, the breaker stops consumption while the ERP is down, and only truly stuck messages reach the DLQ. Add an alert on DLQ depth &gt; 0 so a human is in the loop early.</p></div>
+  <div class="step" data-step="bulk" data-end="meh"><p>It probably works, but the ERP just recovered and is now hit with the backlog plus 3,200 replays at once. A recovering dependency is fragile, so a burst like this can tip it back over. Batched, rate-limited redrive is safer. And without a retry-topic fix, the next outage repeats the incident.</p></div>
+  <div class="step" data-step="drop" data-end="bad"><p>You've deleted 3,200 real orders. Customers won't resubmit; they'll assume the order went through. A DLQ that's purged without inspection is just data loss with extra steps.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Likely cause</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Same job processed twice by different workers</td><td>Visibility timeout shorter than processing time</td><td>Extend the lease or heartbeat; idempotent consumer</td></tr>
+<tr><td>Kafka lag grows after scaling consumers</td><td>More consumers than partitions</td><td>Add partitions or speed up per-consumer work</td></tr>
+<tr><td>DLQ full of week-old messages nobody noticed</td><td>No alert on DLQ depth</td><td>Alert on depth &gt; 0; owner; long retention</td></tr>
+<tr><td>Urgent job waits hours</td><td>Single FIFO queue, or high prefetch hoarding low jobs</td><td>Separate priority queue, dedicated workers, small prefetch</td></tr>
+<tr><td>Consumer OOM under burst</td><td>Unbounded in-memory buffer</td><td>Bounded channel, pause/resume, batch writes</td></tr>
+<tr><td>Paid order shipped as cancelled</td><td>Out-of-order processing for one key</td><td>Partition by order ID; sequential per key; version checks</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><p>Assume at-least-once delivery everywhere, so every consumer is idempotent before anything else. Then decide, per flow: what ordering do I actually need (almost never global), what's transient versus permanent, who watches the DLQ, and where the bounded buffer lives. Most messaging incidents come from an unbounded something: an unbounded retry loop, an unbounded buffer, an unwatched DLQ or a missing expiry.</p></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Pub/sub vs work queue</div><div>Pub/sub: every subscription gets every message. Work queue (competing consumers): each message goes to exactly one worker.</div></div>
+  <div class="fc"><div>Kafka parallelism cap</div><div>In one consumer group, active consumers ≤ partitions. Extra consumers sit idle.</div></div>
+  <div class="fc"><div>Permanent vs transient error</div><div>Permanent (bad schema, validation) → DLQ now. Transient (timeout, 503) → delayed retries, then DLQ.</div></div>
+  <div class="fc"><div>Retry topics' catch</div><div>They keep the main flow moving but reorder messages. For ordered keys, park later messages for that key.</div></div>
+  <div class="fc"><div>Claim check</div><div>Upload the blob first, then publish a small message with URI, size and checksum. Retention must outlive replays.</div></div>
+  <div class="fc"><div>Where to dedupe</div><div>Stable ID created at the source; always dedupe at the consumer in the same transaction as the effect. Broker windows are a bonus.</div></div>
+  <div class="fc"><div>Backpressure</div><div>Bounded buffers, pull-based consumption, pause/resume, 429s at the edge. Unbounded buffering just moves the failure.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>How does pub/sub differ from a work queue?</summary><div class="a">
+<p>In pub/sub, each subscription receives a copy of every message; subscribers are different <em>kinds</em> of consumer reacting independently (accounting, notifications, analytics). In a work queue, each message is delivered to exactly one of several identical workers; it's a way to spread <em>one kind</em> of work. They combine: each pub/sub subscription is often itself served by competing consumers. Use pub/sub for events (facts many care about) and queues for commands (one handler must act).</p></div></details>
+<details class="q"><summary>How do you add a subscriber without changing the producer?</summary><div class="a">
+<p>Create a new subscription on the existing topic: a new consumer group in Kafka, a new SQS queue subscribed to the SNS topic, a new Pub/Sub subscription, or a new RabbitMQ queue bound to the fanout/topic exchange. The producer publishes to the topic, not to consumers, so it never knows. The new subscriber has to handle the existing schema (registry), and in Kafka can choose to start from the earliest retained offset to backfill.</p></div></details>
+<details class="q"><summary>What happens to messages for an offline subscriber in Kafka vs Redis Pub/Sub?</summary><div class="a">
+<p>Kafka stores messages for the topic's retention period; the consumer group's committed offset stays put, so on return it resumes where it left off, as long as it's back before retention deletes the data. Redis Pub/Sub has no storage: messages go only to currently connected subscribers, so anything published while offline is lost. That's why Redis Pub/Sub suits ephemeral signals (cache invalidation with a TTL backstop), not business events. Redis Streams is the durable Redis alternative.</p></div></details>
+<details class="q"><summary>How does a broker ensure a message isn't lost if a competing consumer crashes?</summary><div class="a">
+<p>Delivery isn't deletion. The broker hides a delivered message (SQS visibility timeout, a lease, RabbitMQ's unacked state) until the consumer acks it. If the consumer crashes, its connection drops or the timeout expires, the message becomes visible again and another worker gets it. Consumers ack only after the work is durably done. The cost is possible duplicates (processed but crashed before the ack), so consumers must be idempotent, and the visibility timeout must exceed the processing time, or be extended with heartbeats.</p></div></details>
+<details class="q"><summary>Why doesn't adding consumers beyond partition count help in Kafka?</summary><div class="a">
+<p>Kafka assigns each partition to exactly one consumer in a group, to keep per-partition ordering. With 12 partitions, the 13th consumer gets nothing. To scale, add partitions (which changes key-to-partition mapping, so plan for that), make each consumer faster (batching, async I/O that preserves per-key order, as in Confluent Parallel Consumer), or use share groups in newer Kafka where ordering isn't needed.</p></div></details>
+<details class="q"><summary>What metric would you autoscale workers on?</summary><div class="a">
+<p>Backlog, not CPU. Queue depth per worker (KEDA's SQS <code>queueLength: 20</code> means one replica per 20 waiting messages) or, better for latency SLOs, the age of the oldest message, or Kafka consumer lag converted to time. CPU can be low while workers wait on I/O and the backlog explodes. Cap max replicas by what the downstream (DB connections) can absorb, and keep a minimum to avoid cold starts.</p></div></details>
+<details class="q"><summary>How do you decide when a message goes to the DLQ?</summary><div class="a">
+<p>Classify the error. Permanent errors (validation failures, unknown schema, deserialisation errors, references to entities that will never exist) go to the DLQ immediately, because retrying can't help. Transient errors (timeouts, 503s, connection resets) are retried with backoff, through delayed retry topics, and dead-lettered only after N attempts or a time budget. Unknown errors default to transient with a bounded count. The goal is that the main flow never stalls and nothing is lost silently.</p></div></details>
+<details class="q"><summary>What information should accompany a dead-lettered message?</summary><div class="a">
+<p>The original payload and headers unchanged (so it can be replayed), plus: the error message and stack trace (truncated), the error class (permanent or transient), the attempt count, first and last failure timestamps, the original topic/queue, partition and offset, and the consumer's name and version (<code>billing@1.42.0</code>). That lets you find the bug, decide whether the fix is deployed, and replay to the right place. Mind PII: restrict access and set retention.</p></div></details>
+<details class="q"><summary>How do you safely replay DLQ messages?</summary><div class="a">
+<p>First confirm the root cause is fixed and deployed. Then replay in small, rate-limited batches (SQS redrive-to-source or your own tool), watching error rates, and stop if failures return. Consumers must be idempotent, because some messages may already have been applied. Check ordering: an old event replayed after newer ones must be rejected by version checks. Keep an audit of what was replayed, and decide explicitly about messages that should now be discarded.</p></div></details>
+<details class="q"><summary>Why not just retry in place in Kafka?</summary><div class="a">
+<p>A Kafka partition is a sequential log. If the consumer keeps retrying message N, it can't commit past it, so every later message in that partition (other orders and other customers) waits. During a 20-minute dependency outage, the whole partition stalls. Long in-handler sleeps can also exceed <code>max.poll.interval.ms</code> and trigger rebalances. Retry topics move the failing message aside so the partition keeps flowing. Retry in place only when strict per-partition ordering matters more than throughput.</p></div></details>
+<details class="q"><summary>How do retry topics break ordering, and how can you preserve per-key order?</summary><div class="a">
+<p>When message 1 for key K goes to a retry topic, message 2 for K is processed first. To preserve per-key order: keep a "parked keys" record and, when a key has a message in retry, route every later message for that key to the retry path (or a park topic) too, releasing them in order once the first succeeds. Alternatively retry in place for ordered flows, or design events to carry full state with versions so consumers can discard stale ones.</p></div></details>
+<details class="q"><summary>How would you implement delayed retries in RabbitMQ and SQS?</summary><div class="a">
+<p>RabbitMQ: create delay queues per tier (<code>orders.retry.10s</code>, <code>.60s</code>, <code>.600s</code>) with a message TTL and no consumers, configured with a dead-letter exchange pointing back to the main exchange. When the TTL expires, the message dead-letters back to main. Track attempts in a header and send to the DLQ after the last tier. The delayed-message plugin is an alternative. SQS: either let the visibility timeout expire (change it per message with <code>ChangeMessageVisibility</code> to grow the delay), or re-send with <code>DelaySeconds</code> (up to 15 minutes), with a redrive policy for the DLQ.</p></div></details>
+<details class="q"><summary>Why not just raise the broker's max message size?</summary><div class="a">
+<p>Brokers are built for many small messages. Large messages consume broker memory, page cache and replication bandwidth, slow every consumer on the topic (even those that don't need the payload), stretch fetch and batch sizes, and hit hard limits anyway (SQS 256 KB). They're also copied per subscriber and per replay. Object storage is cheap, durable and built for blobs. A claim check keeps the broker fast and lets only consumers that need the payload fetch it.</p></div></details>
+<details class="q"><summary>What order should upload and publish happen in, and why?</summary><div class="a">
+<p>Upload first, then publish. If the publish fails after upload, you have an orphan object that lifecycle rules delete: harmless. If you publish first and the upload fails or is slow, consumers receive a reference to nothing. When the publish must be atomic with a DB change, upload first, then write the reference into an outbox row in the same transaction.</p></div></details>
+<details class="q"><summary>How do you decide payload retention for claim checks?</summary><div class="a">
+<p>The object must live at least as long as any consumer might need it: message retention, plus the DLQ retention and the longest replay window, plus a margin. If Kafka keeps 7 days and you might replay the DLQ within 14, keep payloads for 30. Use immutable unique keys so replays fetch the same version. Balance against cost and data-protection rules (PII deletion obligations).</p></div></details>
+<details class="q"><summary>How do you implement priorities on a broker that doesn't support them?</summary><div class="a">
+<p>Use separate queues per class (<code>high</code>, <code>normal</code>, <code>low</code>). Run dedicated workers on <code>high</code> so urgent work always has capacity, and shared workers that poll high first or use weighted polling (say 80/20). Keep the number of classes small. Govern who may enqueue to high. Keep prefetch low on shared workers so they don't hoard low-priority messages.</p></div></details>
+<details class="q"><summary>How do you prevent starvation of low-priority work?</summary><div class="a">
+<p>Weighted fair polling (low still gets a guaranteed share, say 20%), a small dedicated pool for low, or aging: promote messages whose wait time exceeds a threshold. Monitor the oldest-message age per queue and alert on it. Under real overload, it may be correct to shed or defer low-priority work deliberately, but that should be a decision, not an accident.</p></div></details>
+<details class="q"><summary>Why can high prefetch break priority ordering?</summary><div class="a">
+<p>Prefetch means the broker pushes messages into a consumer's local buffer before it asks for them. A worker with prefetch 100 might already hold 100 low-priority messages when a high-priority one arrives; the broker's priority ordering only applies to messages still in the broker, so the urgent job waits behind the local buffer. Keep prefetch small (1 to a few) on workers that handle mixed priorities.</p></div></details>
+<details class="q"><summary>How are replies matched to requests?</summary><div class="a">
+<p>The requester generates a unique correlation ID per request and sends it with a <code>replyTo</code> address. The responder copies the correlation ID onto its reply and sends it to <code>replyTo</code>. The requester keeps a map from correlation ID to a pending future with a timeout; on receiving a reply it looks up the ID and resolves the future. Per-instance reply queues (or RabbitMQ direct reply-to) make sure replies reach the instance that's waiting.</p></div></details>
+<details class="q"><summary>What should happen to replies that arrive after the timeout?</summary><div class="a">
+<p>Discard them: the correlation ID has been removed from the pending map, so it's unknown. Log and count them, since a rising rate means the timeout or the responder needs attention. Set an expiry on the request message too, so the responder doesn't do work the caller has abandoned. Because the work might still have happened, the requester's fallback must tolerate that: make requests idempotent, or reconcile later.</p></div></details>
+<details class="q"><summary>When is request-reply over messaging better than HTTP?</summary><div class="a">
+<p>When the responder is only reachable through a broker (legacy, batch-oriented, behind a firewall that only allows outbound broker connections); when you want the broker to load-level bursts so the responder pulls at its own pace; or when responders scale as competing consumers without a load balancer. Otherwise plain HTTP or gRPC is simpler, faster and easier to debug. For long-running work, consider async HTTP (202 plus polling or a callback) instead.</p></div></details>
+<details class="q"><summary>Why is global ordering expensive?</summary><div class="a">
+<p>A single total order means a single sequential lane: one partition, one consumer, one message at a time. Throughput is capped by one consumer's speed, one slow or poison message blocks everything, and you can't scale out. Most business needs are per-entity ordering (per order, per account), which parallelises across keys. Global ordering is rarely required and usually a sign that per-key ordering or versioned events would do.</p></div></details>
+<details class="q"><summary>How do you keep per-order ordering with parallel consumers?</summary><div class="a">
+<p>Use the order ID as the routing key, so all events for one order land in the same partition, FIFO message group or session. Within a consumer, process each key sequentially (one in-flight message per key) while different keys run in parallel. Producers must also publish in order (single writer per key, Kafka's idempotent producer). Watch for hot keys, since one key can only go as fast as one lane.</p></div></details>
+<details class="q"><summary>How do consumers protect themselves against out-of-order events?</summary><div class="a">
+<p>Put a version or sequence number in each event and apply conditionally: <code>UPDATE ... WHERE id = $1 AND version &lt; $3</code>, so a stale event is a no-op. Design events to carry full state where possible, so the newest version wins regardless of arrival order. For short windows, buffer and reorder by sequence number. Model state transitions so invalid ones are rejected (you can't ship a cancelled order).</p></div></details>
+<details class="q"><summary>Where should message IDs be generated, and why?</summary><div class="a">
+<p>At the source, once, when the fact is created, ideally the outbox row ID or a business key like the PSP charge ID, and reused on every retry. If the ID is generated at send time, a producer retry creates a new ID and every downstream dedup check sees it as new. Business keys are even better because they dedupe across different producers of the same fact.</p></div></details>
+<details class="q"><summary>Why is broker-side deduplication not enough?</summary><div class="a">
+<p>Broker dedup works within a time window (SQS FIFO: 5 minutes) and only for duplicate sends. It doesn't cover a consumer that applied the effect and then crashed before acking, a replay from a DLQ, a redelivery after the window, or duplicates created upstream with different IDs. Only consumer-side idempotency, an inbox or unique constraint recorded atomically with the effect, covers all of these.</p></div></details>
+<details class="q"><summary>How do you dedupe when the side effect is an external API call?</summary><div class="a">
+<p>You can't wrap an external call in your DB transaction, so pass an idempotency key derived from the event ID to the external API (Stripe-style <code>Idempotency-Key</code>), and let the provider dedupe. Record the outcome locally after the call. If the provider has no idempotency support, record "attempting" before the call, then on retry query the provider for the result (by your reference) before calling again. Accept that some cases need reconciliation.</p></div></details>
+<details class="q"><summary>What is backpressure and why is unbounded buffering dangerous?</summary><div class="a">
+<p>Backpressure is a downstream stage signalling upstream to slow down when it can't keep up: by pulling only what it can handle, blocking on a bounded buffer, pausing, or rejecting with 429/503. Unbounded buffering looks like it absorbs bursts, but it just moves the failure: memory grows until OOM kills the process (losing everything buffered), and latency grows without limit, so the work done is often already stale or abandoned.</p></div></details>
+<details class="q"><summary>How does pull-based consumption provide natural backpressure?</summary><div class="a">
+<p>The consumer asks for the next batch only when it has finished the last one, so it never receives more than it can process. The backlog accumulates in the broker, which is built to store it durably, rather than in consumer memory. Lag becomes a visible metric you can alert and autoscale on. In push systems you get the same effect with a prefetch limit or Reactive Streams' <code>request(n)</code>.</p></div></details>
+<details class="q"><summary>How would you protect a database from a burst of streaming events?</summary><div class="a">
+<p>Put a durable buffer (Kafka/SQS) between producer and DB. Cap consumer concurrency to what the DB can absorb (pool size), and batch writes (multi-row inserts, <code>COPY</code>). Watch downstream latency and <code>pause()</code> partitions when it rises, keeping heartbeats going. Use adaptive concurrency (AIMD) rather than a fixed number. At the edge, return 429 when lag passes a limit. Autoscale consumers only within the DB's capacity, and shed or aggregate low-value events (counters can be pre-aggregated).</p></div></details>
+</section>
+
+<div class="part-label">Chapter 37 · Caching Patterns</div>
+<section id="caching" data-toc="Caching patterns"><h2>Caching patterns</h2>
+
+<p>The caching phase covered fundamentals and Redis. This chapter turns that into six patterns you choose between deliberately: <strong>cache-aside</strong>, <strong>read-through</strong>, <strong>write-through</strong>, <strong>write-behind</strong>, <strong>refresh-ahead</strong> and <strong>invalidation by events</strong>.</p>
+<p>The questions that separate them: who loads the cache on a miss (the app or the cache), when writes reach the database (now or later), and how other copies learn about a change (TTL, delete, or event).</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>An office supply drawer. Cache-aside: you check the drawer and fetch from the supply room yourself. Read-through: you ask an assistant who fetches for you. Write-through: you update the whiteboard and the logbook at the same moment. Write-behind: you jot on a notepad and copy to the logbook every few minutes. Refresh-ahead: the café brews a new pot before the old one runs dry. Event invalidation: the supplier emails every shop when a price changes.</p></div>
+
+<pre class="mermaid">
+flowchart TB
+  Q1{"Who loads on a miss?"} -->|app code| CA[Cache-aside]
+  Q1 -->|cache's loader| RT[Read-through]
+  Q2{"When do writes reach the DB?"} -->|synchronously| WT[Write-through]
+  Q2 -->|later, batched| WB[Write-behind]
+  Q3{"Hot, expensive key?"} -->|yes| RA[Refresh-ahead]
+  Q4{"Other services cache it?"} -->|yes| EV[Invalidation by events]
+</pre>
+
+<h3>1. Cache-aside (lazy loading)</h3>
+<p><strong>Problem.</strong> The product detail endpoint gets 6,000 reads/s, each a 10 ms query with three joins. The database runs hot, yet products change only a few times a day.</p>
+<p><strong>Solution.</strong> The app checks the cache first. On a miss it reads the DB, stores the result with a TTL, and returns it. On a write, it updates the DB and then <strong>deletes</strong> the cache key (after commit).</p>
+<pre><code>def get_product(pid):
+    key = f"product:{pid}"
+    if (v := r.get(key)) is not None:
+        return json.loads(v)
+    row = db.fetch_product(pid)
+    if row is not None:
+        r.set(key, json.dumps(row), ex=60 + random.randint(0, 10))   # TTL + jitter
+    return row
+
+def update_product(pid, fields):
+    db.update_product(pid, fields)   # commits
+    r.delete(f"product:{pid}")       # delete, don't update</code></pre>
+<p>Spring does this declaratively with <code>@Cacheable</code> and <code>@CacheEvict</code>. Careful: with <code>@Transactional</code> on the same method, eviction can run <em>before</em> commit depending on proxy order, so a reader can re-cache the old row. Prefer evicting after commit (a transaction event listener).</p>
+
+<div class="callout warn"><span class="lbl">The cache-aside race</span><p>Reader A misses and reads the old row from the DB. Writer B updates the DB and deletes the key. Reader A, slow, now sets the <em>old</em> row into the cache. It stays stale until TTL. Mitigations: short TTLs, a delayed second delete (delete again a few hundred ms later), or versioned writes (only set if newer).</p></div>
+
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>The default for read-heavy data that tolerates short staleness.</td>
+<td>Every miss is very expensive on a hot key (add refresh-ahead). The value must always be correct (read the DB).</td>
+<td>The race above. A failed delete leaves stale data until TTL (TTL as safety net, retries, event invalidation). Cache down → all traffic hits the DB (capacity plan; breaker around the cache). Stampedes on expiry (single-flight, locks). Cache key missing the tenant → data leak. Also cache "not found" (negative caching) so missing IDs don't hammer the DB.</td>
+</tr></tbody></table></div>
+<p>Tools: Redis/Valkey, Memcached, Caffeine/ristretto (in-process), Spring Cache, NestJS cache manager, Django cache, <code>Rails.cache</code>, <code>cachetools</code>.</p>
+
+<div class="quiz" data-id="cache-delete">
+  <p class="qq">Why does cache-aside <em>delete</em> the key on write rather than set the new value?</p>
+  <ol>
+    <li>Deleting is faster than setting in Redis</li>
+    <li data-correct>Two concurrent writers can set values in the opposite order of their DB commits, leaving the older value cached; a delete just forces the next reader to load the committed value</li>
+    <li>Setting would bypass the TTL</li>
+    <li>Delete is atomic and set is not</li>
+  </ol>
+  <div class="why"><p>With set-on-write, writer 1 commits v1, writer 2 commits v2, but writer 2's cache set lands first and writer 1's second, so the cache holds v1 forever (until TTL). Delete is idempotent and order-independent. It also avoids computing cache values for keys nobody reads. The read-side race still exists, which is why TTLs stay as a backstop.</p></div>
+</div>
+
+<div class="widget" data-widget="cache" data-title="How much does the cache actually absorb?"><p>Cache-aside only helps if the hit ratio is high. Shrink the cache, flatten the Zipf skew, then add a scan: see how LRU, LFU and FIFO hold up, and how fast the DB load climbs as the hit ratio drops.</p></div>
+
+<h3>2. Read-through</h3>
+<p><strong>Problem.</strong> Ten services each hand-roll cache-aside for the same reference data, with inconsistent TTLs and bugs.</p>
+<p><strong>Solution.</strong> The app only ever calls <code>cache.get(key)</code>. The cache is configured with a <strong>loader</strong> and fetches from the source on a miss. Like a librarian who fetches a book from storage: you never go to storage yourself. A good loading cache also <strong>deduplicates</strong> concurrent misses for the same key, so 100 simultaneous misses cause one load.</p>
+<pre><code>LoadingCache&lt;String, Tenant&gt; tenants = Caffeine.newBuilder()
+    .maximumSize(50_000).expireAfterWrite(Duration.ofMinutes(5))
+    .build(id -&gt; tenantRepository.load(id));   // concurrent misses share one load
+Tenant t = tenants.get("t_812");
+
+// Go: singleflight-backed wrapper
+v, err, _ := g.Do(key, func() (any, error) { return c.load(ctx, key) })</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>You want caching logic in one place, and free load deduplication.</td>
+<td>Loading needs request context or differs a lot by caller.</td>
+<td>Loader failures surface as cache errors (decide: stale, error or default). A slow loader blocks callers (timeouts in the loader). Unbounded caches (set a size limit).</td>
+</tr></tbody></table></div>
+<p>Tools: Caffeine/Guava <code>LoadingCache</code>, Hazelcast MapLoader, Apache Ignite, Ehcache, NCache, DynamoDB DAX, custom wrappers with singleflight.</p>
+
+<div class="quiz" data-id="cache-rt">
+  <p class="qq">100 requests miss the same key at the same instant on a Caffeine <code>LoadingCache</code>. How many times does the loader run?</p>
+  <ol>
+    <li>100: each miss triggers its own load</li>
+    <li data-correct>Once: the other 99 callers wait on the same in-flight load and get its result</li>
+    <li>Zero: Caffeine returns null on a miss</li>
+    <li>Twice: once for the first caller and once to refresh</li>
+  </ol>
+  <div class="why"><p>Load deduplication (single-flight) is a key benefit of read-through over naive cache-aside, where 100 misses become 100 DB queries: a stampede. Note it's per process; across 50 instances you can still get 50 loads, so hot keys may need a distributed lock or refresh-ahead too.</p></div>
+</div>
+
+<h3>3. Write-through</h3>
+<p><strong>Problem.</strong> Users update their profile and immediately see the old one. Product wants reads to reflect writes instantly, and reads vastly outnumber writes.</p>
+<p><strong>Solution.</strong> Every write goes to the DB and then the cache, synchronously, so the cache holds the latest written value. Like updating the whiteboard and the logbook at the same moment. Write the DB first; update the cache only if the DB succeeded.</p>
+<pre><code>export async function saveProfile(userId: string, profile: Profile) {
+  const saved = await db.one(
+    "UPDATE profiles SET data=$2, version=version+1 WHERE user_id=$1 RETURNING *", [userId, profile]);
+  await redis.set(`profile:${userId}`, JSON.stringify(saved), "EX", 3600);   // after commit
+  return saved;
+}</code></pre>
+<p>Write latency = DB write + cache write. Reads come from the cache, usually paired with read-through for misses.</p>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Read-after-write freshness matters and writes are moderate.</td>
+<td>Write-heavy, rarely-read data (fills the cache with cold entries). Other writers change the DB outside the cache layer (cache goes stale anyway: use event invalidation).</td>
+<td>Cache write fails after DB commit (fall back to delete + TTL, or retry). Concurrent writers set the cache in the wrong order (set only if version is newer). Writes that bypass the layer: admin scripts, other services.</td>
+</tr></tbody></table></div>
+<p>Tools: Hazelcast/Ignite/Coherence MapStore write-through, NCache, DAX, custom code with Redis.</p>
+
+<h3>4. Write-behind (write-back)</h3>
+<p><strong>Problem.</strong> A live view counter and "last seen" timestamps update thousands of times per second. Writing each to PostgreSQL overwhelms it, but exact real-time durability isn't needed.</p>
+<p><strong>Solution.</strong> Writes hit the cache immediately and are persisted to the DB asynchronously in batches. Like a waiter jotting orders on a notepad and keying them into the till every few minutes.</p>
+<ol>
+<li>Writes update the cache and mark entries dirty, or accumulate deltas.</li>
+<li>A background worker flushes on a timer (say every 5 s) or by count, as one batch upsert.</li>
+<li>Swap out the pending set <strong>atomically</strong> so increments arriving during a flush aren't lost.</li>
+</ol>
+<pre><code>def record_view(pid):
+    r.hincrby("views:pending", pid, 1)
+
+def flush():
+    if not r.exists("views:pending"):
+        return
+    r.rename("views:pending", "views:flushing")   # atomic swap: new increments go to a fresh hash
+    deltas = r.hgetall("views:flushing")
+    db.executemany("UPDATE products SET views = views + %s WHERE id = %s",
+                   [(int(v), k.decode()) for k, v in deltas.items()])
+    r.delete("views:flushing")</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>High-volume, loss-tolerant, aggregatable writes: counters, analytics, presence.</td>
+<td><strong>Never</strong> for money, orders, or anything where losing seconds of writes is unacceptable, unless the buffer itself is durable (Kafka, a replicated log).</td>
+<td>Data loss if the cache or process crashes before flush. Flush failures pile up (retry with backoff, cap memory, merge deltas back). DB readers miss unflushed data. Flush storms (stagger, rate limit).</td>
+</tr></tbody></table></div>
+<p>Tools: Hazelcast/Ignite write-behind MapStore, Redis plus a custom flusher, Kafka as a durable buffer in front of DB writes.</p>
+
+<div class="quiz" data-id="cache-wb">
+  <p class="qq">In the flush code above, why <code>RENAME</code> the hash instead of <code>HGETALL</code> then <code>DEL</code>?</p>
+  <ol>
+    <li>RENAME is cheaper than HGETALL</li>
+    <li>DEL would also delete the products table rows</li>
+    <li data-correct>Increments that land between HGETALL and DEL would be deleted without ever being flushed; RENAME atomically moves the pending set so new increments start a fresh hash</li>
+    <li>HGETALL isn't allowed on hashes larger than 1,000 fields</li>
+  </ol>
+  <div class="why"><p>Read-then-delete is a classic lost-update window. The atomic swap (RENAME in Redis, swapping the map under a mutex in Go) means every increment lands either in the batch being flushed or in the next one. If the DB write fails, merge the batch back rather than drop it.</p></div>
+</div>
+
+<h3>5. Refresh-ahead</h3>
+<p><strong>Problem.</strong> The homepage "top categories" aggregate takes 1.5 s to compute. With cache-aside, whoever hits it right after expiry waits 1.5 s, and expiry causes load spikes.</p>
+<p><strong>Solution.</strong> Refresh popular entries in the background <em>before</em> they expire, so readers almost always get a warm value. Like a café brewing a fresh pot before the current one runs out.</p>
+<ul>
+<li><strong>On-access refresh:</strong> a read after a threshold (say 80% of TTL) returns the current value and triggers one async refresh.</li>
+<li><strong>Scheduled refresh:</strong> a job recomputes known hot keys on a timer.</li>
+<li><strong>Probabilistic early refresh (XFetch):</strong> refresh with rising probability as expiry nears, so instances don't all refresh at once.</li>
+<li>Pair with <strong>stale-while-revalidate</strong>: if refresh fails, keep serving the old value for a grace period, bounded by a hard TTL.</li>
+</ul>
+<pre><code>// Caffeine: serve old value while reloading asynchronously after 48 s; hard limit at 120 s
+LoadingCache&lt;String, Aggregate&gt; agg = Caffeine.newBuilder()
+    .refreshAfterWrite(Duration.ofSeconds(48))
+    .expireAfterWrite(Duration.ofSeconds(120))
+    .build(key -&gt; computeAggregate(key));
+
+// Redis: soft expiry inside the value; one refresher via SET NX lock
+if (Date.now() &gt; softExp &amp;&amp; (await redis.set(`${key}:refresh`, "1", "EX", 30, "NX"))) {
+  compute().then((nv) =&gt; redis.set(key, JSON.stringify({ v: nv, softExp: Date.now() + 48_000 }), "EX", 120))
+           .catch(() =&gt; {});   // keep serving the old value
+}</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Hot, expensive keys.</td>
+<td>Long-tail keys: you'd waste work refreshing data nobody reads.</td>
+<td>Refreshing too many keys (cost). Refresh storms (lock per key). Repeated refresh failures masked forever by stale serving (hard TTL plus an alert on refresh failures).</td>
+</tr></tbody></table></div>
+
+<div class="quiz" data-id="cache-ra">
+  <p class="qq">The source database for "top categories" has been broken for 6 hours, yet the homepage looks fine. Which refresh-ahead safeguard was missing?</p>
+  <ol>
+    <li>A per-key refresh lock</li>
+    <li data-correct>A hard TTL and an alert on refresh failures, so stale-while-revalidate can't hide a broken source indefinitely</li>
+    <li>Probabilistic early refresh</li>
+    <li>A larger cache</li>
+  </ol>
+  <div class="why"><p>Serving stale on refresh failure is a feature, but it must be bounded. Caffeine's <code>expireAfterWrite(120s)</code> next to <code>refreshAfterWrite(48s)</code> is that bound. And you alert on refresh errors so humans know the source is down long before users notice anything.</p></div>
+</div>
+
+<h3>6. Cache invalidation by events</h3>
+<p><strong>Problem.</strong> Pricing owns prices. Catalog, cart and search each cache them. When pricing changes a price, the other caches serve the old one for up to an hour.</p>
+<p><strong>Solution.</strong> The owner publishes change events reliably (outbox or CDC). Every service that caches the data subscribes and deletes or updates its entries. Like a supplier emailing all shops when a price changes.</p>
+<pre class="mermaid">
+flowchart TB
+  P[Pricing writes] --> DB[(Pricing DB)] -->|outbox / CDC| T[price-changed topic]
+  T --> C[Catalog: DEL keys]
+  T --> K[Cart: DEL price keys]
+  T --> S[Search: update field]
+  T --> N[CDN purge by tag]
+</pre>
+<ol>
+<li>Emit <code>PriceChanged {sku, newPrice, version}</code> through the outbox or CDC.</li>
+<li>Each consumer maps the event to its keys or tags and deletes them, or writes the new value if the event carries full state and a version.</li>
+<li>Keep TTLs as a backstop.</li>
+<li>For in-process (L1) caches on many instances, <strong>broadcast</strong>: Redis Pub/Sub, a fanout exchange, or a Kafka consumer per instance with a unique group.</li>
+<li>Version writes so an old event can't overwrite a newer value: set only if <code>event.version &gt; cached.version</code>.</li>
+</ol>
+<pre><code>-- Lua compare-and-set: apply only newer versions
+local cur = redis.call('HGET', KEYS[1], 'v')
+if (not cur) or tonumber(ARGV[1]) &gt; tonumber(cur) then
+  redis.call('HSET', KEYS[1], 'v', ARGV[1], 'price', ARGV[2]); redis.call('EXPIRE', KEYS[1], 3600); return 1
+end
+return 0</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Several services cache data another owns and staleness windows matter.</td>
+<td>Short TTLs are acceptable: then don't build this.</td>
+<td>Lost invalidations (non-durable pub/sub, consumer down) → TTL backstop and durable topics. Out-of-order events → versions. Invalidation storms (a bulk price update deletes millions of keys) → batch, rate limit, or bump a namespace version. Key-mapping bugs → prefer tags or namespaces.</td>
+</tr></tbody></table></div>
+<p>Tools: outbox/CDC (Debezium), Kafka/SNS/Pub/Sub/RabbitMQ fanout, Redis Pub/Sub, Redis 6+ <code>CLIENT TRACKING</code> (server tells clients when keys they read change), CDN purge APIs with tags.</p>
+
+<div class="quiz" data-id="cache-l1">
+  <p class="qq">You run 50 instances, each with an in-process Caffeine cache of prices. A Kafka invalidation consumer uses a single shared consumer group. What goes wrong?</p>
+  <ol>
+    <li>Nothing: Kafka delivers every event to every instance</li>
+    <li data-correct>Each event reaches only one of the 50 instances, so 49 local caches stay stale</li>
+    <li>Events are processed 50 times and prices are updated 50 times</li>
+    <li>The consumer group rebalances constantly</li>
+  </ol>
+  <div class="why"><p>One consumer group means competing consumers: each event to one member. L1 invalidation needs broadcast: a unique group per instance, Redis Pub/Sub, or a fanout exchange. The common design is one group-based consumer that handles L2 (Redis) and CDN purges, then broadcasts to all L1s.</p></div>
+</div>
+
+<h3>Choosing among caching patterns</h3>
+<div class="tbl"><table><thead><tr><th>Pattern</th><th>Read freshness</th><th>Write latency</th><th>Data-loss risk</th><th>Complexity</th><th>Typical use</th></tr></thead><tbody>
+<tr><td>Cache-aside</td><td>Stale up to TTL / invalidation</td><td>DB only</td><td>None</td><td>Low</td><td>Default for read-heavy data</td></tr>
+<tr><td>Read-through</td><td>Same as cache-aside</td><td>DB only</td><td>None</td><td>Low–medium</td><td>Shared loaders, reference data</td></tr>
+<tr><td>Write-through</td><td>Fresh after own writes</td><td>DB + cache</td><td>None</td><td>Medium</td><td>Read-after-write UX</td></tr>
+<tr><td>Write-behind</td><td>Fresh in cache</td><td>Very low</td><td>Yes, unless durable buffer</td><td>Medium–high</td><td>Counters, telemetry</td></tr>
+<tr><td>Refresh-ahead</td><td>Mostly fresh, no miss spikes</td><td>n/a</td><td>None</td><td>Medium</td><td>Hot, expensive keys</td></tr>
+<tr><td>Invalidation by events</td><td>Near real time across services</td><td>n/a</td><td>None (durable events)</td><td>Medium–high</td><td>Cross-service caches</td></tr>
+</tbody></table></div>
+
+<div class="sort" data-id="cache-sort" data-title="Which caching pattern fits?" data-bins="Cache-aside|Write-through|Write-behind|Refresh-ahead|Event invalidation">
+  <p>Pick the best primary pattern for each case.</p>
+  <ul>
+    <li data-bin="Cache-aside">Product pages: 6,000 reads/s, products edited a few times a day, 60 s staleness is fine<span class="note">The default for read-heavy, staleness-tolerant data.</span></li>
+    <li data-bin="Write-through">A user edits their profile and must see the change on the next page load<span class="note">Read-after-write freshness with moderate writes.</span></li>
+    <li data-bin="Write-behind">Video view counters incremented 20,000 times a second<span class="note">Loss-tolerant, aggregatable writes batched to the DB.</span></li>
+    <li data-bin="Refresh-ahead">A 1.5 s dashboard aggregate shown on every homepage hit<span class="note">Hot and expensive: never let a user pay for the miss.</span></li>
+    <li data-bin="Event invalidation">Cart, catalog and search all cache prices owned by the pricing service<span class="note">Cross-service caches need the owner to announce changes.</span></li>
+    <li data-bin="Write-behind">"Last seen" presence timestamps for millions of users<span class="note">Losing a few seconds of presence is harmless.</span></li>
+  </ul>
+</div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="cache-stale-price" data-title="Customers see old prices after a sale starts">
+  <div class="step" data-step="start">
+    <p>09:00 a sale starts: pricing updates 40,000 SKUs. At 09:10 support reports carts showing pre-sale prices. Catalog pages show the new price. Cart caches prices in Redis with a 1-hour TTL and listens to Redis Pub/Sub channel <code>price-changed</code>. The cart invalidator pods restarted at 08:59 in a deploy. What's your diagnosis?</p>
+    <button data-go="ttl">The TTL is too long; set it to 5 minutes</button>
+    <button data-go="lost">The invalidations were published while the cart invalidators were restarting, and Redis Pub/Sub doesn't store them</button>
+    <button data-go="flush">Redis is out of memory; restart it</button>
+  </div>
+  <div class="step" data-step="ttl" data-end="meh"><p>A shorter TTL narrows the window, but it treats the symptom: invalidations are being lost, and they will be again on every deploy. It also raises the DB load on cache misses. TTLs are the backstop, not the mechanism.</p></div>
+  <div class="step" data-step="flush" data-end="bad"><p>Nothing points at memory: catalog's Redis works and cart reads succeed, they're just stale. Restarting Redis wipes every cache at peak sale traffic, sending all reads to the DB at once: a self-made stampede.</p></div>
+  <div class="step" data-step="lost">
+    <p>Right: Redis Pub/Sub is fire-and-forget, so messages sent while no subscriber is connected vanish. What do you do now, and what's the lasting fix?</p>
+    <button data-go="good">Now: bump the cart price namespace version (<code>price:v8:*</code>) so all old keys are ignored, rate-limited. Lasting: consume a durable Kafka topic fed by the pricing outbox, with versioned compare-and-set writes, and keep the TTL as backstop</button>
+    <button data-go="keys">Now: run <code>KEYS price:*</code> and delete them in one command</button>
+    <button data-go="poll">Lasting: have cart poll the pricing API every second for all SKUs</button>
+  </div>
+  <div class="step" data-step="good" data-end="good"><p>A namespace bump invalidates everything in one cheap operation (no scan of millions of keys), and the cache refills gradually through normal misses. Moving to a durable topic means an invalidator that's down simply resumes from its offset. Versioned writes stop a delayed old event from overwriting a newer price. The TTL still limits damage from any bug left over.</p></div>
+  <div class="step" data-step="keys" data-end="bad"><p><code>KEYS</code> is O(N) and blocks Redis's single thread while it walks the whole keyspace, so every client stalls for seconds at peak traffic. Then a mass delete sends all cart reads to the DB at once. Use <code>SCAN</code> in batches, or better, a namespace bump.</p></div>
+  <div class="step" data-step="poll" data-end="meh"><p>It would be fresh, but polling 40,000 SKUs a second from every cart pod puts constant load on pricing to learn about changes that happen a few times a day. Events exist precisely to avoid this.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Stale value persists until TTL after an update</td><td>Cache-aside read race, or delete ran before commit</td><td>Evict after commit; delayed second delete; versioned set</td></tr>
+<tr><td>DB spikes every minute on the same key</td><td>Hot key expiring; stampede</td><td>Single-flight, refresh-ahead, TTL jitter</td></tr>
+<tr><td>View counts lower than expected after a pod crash</td><td>Write-behind buffer in memory</td><td>Accept loss, or use a durable buffer (Kafka)</td></tr>
+<tr><td>One tenant sees another tenant's data</td><td>Cache key missing the tenant ID</td><td>Tenant in every key; review key builders</td></tr>
+<tr><td>Redis pauses during a bulk price change</td><td>Millions of DELs or <code>KEYS</code></td><td>Namespace version bump; batched, rate-limited deletes</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><p>Start with cache-aside, delete-on-write and a jittered TTL, and only add machinery when a measured problem asks for it: refresh-ahead for the two or three hot expensive keys, write-through when the product needs read-your-writes, event invalidation when another team owns the data. Always ask "what happens when the cache is empty, wrong or down?" A cache is a copy, and every copy needs a rule for how it learns it's wrong.</p></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Cache-aside</div><div>App checks cache, loads DB on miss, sets with TTL. On write: update DB, then delete the key after commit.</div></div>
+  <div class="fc"><div>Read-through</div><div>Cache owns a loader; callers only call get. Bonus: concurrent misses share one load.</div></div>
+  <div class="fc"><div>Write-through</div><div>Write DB then cache synchronously. Fresh reads after your own writes; slower writes.</div></div>
+  <div class="fc"><div>Write-behind</div><div>Write to cache now, flush to DB in batches later. Fast, but loses unflushed data on crash.</div></div>
+  <div class="fc"><div>Refresh-ahead</div><div>Recompute hot keys before expiry so no reader pays the miss. Bound it with a hard TTL and alerts.</div></div>
+  <div class="fc"><div>Event invalidation</div><div>Owner publishes changes via outbox/CDC; cachers delete or version-set. TTL stays as backstop.</div></div>
+  <div class="fc"><div>Namespace version bump</div><div>Invalidate millions of keys at once by changing a prefix version instead of deleting each key.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Why delete instead of update the cache on writes?</summary><div class="a">
+<p>Updates can be applied out of order: two writers commit v1 then v2, but their cache sets land v2 then v1, leaving v1 cached until TTL. Delete is idempotent and order-independent: the next reader loads whatever is committed. It also avoids building cache values (sometimes expensive joins) for keys that may never be read again. The trade-off is one extra miss after each write, which is negligible for read-heavy data.</p></div></details>
+<details class="q"><summary>Describe the cache-aside race condition and two mitigations.</summary><div class="a">
+<p>Reader A misses and reads the old row. Writer B updates the DB and deletes the key. Reader A, delayed (GC pause, slow network), then sets the old row in the cache, which stays stale until TTL. Mitigations: (1) short TTLs to bound the window; (2) a delayed second delete, deleting again a few hundred milliseconds after the write; (3) versioned writes, storing a version with the value and only setting if newer (Lua compare-and-set); (4) event-driven invalidation that also catches it. Also make sure eviction runs after commit, not before.</p></div></details>
+<details class="q"><summary>What happens when the cache cluster fails?</summary><div class="a">
+<p>With cache-aside, every read becomes a DB read. If the cache absorbed 95% of 6,000 reads/s, the DB suddenly goes from 300 to 6,000 queries/s and likely falls over: a cascading failure. Defences: size the DB (or replicas) to survive some cache loss; put a circuit breaker and short timeouts around the cache so the app doesn't hang on it; use an in-process L1 cache to absorb hot keys; rate-limit or shed load to the DB; warm the cache gradually on recovery; and run the cache replicated across zones.</p></div></details>
+<details class="q"><summary>How does read-through differ from cache-aside?</summary><div class="a">
+<p>In cache-aside, application code does the miss handling: check, load, set. In read-through, the cache is configured with a loader and the application only calls <code>get</code>; the cache loads on a miss. Read-through centralises the logic (consistent TTLs, no per-service bugs) and usually deduplicates concurrent loads. Cache-aside is more flexible when loading needs request context or differs by caller.</p></div></details>
+<details class="q"><summary>What does a loading cache do when 100 requests miss the same key at once?</summary><div class="a">
+<p>It runs the loader once. The first miss starts the load; the other 99 callers attach to the same in-flight future and get the same result (or the same error). That's single-flight, and it prevents a local stampede. It's per process, though: 50 instances can still produce 50 loads, so very hot keys may also need refresh-ahead or a distributed lock.</p></div></details>
+<details class="q"><summary>What's the latency cost of write-through?</summary><div class="a">
+<p>Each write pays for the DB write plus the cache write, sequentially (DB first, then cache only on success). The cache write is usually sub-millisecond on Redis, so the cost is small compared to the DB, but it adds a dependency on the write path: if the cache is slow or down, writes slow down unless you treat the cache write as best-effort (delete on failure, rely on TTL). The pay-off is that reads right after writes are fresh.</p></div></details>
+<details class="q"><summary>How do concurrent writes cause stale data in write-through, and how do versions help?</summary><div class="a">
+<p>Two requests update the same profile: A commits version 5, B commits version 6, but B's cache set happens before A's, so the cache ends with version 5. Storing the row's version with the cached value and using a compare-and-set (only write if the incoming version is greater than the cached one) makes the cache converge on the newest committed version, whatever the arrival order.</p></div></details>
+<details class="q"><summary>What are the risks of write-behind? When is it acceptable?</summary><div class="a">
+<p>Risks: data loss if the cache or process dies before flushing; the DB lags the truth, so anything reading the DB directly sees old data; failed flushes accumulate and can exhaust memory; flushes can arrive as bursts on the DB. It's acceptable for high-volume, loss-tolerant, aggregatable data: view counters, analytics, presence, rate-limit stats. It's not acceptable for money or orders, unless the buffer itself is durable and replicated (Kafka), at which point it's really an event log.</p></div></details>
+<details class="q"><summary>How do you avoid losing increments during a flush?</summary><div class="a">
+<p>Swap the pending buffer atomically before reading it: <code>RENAME views:pending views:flushing</code> in Redis, or swap the map under a mutex in-process. New increments go to a fresh buffer while the old one is flushed. Apply deltas (<code>views = views + n</code>) rather than absolute values. If the DB write fails, merge the batch back into the pending buffer (or keep the flushing key and retry) rather than dropping it.</p></div></details>
+<details class="q"><summary>How does refresh-ahead reduce tail latency?</summary><div class="a">
+<p>With plain expiry, the unlucky request that arrives right after expiry pays the full recompute (1.5 s in the example), which shows up in p99, and many requests may recompute at once. Refresh-ahead recomputes in the background before expiry, while readers keep getting the current value, so no user request ever waits for the miss. It also smooths load because refreshes are spread out and deduplicated per key.</p></div></details>
+<details class="q"><summary>How do you prevent refresh-ahead from hiding a broken data source?</summary><div class="a">
+<p>Combine the soft refresh with a hard TTL (Caffeine <code>expireAfterWrite</code> alongside <code>refreshAfterWrite</code>), so stale data eventually expires and errors surface. Emit metrics and alert on refresh failures and on the age of served values. Optionally label responses as stale. Serving stale for a bounded grace period is a feature; serving it forever silently is an outage you don't know about.</p></div></details>
+<details class="q"><summary>How do you keep caches in several services consistent with the data owner?</summary><div class="a">
+<p>The owner publishes change events reliably, using an outbox or CDC so no change is missed, to a durable topic. Each caching service consumes them, maps events to its keys or tags, and deletes or version-sets. Versions handle reordering; TTLs are the backstop for lost or buggy invalidations; durable topics mean a consumer that was down catches up. For bulk changes, use namespace version bumps instead of millions of deletes. Accept that it's eventually consistent: near real time, not instant.</p></div></details>
+<details class="q"><summary>How do you invalidate in-process caches across 50 instances?</summary><div class="a">
+<p>Broadcast, not compete. Every instance must receive every invalidation: subscribe each instance to Redis Pub/Sub (accepting it's non-durable, with a short L1 TTL as backstop), give each instance its own Kafka consumer group, or bind a per-instance queue to a fanout exchange. Commonly, a single durable consumer handles L2 and CDN, then fans out to L1s via Pub/Sub. Redis 6+ client-side caching with <code>CLIENT TRACKING</code> lets the server notify clients directly.</p></div></details>
+<details class="q"><summary>How do versions prevent stale overwrites from out-of-order events?</summary><div class="a">
+<p>Each change carries a monotonically increasing version from the owner (a row version or sequence). The cache stores the version with the value, and updates via compare-and-set: apply only if the event's version is greater than the cached one (a Lua script in Redis). If version 7 arrives after version 8, it's ignored. Deletes don't have this problem, but version-set lets you push new values without a miss.</p></div></details>
+</section>
+
+<div class="part-label">Chapter 38 · Resilience Patterns</div>
+<section id="resilience" data-toc="Resilience patterns"><h2>Resilience patterns</h2>
+
+<p>An earlier phase explained timeouts, retries, breakers and bulkheads as mechanisms. Here they become eight patterns with a focus on <em>when</em> to apply each and how they stack: retry with backoff and jitter, timeout, circuit breaker, bulkhead, fallback, load shedding, graceful degradation and health checks.</p>
+<p>The common thread: a failure in one dependency must not consume the resources everything else needs. Most big outages are not the first failure, they're the amplification that follows: retry storms, thread exhaustion, mass restarts.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A ship in a storm. Timeouts are the captain refusing to wait forever for a reply. Retries with jitter are crew members trying again at staggered times. The circuit breaker is closing a valve to a flooded line. Bulkheads are watertight compartments. Fallback is the spare radio. Load shedding is turning away passengers so the boat doesn't sink. Graceful degradation is emergency lighting. Health checks are the doctor deciding who rests and who works.</p></div>
+
+<h3>How the patterns combine</h3>
+<p>A call to an important dependency, from the outside in:</p>
+<pre class="mermaid">
+flowchart LR
+  E["Edge: shed / rate limit"] --> B["Bulkhead: bound concurrency"]
+  B --> CB["Circuit breaker: fail fast"]
+  CB --> R["Retry: few, jittered, budgeted"]
+  R --> T["Timeout per attempt, within deadline"]
+  T --> D[(Dependency)]
+  CB -.open.-> F["Fallback: stale / default / defer"]
+  F --> G["Graceful degradation in UI"]
+</pre>
+<p>Health checks sit beside all this: orchestrators route around truly broken instances without amplifying shared failures.</p>
+
+<div class="order" data-id="res-stack" data-title="Order the resilience layers">
+  <p>Put the layers in order from the outermost (closest to the incoming request) to the innermost (closest to the dependency call).</p>
+  <ol><li>Load shedding / rate limiting at the edge</li><li>Bulkhead bounding concurrent calls</li><li>Circuit breaker failing fast if broken</li><li>Retry with jitter and a budget</li><li>Timeout on each attempt</li></ol>
+  <div class="why"><p>Reject excess work before spending anything on it; then cap how much of your capacity this dependency can take; then skip the call entirely if it's known broken; only then retry, and every individual attempt has its own timeout within the overall deadline. Fallback and degradation handle whatever comes back as failure.</p></div>
+</div>
+
+<h3>1. Retry with exponential backoff and jitter</h3>
+<p><strong>Problem.</strong> During a 15-second DB failover, 40,000 requests fail. Clients retry immediately, three times each, exactly as the new primary comes up. It's flooded and falls over. The outage lasts 12 minutes instead of 15 seconds.</p>
+<p><strong>Solution.</strong> Retry transient failures a limited number of times, waiting exponentially longer, with randomness so clients don't retry in sync. Like a stadium emptying: everyone at the gate at once and nobody moves; staggered, it flows.</p>
+<ol>
+<li>Classify: retry only transient errors (timeout, 503, connection reset), and only idempotent operations or ones with idempotency keys. Never 4xx validation or auth errors.</li>
+<li>Delay with <strong>full jitter</strong>: <code>random(0, min(cap, base × 2^attempt))</code>, or <strong>decorrelated jitter</strong>: <code>min(cap, random(base, prev × 3))</code>.</li>
+<li>Respect <code>Retry-After</code>.</li>
+<li>Stop at max attempts, when the <strong>retry budget</strong> is spent (e.g. retries ≤ 10% of requests), or when the caller's deadline is near.</li>
+<li>Retry at <strong>one layer only</strong>. Three layers retrying 3 times each is 27 calls per user request.</li>
+</ol>
+<pre><code>def retry(fn, attempts=3, base=0.1, cap=2.0, retryable=(TimeoutError, ConnectionError)):
+    for n in range(attempts):
+        try:
+            return fn()
+        except retryable:
+            if n == attempts - 1:
+                raise
+            time.sleep(random.uniform(0, min(cap, base * 2 ** n)))   # full jitter</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Transient network or server errors on idempotent calls.</td>
+<td>Validation or auth errors; overload signals without backoff; non-idempotent operations without keys; tight loops inside already-retried layers.</td>
+<td>Retry storms (no jitter, many layers). Duplicate side effects. Blowing the user's deadline. Masking real outages (alert on retry rate).</td>
+</tr></tbody></table></div>
+<p>Tools: Resilience4j Retry, Polly, tenacity/stamina, cockatiel, failsafe-go, AWS SDK "standard"/"adaptive" retry modes, Envoy/Istio retry policies with budgets, gRPC retry policy.</p>
+
+<div class="widget" data-widget="backoff" data-title="Retry storm vs jitter"><p>Start with immediate retries and watch the recovering server get buried. Switch to exponential, then exponential with jitter, and compare how quickly the load falls below capacity.</p></div>
+
+<div class="quiz" data-id="res-jitter">
+  <p class="qq">You already use exponential backoff (100 ms, 200 ms, 400 ms). Why add jitter?</p>
+  <ol>
+    <li>To make the total wait shorter</li>
+    <li data-correct>Clients that failed together would otherwise retry together, in synchronised waves that hit the recovering server at the same instants</li>
+    <li>Jitter makes retries idempotent</li>
+    <li>Jitter is only needed when there's no circuit breaker</li>
+  </ol>
+  <div class="why"><p>Backoff alone spaces out each client's retries, but 40,000 clients that failed at the same moment still all retry at +100 ms, +300 ms, +700 ms: three spikes. Randomising the delay spreads them across the window so the load is smooth. Shorter total wait is not the goal; spreading load is.</p></div>
+</div>
+
+<h3>2. Timeout</h3>
+<p><strong>Problem.</strong> A tax-calculation API sometimes hangs for minutes. Checkout's HTTP client has no timeout; worker threads pile up waiting, and checkout stops responding entirely.</p>
+<p><strong>Solution.</strong> Bound every remote wait. When the limit hits, give up, free the resources and handle the failure. A kitchen timer instead of standing by the oven forever.</p>
+<ol>
+<li>Set connect, read and overall timeouts on every client: HTTP, gRPC, DB, cache, queue.</li>
+<li>Derive values from measured latency (above p99) and the caller's budget.</li>
+<li><strong>Propagate deadlines</strong> (gRPC deadlines, Go <code>context.Context</code>, headers) so downstream knows how much time is left.</li>
+<li>Cancel downstream work when the caller gives up.</li>
+</ol>
+<pre><code>ctx, cancel := context.WithTimeout(r.Context(), 400*time.Millisecond)
+defer cancel()
+req, _ := http.NewRequestWithContext(ctx, http.MethodPost, taxURL, body)
+resp, err := httpClient.Do(req)   // context.DeadlineExceeded on timeout
+
+-- Database-side guardrails
+SET statement_timeout = '2s';
+SET lock_timeout = '1s';</code></pre>
+<p>Use it <strong>always</strong>, for every remote call; the only question is the value. Failure modes: infinite library defaults; inner timeouts longer than the caller's (wasted work); too tight (false failures during GC or cold caches); timing out without cancelling server-side work.</p>
+
+<div class="quiz" data-id="res-timeout">
+  <p class="qq">Checkout has a 2 s deadline. It calls inventory (timeout 5 s), which calls the DB (statement timeout 10 s). What's wrong?</p>
+  <ol>
+    <li>Nothing: inner timeouts should be longer to avoid false failures</li>
+    <li data-correct>Inner timeouts exceed the caller's: after checkout gives up at 2 s, inventory and the DB keep working for up to 10 s on a result nobody will read</li>
+    <li>The DB timeout should be shorter than 2 s and the others removed</li>
+    <li>Timeouts should all be equal to 2 s</li>
+  </ol>
+  <div class="why"><p>Timeouts should shrink as you go deeper, ideally by propagating the remaining deadline. Otherwise abandoned work keeps consuming threads and DB connections during exactly the overload that caused the timeout. Equal timeouts are wrong too: each layer needs time to handle the failure of the one below.</p></div>
+</div>
+
+<h3>3. Circuit breaker</h3>
+<p><strong>Problem.</strong> Recommendations has been erroring for 10 minutes. Every homepage request still waits 1 s for it to time out, adding latency for users and load on a service trying to recover.</p>
+<p><strong>Solution.</strong> Track failures per dependency. Past a threshold, <strong>open</strong> the circuit and fail fast for a while; then let a few trial calls test recovery. Like an electrical breaker that trips to protect the house.</p>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> Closed
+  Closed --> Open: failure or slow-call rate over threshold
+  Open --> HalfOpen: after wait duration
+  HalfOpen --> Closed: trial calls succeed
+  HalfOpen --> Open: a trial call fails
+</pre>
+<ol>
+<li><strong>Closed:</strong> calls flow; outcomes recorded in a sliding window.</li>
+<li><strong>Open:</strong> when the failure (or slow-call) rate reaches the threshold over a minimum number of calls, reject immediately (<code>CallNotPermitted</code>) and use the fallback.</li>
+<li><strong>Half-open:</strong> after the wait, allow N trial calls; close if they succeed, re-open if not.</li>
+<li>Scope per dependency, or per host or endpoint.</li>
+</ol>
+<pre><code>CircuitBreaker cb = CircuitBreaker.of("recs", CircuitBreakerConfig.custom()
+    .failureRateThreshold(50).slowCallDurationThreshold(Duration.ofMillis(300)).slowCallRateThreshold(50)
+    .minimumNumberOfCalls(20).waitDurationInOpenState(Duration.ofSeconds(20))
+    .permittedNumberOfCallsInHalfOpenState(5).build());
+List&lt;Item&gt; items = Try.ofSupplier(CircuitBreaker.decorateSupplier(cb, () -&gt; recsClient.forUser(id)))
+    .recover(t -&gt; List.of()).get();</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Remote dependencies that can fail independently.</td>
+<td>In-process calls. (Without a meaningful fail-fast path it still protects your resources.)</td>
+<td>Never opens (errors not counted, volume threshold too high). Opens on client 4xx errors (count only 5xx and timeouts). A global breaker hides partial failures (scope per host/region). Flapping (tune windows). All instances open together then probe together (jitter the wait).</td>
+</tr></tbody></table></div>
+<p>Tools: Resilience4j, Polly, opossum, cockatiel, sony/gobreaker, pybreaker; Envoy/Istio outlier detection (ejects individual bad hosts); Hystrix (maintenance mode).</p>
+
+<div class="widget" data-widget="breaker" data-title="Trip the breaker"><p>Break the dependency and watch the breaker open after the failure threshold. Then heal it and watch half-open trial calls close the circuit again.</p></div>
+
+<div class="quiz" data-id="res-cb4xx">
+  <p class="qq">A partner API returns 400s because one client sends malformed requests. Should those trip your circuit breaker to that API?</p>
+  <ol>
+    <li>Yes: any failure means the dependency is unhealthy</li>
+    <li data-correct>No: 4xx means the request was wrong, not that the dependency is failing; count only 5xx, timeouts and connection errors</li>
+    <li>Yes, but with a higher threshold</li>
+    <li>Only 404s should count</li>
+  </ol>
+  <div class="why"><p>If client errors trip the breaker, one buggy caller can cut every user off from a healthy dependency. A 429 is the exception worth thinking about: it's an overload signal, better handled by backing off with <code>Retry-After</code> than by counting as a plain failure.</p></div>
+</div>
+
+<h3>4. Bulkhead</h3>
+<p><strong>Problem.</strong> The reporting endpoint calls a slow analytics service. Under load, report requests take all 200 server threads, and simple order lookups queue behind them.</p>
+<p><strong>Solution.</strong> Partition resources (threads, connections, pods, clusters) so a slowdown in one part can't exhaust what others need. Watertight compartments in a hull.</p>
+<pre class="mermaid">
+flowchart TB
+  I[Incoming requests] --> RT{Route by work type}
+  RT --> O["Orders pool: 120 slots"] --> ODB[(Orders DB, 40 conns)]
+  RT --> R["Reports pool: 20 slots"] --> A[Analytics service]
+  RT --> AD["Admin pool: 10 slots"]
+  R -.full.-> X["429 / 503 quickly"]
+</pre>
+<pre><code>// Semaphore bulkhead: reject immediately when full
+var reportsSem = make(chan struct{}, 20)
+func withReportsBulkhead(fn func() error) error {
+    select {
+    case reportsSem &lt;- struct{}{}:
+        defer func() { &lt;-reportsSem }()
+        return fn()
+    default:
+        return ErrBulkheadFull
+    }
+}</code></pre>
+<p>At infrastructure level: separate Deployments and node pools for critical versus batch traffic, separate DB replicas, or whole cells.</p>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Workloads of different importance share resources.</td>
+<td>The cost is idle capacity: one compartment's spare slots can't help another, so size carefully.</td>
+<td>Too small (rejecting under normal load). Too many tiny pools. Hidden shared resources (all pools still share one DB or one event loop). Unbounded queueing inside the bulkhead.</td>
+</tr></tbody></table></div>
+<div class="grid2"><div><h4>Thread-pool bulkhead</h4><p>Own threads per dependency; caller can time out and walk away; isolates blocking calls. Costs context switches and memory; harder with async code.</p></div><div><h4>Semaphore bulkhead</h4><p>Just a counter on the caller's thread; cheap; fits async and event loops. Can't abandon a stuck call on its own, so pair it with timeouts.</p></div></div>
+
+<h3>5. Fallback</h3>
+<p><strong>Problem.</strong> When pricing fails, the product page shows a 500, even though a 5-minute-old price would be fine for browsing (prices are re-checked at checkout).</p>
+<p><strong>Solution.</strong> On failure, return an alternative chosen <em>in advance, with product owners</em>: stale cached, static default, simpler algorithm, alternative provider, deferred (queue it, notify later), or an explicit error. Like a restaurant's set menu when the à la carte kitchen is overwhelmed.</p>
+<pre><code>async function priceFor(sku: string) {
+  try { return { ...(await pricingBreaker.fire(sku)), stale: false }; }
+  catch {
+    const cached = await redis.get(`lastprice:${sku}`);
+    if (cached) return { ...JSON.parse(cached), stale: true };   // UI: "as of 10:42"
+    return { amount: null, stale: true };                         // UI: "Price unavailable"
+  }
+}</code></pre>
+<ul>
+<li>Label degraded responses so the UI can show it and metrics can count it.</li>
+<li><strong>Never fake success</strong> for operations with real-world consequences: payments, orders.</li>
+<li>Don't fall back onto another fragile dependency: chains of fallbacks fail too.</li>
+</ul>
+<p>Failure modes: fallback silently in use for days (alert on fallback rate); stale shown as fresh; fallback path never tested; fallback overloads another system (all traffic shifts to a backup provider with low limits).</p>
+
+<div class="quiz" data-id="res-fallback">
+  <p class="qq">The payment provider times out. Which fallback is acceptable?</p>
+  <ol>
+    <li>Return "payment successful" and reconcile later</li>
+    <li>Use the last successful payment result for that user</li>
+    <li data-correct>Return a clear error (or queue the order as "payment pending" and tell the user), never pretending it succeeded</li>
+    <li>Retry 10 times without backoff until it works</li>
+  </ol>
+  <div class="why"><p>For correctness-critical writes, a guess is worse than an error. A deferred fallback is fine only if it's honest: the order is marked pending and the user is told. Fake success creates shipped-but-unpaid orders and angry finance teams.</p></div>
+</div>
+
+<h3>6. Load shedding</h3>
+<p><strong>Problem.</strong> A flash sale sends 5× normal traffic. The service accepts everything; latency climbs to 30 s; every request times out: 0% success. Rejecting 40% quickly would have let 60% succeed.</p>
+<p><strong>Solution.</strong> When overloaded, reject some requests <strong>early and cheaply</strong>, lowest priority first, so the rest succeed. A nightclub bouncer limiting entry so people inside can still move.</p>
+<ol>
+<li>Detect overload with a fast signal: in-flight requests, <strong>queue wait time</strong>, event-loop lag, downstream latency. CPU averages lag behind.</li>
+<li>Classify by priority: endpoint, tenant tier, a gateway header.</li>
+<li>Reject low priority first, at the edge or before expensive work, with <code>503</code> + <code>Retry-After</code>.</li>
+<li>Prefer adaptive limits (latency-based AIMD) over fixed numbers.</li>
+<li>Drop requests whose deadline has already passed.</li>
+</ol>
+<pre><code>app.use((req, res, next) =&gt; {
+  const lagMs = h.mean / 1e6;                      // event-loop delay
+  const overloaded = inflight &gt; 400 || lagMs &gt; 100;
+  if (overloaded &amp;&amp; !CRITICAL.has(req.path)) {      // /v1/checkout, /v1/payments exempt
+    return res.status(503).set("Retry-After", "2").json({ title: "Server busy, please retry" });
+  }
+  inflight++; res.on("finish", () =&gt; inflight--); next();
+});</code></pre>
+<p>Failure modes: shedding too late (lagging signal); shedding critical traffic (misconfigured priority); retry storms from shed clients (they must back off); health checks failing under shedding → orchestrator restarts pods → even less capacity (keep health checks cheap and exempt).</p>
+<p>Tools: Envoy adaptive concurrency and overload manager, Netflix concurrency-limits, gRPC max concurrent streams, API gateways, Lambda reserved concurrency, Kubernetes priority classes; Google's criticality-based shedding is described in the SRE books.</p>
+
+<div class="widget" data-widget="queueing" data-title="Why accepting everything fails" data-rate="90" data-svc="100" data-workers="10"><p>Push the arrival rate past capacity and watch latency go vertical as utilisation nears 100%. Shedding is how you keep utilisation on the flat part of the curve.</p></div>
+
+<div class="quiz" data-id="res-shed">
+  <p class="qq">How does load shedding differ from rate limiting?</p>
+  <ol>
+    <li>They're the same thing configured in different places</li>
+    <li>Rate limiting protects the server; load shedding protects clients</li>
+    <li data-correct>Rate limiting enforces per-client fairness quotas regardless of server state; load shedding reacts to the server's own overload and drops the least important work</li>
+    <li>Load shedding only applies to background jobs</li>
+  </ol>
+  <div class="why"><p>A rate limit says "you get 600 requests a minute" even when the server is idle. Shedding says "I'm overloaded right now, so recommendations get 503s and checkout gets served", even if every client is within its quota. You need both.</p></div>
+</div>
+
+<h3>7. Graceful degradation</h3>
+<p><strong>Problem.</strong> During a partial search-cluster outage, the entire app shows an error page because the header's search box component throws.</p>
+<p><strong>Solution.</strong> Design features in layers so that, when dependencies fail, non-essential features switch off or simplify while core functions keep working. Emergency lighting: not pretty, but people find the exits.</p>
+<div class="tbl"><table><thead><tr><th>Level</th><th>Experience</th></tr></thead><tbody>
+<tr><td>0</td><td>Full experience</td></tr>
+<tr><td>1</td><td>No personalised recommendations; generic lists</td></tr>
+<tr><td>2</td><td>Search uses DB prefix match instead of the search cluster</td></tr>
+<tr><td>3</td><td>Read-only mode: browse and view orders, no edits</td></tr>
+<tr><td>4</td><td>Static status page from the CDN</td></tr>
+</tbody></table></div>
+<ol>
+<li>Classify features: core (place order, pay), important (search), nice-to-have (recommendations, live counters).</li>
+<li>For each, define the degraded behaviour and its trigger (breaker open, error rate, manual flag).</li>
+<li>Build kill switches with feature flags to turn off expensive features fast.</li>
+<li>Make UIs resilient: each component handles its own data failure (React error boundaries).</li>
+<li>Practise switching levels in game days.</li>
+</ol>
+<pre><code>const searchMode = await flags.getStringValue("search-mode", "full");   // full | db-prefix | off
+if (searchMode === "off") return res.status(503).json({ title: "Search temporarily unavailable" });
+if (searchMode === "db-prefix") return res.json(await db.prefixSearch(q, 20));
+try { return res.json(await searchService.query(q)); }
+catch { return res.json({ items: await db.prefixSearch(q, 20), degraded: true }); }</code></pre>
+<p>Failure modes: the degraded path was never tested; degraded mode left on forever (alerts and owners); dependencies hidden in "core" paths (map them); <strong>the flag service itself is down</strong> (cache flag values locally with safe defaults).</p>
+
+<h3>8. Health checks</h3>
+<p><strong>Problem.</strong> Kubernetes kept restarting healthy pods whenever the DB was slow, because the liveness probe checked the DB. A 30-second DB blip became a 10-minute outage as every pod restarted and cold-started at once.</p>
+<p><strong>Solution.</strong> Cheap, well-defined endpoints that tell orchestrators and load balancers whether an instance is <em>alive</em> (restart it?) and <em>ready</em> (send it traffic?), without making shared dependencies a single point of failure. A nurse checks a pulse (alive) separately from deciding whether you're fit for work (ready).</p>
+<div class="tbl"><table><thead><tr><th>Check</th><th>Question</th><th>Includes</th><th>On failure</th></tr></thead><tbody>
+<tr><td>Liveness <code>/livez</code></td><td>Is the process stuck?</td><td>Event loop / threads respond. <strong>No DB or cache checks.</strong></td><td>Restart container</td></tr>
+<tr><td>Readiness <code>/readyz</code></td><td>Should I get traffic?</td><td>Startup warm-up done, not draining, local resources OK. Shared deps only with care.</td><td>Removed from endpoints, no restart</td></tr>
+<tr><td>Startup</td><td>Has a slow app finished booting?</td><td>Same as liveness, longer allowance</td><td>Holds liveness off until done</td></tr>
+<tr><td>Deep <code>/health/deps</code></td><td>Are DB, cache, queue OK?</td><td>Dependency status</td><td>Dashboards and alerts only</td></tr>
+</tbody></table></div>
+<pre><code>livenessProbe:  { httpGet: { path: /livez,  port: 8080 }, periodSeconds: 10, failureThreshold: 3 }
+readinessProbe: { httpGet: { path: /readyz, port: 8080 }, periodSeconds: 5,  failureThreshold: 2 }
+startupProbe:   { httpGet: { path: /livez,  port: 8080 }, periodSeconds: 5,  failureThreshold: 30 }  # up to 150 s
+
+// set ready=true after warm-up; set false on SIGTERM before draining</code></pre>
+<p>Failure modes: liveness checks dependencies (mass restarts); readiness flips every instance out at once (no capacity left); slow or expensive health endpoints; probe timeouts too tight under GC; health endpoints exposed publicly (information leak).</p>
+
+<div class="quiz" data-id="res-live">
+  <p class="qq">The database is slow for 30 seconds. Your <code>/readyz</code> checks the DB on all 40 pods. What happens?</p>
+  <ol>
+    <li>Pods restart, which fixes the DB connection pool</li>
+    <li data-correct>All 40 pods go unready together, the load balancer has nowhere to send traffic, and users get errors even for pages that didn't need the DB</li>
+    <li>Only the pods with broken connections are removed</li>
+    <li>Nothing: readiness failures are only logged</li>
+  </ol>
+  <div class="why"><p>Readiness on a <em>shared</em> dependency makes every instance fail together. Sometimes that's what you want (fail over to another region), but usually it's better to stay ready and degrade per request (fallbacks, breakers). Restarts would be the liveness version of this mistake, which is even worse.</p></div>
+</div>
+
+<h3>Which pattern fits?</h3>
+<div class="sort" data-id="res-sort" data-title="Pick the resilience pattern" data-bins="Timeout|Circuit breaker|Bulkhead|Load shedding|Fallback">
+  <p>Which pattern is the primary fix for each problem?</p>
+  <ul>
+    <li data-bin="Timeout">An HTTP client with no limit waits 4 minutes on a hung tax API<span class="note">Every remote call needs a bound on waiting.</span></li>
+    <li data-bin="Circuit breaker">Recs has failed for 10 minutes, yet every request still waits for its 1 s timeout<span class="note">Known-broken dependency: fail fast, probe later.</span></li>
+    <li data-bin="Bulkhead">Slow report generation consumes all 200 threads and blocks order lookups<span class="note">Separate resource pools per work class.</span></li>
+    <li data-bin="Load shedding">5× flash-sale traffic drives latency to 30 s and success to 0%<span class="note">Reject some early so the rest succeed.</span></li>
+    <li data-bin="Fallback">The pricing service is down but a 5-minute-old price is fine for browsing<span class="note">Serve a stale, labelled price instead of a 500.</span></li>
+    <li data-bin="Bulkhead">A batch job and the user API share one node pool and DB connection pool<span class="note">Isolate them in separate pools or deployments.</span></li>
+  </ul>
+</div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Layer</th><th>Tools</th><th>Good for</th></tr></thead><tbody>
+<tr><td>In-process library</td><td>Resilience4j (Java), Polly (.NET), opossum / cockatiel (Node), tenacity / pybreaker (Python), failsafe-go, gobreaker</td><td>Per-call control, fallbacks with business meaning</td></tr>
+<tr><td>Proxy / mesh</td><td>Envoy, Istio, Linkerd: retries with budgets, timeouts, outlier detection, adaptive concurrency</td><td>Uniform policy across polyglot services</td></tr>
+<tr><td>Platform</td><td>Kubernetes probes and priority classes, API gateways, Lambda reserved concurrency</td><td>Health routing, edge shedding, isolation</td></tr>
+<tr><td>Product</td><td>Feature flags (LaunchDarkly, Unleash, Flagsmith, OpenFeature), React error boundaries, CDN <code>stale-if-error</code></td><td>Degradation and kill switches</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="res-failover" data-title="A 15-second failover becomes a 12-minute outage">
+  <div class="step" data-step="start">
+    <p>02:14. The primary DB fails over; the new primary is up 15 seconds later. But at 02:20 the API is still at 80% errors, and the new primary shows 100% CPU with 9,000 active connections (normal: 600). Logs are full of <code>retrying (attempt 3/3)</code> from the API, the BFF and the mobile SDK. What do you do first?</p>
+    <button data-go="scale">Fail over again to a bigger DB instance</button>
+    <button data-go="shed">Cut the incoming load: shed non-critical routes at the gateway and disable retries in the BFF via a flag</button>
+    <button data-go="restart">Restart all API pods to reset their connections</button>
+  </div>
+  <div class="step" data-step="scale" data-end="bad"><p>Another failover means another 15 seconds of errors, which every layer retries, and the new instance faces the same synchronised storm from cold. The DB isn't undersized; it's being multiplied: 3 layers × 3 attempts = up to 27 calls per user request.</p></div>
+  <div class="step" data-step="restart" data-end="bad"><p>All pods cold-start together and open fresh connection pools at the same instant, a thundering herd at the DB. Clients keep retrying through the restart. You've added a capacity dip to an overload problem.</p></div>
+  <div class="step" data-step="shed">
+    <p>Errors drop to 20% within a minute and DB connections fall to 1,400; by 02:24 it has recovered. In the postmortem, what's the most important change?</p>
+    <button data-go="good">Retry at one layer only, with full jitter, a retry budget and deadline checks; add a breaker around the DB client and cap pool sizes</button>
+    <button data-go="more">Increase max retries to 5 so fewer requests fail during failovers</button>
+    <button data-go="bigger">Buy a DB instance twice the size</button>
+  </div>
+  <div class="step" data-step="good" data-end="good"><p>This removes the amplification. One layer retries (usually the one closest to the dependency that knows idempotency), jitter spreads the attempts, a budget caps retries to a fraction of traffic so a real outage can't multiply load, and deadline checks stop retrying work the user already abandoned. A breaker fails fast while the DB is down, and bounded pools make 9,000 connections impossible. Next failover: 15 seconds of errors, then recovery.</p></div>
+  <div class="step" data-step="more" data-end="bad"><p>More retries means even more amplification: 3 layers × 5 = 125 attempts per request in the worst case. The next failover will be longer, not shorter.</p></div>
+  <div class="step" data-step="bigger" data-end="meh"><p>A bigger DB might survive the next storm, at a permanent cost, but the storm is unbounded: traffic grows and the amplification grows with it. Fix the retry behaviour first; size from normal peak plus headroom.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Brief blip becomes a long outage</td><td>Synchronised retries at many layers</td><td>One layer, jitter, budget</td></tr>
+<tr><td>Threads exhausted, service unresponsive</td><td>No timeout on a hanging dependency</td><td>Timeouts on every client; deadline propagation</td></tr>
+<tr><td>Every pod restarts during a DB blip</td><td>Liveness probe checks the DB</td><td>Shallow liveness; deep checks for dashboards only</td></tr>
+<tr><td>Fast path slowed by a slow feature</td><td>Shared thread/connection pool</td><td>Bulkhead per work class</td></tr>
+<tr><td>Fallback used for a week unnoticed</td><td>No metric or alert on fallback rate</td><td>Count and alert on degraded responses</td></tr>
+<tr><td>Kill switch didn't work in the incident</td><td>Flag service down too, or path untested</td><td>Local flag cache with safe defaults; game days</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><p>Circuit breakers and bulkheads protect <em>your</em> resources; fallbacks protect <em>users</em>; shedding and degradation keep the core alive. But most of the work is deciding with product people what "degraded" means for each feature, and testing it before you need it. A fallback path that has never run in production is a hypothesis, not a pattern. And every retry is extra load during the worst possible moment, so budget it.</p></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Full jitter formula</div><div><code>random(0, min(cap, base × 2^attempt))</code>. Spreads synchronised retries across the window.</div></div>
+  <div class="fc"><div>Retry budget</div><div>A cap on retries as a fraction of requests (e.g. 10%), so retries can't multiply load during a real outage.</div></div>
+  <div class="fc"><div>Deadline propagation</div><div>Pass the remaining time budget downstream (gRPC deadlines, context) so inner calls never outlive the caller.</div></div>
+  <div class="fc"><div>Breaker states</div><div>Closed (counting), Open (fail fast), Half-open (a few trial calls decide).</div></div>
+  <div class="fc"><div>Bulkhead</div><div>Separate bounded pools per work class so one slow dependency can't drain shared threads or connections.</div></div>
+  <div class="fc"><div>Load shedding vs rate limiting</div><div>Shedding reacts to server overload by priority; rate limiting enforces per-client quotas.</div></div>
+  <div class="fc"><div>Liveness vs readiness</div><div>Liveness: restart if stuck, never checks deps. Readiness: remove from traffic, no restart.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Why add jitter to exponential backoff?</summary><div class="a">
+<p>Failures are correlated: when a dependency blips, thousands of clients fail at the same instant. With deterministic backoff they all retry at the same offsets, producing synchronised spikes exactly when the dependency is recovering, which can knock it over again. Jitter randomises each delay (full jitter: uniform between 0 and the backoff ceiling), turning spikes into a smooth spread. AWS's analysis showed full or decorrelated jitter finishing work with far fewer calls than plain exponential backoff.</p></div></details>
+<details class="q"><summary>What's a retry budget?</summary><div class="a">
+<p>A limit on retries relative to normal traffic, for example "retries may add at most 10% to requests", tracked per client or per dependency with a token bucket. When the dependency is briefly flaky, there are few failures and retries fit in the budget. When it's down, failures exceed the budget, retries stop, and load stays near 1× instead of 3× or more. Envoy and Finagle implement it; it's the guard rail that stops retries from turning an outage into a meltdown.</p></div></details>
+<details class="q"><summary>Why should only one layer retry?</summary><div class="a">
+<p>Retries multiply: if the client, the BFF and the API each retry 3 times, one user action can become 27 calls to the database. During an outage that's 27× load on the struggling system. It also blows user deadlines because nested retries stack their waits. Pick one layer, usually the one closest to the failing dependency that knows whether the operation is idempotent, and have the others fail fast or pass a "don't retry" signal.</p></div></details>
+<details class="q"><summary>How do you choose a timeout value?</summary><div class="a">
+<p>Start from data: the dependency's latency distribution. Set the timeout a bit above p99 (or p99.9) of healthy latency, so normal slow requests succeed but hung ones are cut off. Then check it against the caller's budget: it must fit, with room for a retry or fallback, inside the caller's own deadline. Set connect timeouts short (hundreds of ms), and use per-operation values: a search query and a report export deserve different limits. Revisit as latency changes, and watch the timeout rate.</p></div></details>
+<details class="q"><summary>What is deadline propagation?</summary><div class="a">
+<p>Passing the absolute deadline (or remaining time) with each request down the call chain, so every service knows how long the original caller will wait. gRPC does it natively; in Go it's <code>context.Context</code>; over HTTP a header. Each hop sets its timeouts from the remaining budget and drops work whose deadline has passed. That prevents wasted work for abandoned requests and keeps inner timeouts shorter than outer ones automatically.</p></div></details>
+<details class="q"><summary>Explain the three states of a circuit breaker.</summary><div class="a">
+<p>Closed: normal operation; calls go through and outcomes are recorded in a sliding window. Open: once the failure or slow-call rate crosses a threshold (over a minimum number of calls), calls are rejected immediately without touching the dependency, and the fallback runs; this protects both your threads and the dependency's recovery. Half-open: after a wait, a small number of trial calls are allowed; if they succeed the breaker closes, if any fail it re-opens. Jitter the wait so a fleet of instances doesn't probe in sync.</p></div></details>
+<details class="q"><summary>Should 4xx responses trip the breaker?</summary><div class="a">
+<p>Generally no. A 4xx means the request was wrong (validation, auth, not found), not that the dependency is unhealthy; counting it lets one buggy caller cut everyone off. Count 5xx, timeouts, connection failures and slow calls. 429 deserves special handling: it's an overload signal, so back off honouring <code>Retry-After</code>, and possibly count it toward a breaker if it persists.</p></div></details>
+<details class="q"><summary>How does Envoy's outlier detection relate to circuit breaking?</summary><div class="a">
+<p>Outlier detection is circuit breaking per host: Envoy watches each upstream instance for consecutive 5xx or gateway errors (or latency outliers) and ejects that host from the load-balancing pool for a period, increasing on repeat. Traffic goes to the healthy hosts. An application circuit breaker usually acts on the whole dependency. They complement each other: outlier detection handles one bad pod, the breaker handles the whole service being down. Envoy's own "circuit breakers" setting is actually a connection and request limit, closer to a bulkhead.</p></div></details>
+<details class="q"><summary>Give an example where a bulkhead prevents a cascading failure.</summary><div class="a">
+<p>An API serves orders and reports from one 200-thread pool. The analytics service behind reports slows to 30 s per call. Without a bulkhead, report requests pile up until all 200 threads wait on analytics, and order lookups, which don't touch analytics, time out: the whole API is down because of one non-critical dependency. With a 20-slot bulkhead for reports, at most 20 threads wait; the 21st report request gets a fast 503, and orders keep their 120 slots and their own DB pool.</p></div></details>
+<details class="q"><summary>Thread-pool vs semaphore bulkheads: trade-offs?</summary><div class="a">
+<p>A thread-pool bulkhead runs the call on a dedicated pool; the caller can time out and return while the worker thread stays stuck, so isolation is strong, even against calls that ignore timeouts. It costs memory, context switches and a hand-off, and fits poorly with async or reactive code. A semaphore bulkhead is a counter checked on the caller's thread: cheap and async-friendly, but the caller's thread is blocked for the duration, so it relies on the call having a working timeout. Use semaphores by default in async stacks, thread pools for blocking legacy clients.</p></div></details>
+<details class="q"><summary>How do you choose a fallback for a failing dependency?</summary><div class="a">
+<p>Decide per use case, with the product owner, before the incident. Ask: is an approximate answer better than none? Options in order of preference: stale cached data (labelled), a static or generic default, a simpler local algorithm, an alternative provider (check its capacity), deferring the work (queue it and notify), or an explicit error. Label degraded responses, measure fallback rate and alert on it, test the path regularly, and make sure the fallback doesn't depend on something equally fragile.</p></div></details>
+<details class="q"><summary>When is returning an error better than a fallback?</summary><div class="a">
+<p>When a wrong answer has real-world consequences: payments, placing orders, balances, permissions, anything legally or financially binding. Faking success or guessing creates silent corruption that's much more expensive than a visible error. Also when the fallback would mislead (stale data presented as current for a decision), or when the fallback itself would overload another system. A clear error, or an honest "pending" state, lets the user and the system recover correctly.</p></div></details>
+<details class="q"><summary>What's the difference between rate limiting and load shedding?</summary><div class="a">
+<p>Rate limiting is about fairness: per-client quotas enforced whatever the server's state, so one tenant can't hog capacity. Load shedding is about survival: when the server itself is overloaded, it drops the least important work, whoever sent it, so critical work keeps succeeding. A client within its quota can still be shed; a client over quota is limited even if the server is idle. Production systems need both.</p></div></details>
+<details class="q"><summary>What signals would you use to detect overload?</summary><div class="a">
+<p>Fast, leading signals: in-flight (concurrent) requests against a limit, time spent waiting in the queue before work starts, event-loop lag in Node, thread-pool saturation, and downstream latency. Queue wait time is the most direct: if requests wait 100 ms before starting, you're past capacity. CPU averages lag and smooth over spikes, so use them only as a secondary signal. Adaptive limiters (AIMD on latency) turn these into a concurrency limit automatically.</p></div></details>
+<details class="q"><summary>Why is serving 60% better than serving 100% badly?</summary><div class="a">
+<p>Past capacity, queueing makes latency rise steeply for every request. When latency exceeds client timeouts, the server finishes work nobody is waiting for: goodput drops to near zero even though it's 100% busy, and clients retry, adding load. Rejecting 40% quickly and cheaply keeps the accepted requests inside their deadlines, so 60% get real, useful responses, and the rejected 40% get a fast signal to back off and retry later.</p></div></details>
+<details class="q"><summary>How would you design an e-commerce site to degrade gracefully?</summary><div class="a">
+<p>Classify features: core (browse product, cart, checkout, payment), important (search, order history), nice-to-have (recommendations, reviews, live stock counters). Map each feature's dependencies. Define degraded levels: drop personalisation, then search via DB prefix match, then read-only mode, then a static CDN status page. Wire each to triggers (breaker open, error rate, manual flag) with kill switches whose values are cached locally. Make each UI component handle its own failure with error boundaries. Protect checkout with bulkheads and shedding priority. Practise the levels in game days.</p></div></details>
+<details class="q"><summary>What is a kill switch and how do you make sure it works during an incident?</summary><div class="a">
+<p>A kill switch is a feature flag that turns off an expensive or failing feature instantly, without a deploy. To trust it: cache flag values locally with safe defaults so a flag-service outage doesn't disable the switch; make sure flipping it requires no dependency that might be down; document it in runbooks with an owner; test it regularly in game days or by flipping it in production off-peak; and alert if a switch is left on, so degraded mode doesn't become permanent.</p></div></details>
+<details class="q"><summary>What's the difference between liveness and readiness?</summary><div class="a">
+<p>Liveness asks "is this process stuck beyond repair?" and failing it makes the orchestrator restart the container. Readiness asks "should this instance receive traffic right now?" and failing it removes the instance from load-balancer endpoints without a restart: during warm-up, while draining on shutdown, or when it temporarily can't serve. Liveness should be shallow; readiness can reflect local state. Startup probes give slow-booting apps time before liveness applies.</p></div></details>
+<details class="q"><summary>Why shouldn't liveness check the database?</summary><div class="a">
+<p>Because the DB is shared. If it's slow, every pod's liveness fails at the same time and Kubernetes restarts all of them. Restarting doesn't fix the DB; it drops in-flight work, causes cold starts and a reconnection storm against a struggling DB, and turns a 30-second blip into a long outage. Liveness should only detect problems a restart actually fixes, like a deadlocked process.</p></div></details>
+<details class="q"><summary>How do health checks interact with graceful shutdown?</summary><div class="a">
+<p>On SIGTERM, the app sets readiness to false first, so the load balancer and Kubernetes endpoints stop sending new requests. It keeps serving in-flight requests and waits long enough for endpoint removal to propagate (a short preStop sleep helps), then closes listeners, drains queues and connections, and exits within the termination grace period. Liveness must keep passing during draining, or the pod is killed mid-drain. On startup, readiness stays false until warm-up (caches, connections) completes.</p></div></details>
+</section>
+
+<div class="part-label">Chapter 39 · Service Structure Patterns</div>
+<section id="structure" data-toc="Service structure patterns"><h2>Service structure patterns</h2>
+
+<p>These patterns decide how services are arranged and how they talk to clients, to each other and to legacy systems. Two face the client (<strong>API gateway</strong>, <strong>backend for frontend</strong>), three move networking out of app code (<strong>service mesh</strong>, <strong>sidecar</strong>, <strong>ambassador</strong>), and three protect boundaries and enable change (<strong>database per service</strong>, <strong>anti-corruption layer</strong>, <strong>strangler fig</strong>).</p>
+<p>Each one solves a real problem and adds a moving part. The senior skill is knowing which problem you actually have before you add the part.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A large hotel. The gateway is reception: guests never wander into the kitchen. BFFs are concierges specialised for business travellers versus families. The mesh is the internal phone and security system every room shares. A sidecar is a personal assistant attached to one guest; an ambassador is the assistant who handles all outside calls. Database per service is each department keeping its own books. The ACL is the interpreter for foreign suppliers. The strangler fig is renovating the hotel one wing at a time while it stays open.</p></div>
+
+<pre class="mermaid">
+flowchart TB
+  M[Mobile] --> MB[Mobile BFF]
+  W[Web] --> WB[Web BFF]
+  P[Partners] --> GW[API gateway]
+  MB & WB --> GW2["Gateway: auth, limits, TLS"]
+  GW2 --> O["Orders + proxy"]
+  GW --> O
+  O --> ODB[(Orders DB)]
+  O --> ACL[Anti-corruption layer] --> ERP[Legacy ERP]
+</pre>
+
+<h3>1. API gateway</h3>
+<p><strong>Problem.</strong> The mobile app calls 14 microservices directly. Each implements authentication, rate limiting, CORS and logging slightly differently. Every service is exposed publicly, widening the attack surface, and any change to internal boundaries breaks the app.</p>
+<p><strong>Solution.</strong> One entry point in front of the services handles cross-cutting concerns (routing, TLS, authentication, rate limits, request IDs, observability) and hides the internal layout. Like hotel reception.</p>
+<ol>
+<li>Clients call one host; the gateway routes by path, host or header.</li>
+<li>It terminates TLS, validates tokens (cached JWKS keys), enforces quotas, adds request IDs and <code>traceparent</code>, normalises errors.</li>
+<li>Services trust identity headers (<code>X-Tenant-Id</code>) only from the gateway, enforced by network policy or mTLS.</li>
+<li>Config is declarative and versioned (GitOps).</li>
+</ol>
+<pre><code># Kong declarative config (excerpt)
+services:
+- name: orders
+  url: http://orders.internal:8080
+  routes: [{ name: orders-route, paths: [/v1/orders] }]
+  plugins:
+  - name: jwt
+  - name: rate-limiting
+    config: { minute: 600, policy: redis, redis_host: redis.internal }
+  - name: correlation-id
+    config: { header_name: X-Request-Id, generator: uuid }
+
+# Kubernetes Gateway API: a standard config model
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: orders }
+spec:
+  parentRefs: [{ name: public-gateway }]
+  rules:
+  - matches: [{ path: { type: PathPrefix, value: /v1/orders } }]
+    backendRefs: [{ name: orders, port: 8080 }]</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>You expose several services externally.</td>
+<td>You'd put business logic or heavy aggregation in it (a bottleneck owned by everyone), or one gateway team would block every release.</td>
+<td>Single point of failure (run redundantly across zones). Added latency (keep plugins light). Config mistakes misroute traffic (review and canary config). "God gateway" with business rules. Gateway and service both retrying.</td>
+</tr></tbody></table></div>
+<p>Tools: Kong, Apigee, AWS API Gateway, Azure API Management, Google API Gateway, Tyk, KrakenD, Apache APISIX, Envoy Gateway, NGINX, Traefik, Gloo.</p>
+
+<div class="quiz" data-id="st-gw">
+  <p class="qq">Which of these belongs in an API gateway?</p>
+  <ol>
+    <li>Applying a 10% discount for gold-tier customers</li>
+    <li data-correct>Validating the JWT signature and enforcing 600 requests/minute per client</li>
+    <li>Joining orders with invoices to build the dashboard response</li>
+    <li>Deciding whether an order can be cancelled</li>
+  </ol>
+  <div class="why"><p>Gateways own cross-cutting, business-agnostic concerns: TLS, auth, quotas, routing, IDs, logging. Discounts and cancellation rules are domain logic and belong in services. Aggregation for a specific screen belongs in a BFF. Business logic in the gateway turns it into a shared bottleneck that every team must change.</p></div>
+</div>
+
+<h3>2. Backend for frontend (BFF)</h3>
+<p><strong>Problem.</strong> The web dashboard needs rich aggregated data; mobile needs small payloads; partners need a stable versioned REST API. One general-purpose API serves none of them well, and every UI change needs negotiation with a central API team.</p>
+<p><strong>Solution.</strong> A separate backend per client <em>type</em>, owned by that client's team, which aggregates and shapes data from downstream services for that client. Like a tailor making different suits for different occasions. Described by Sam Newman (2015) from SoundCloud's experience.</p>
+<ol>
+<li>Endpoints shaped for one client's screens ("home screen data").</li>
+<li>Calls downstream services in parallel, aggregates, trims and caches.</li>
+<li>The client team owns and deploys it at their own pace.</li>
+<li>Shared business logic stays in the downstream services.</li>
+</ol>
+<pre><code>// Mobile BFF: one call for the home screen; parallel fan-out with timeouts and partial results
+app.get("/mobile/home", auth, async (req, res) =&gt; {
+  const [orders, alerts, recs] = await Promise.allSettled([
+    ordersClient.recent(req.tenantId, 5, { timeoutMs: 300 }),
+    notificationsClient.unread(req.userId, { timeoutMs: 200 }),
+    recsBreaker.fire(req.userId),
+  ]);
+  res.json({
+    orders: orders.status === "fulfilled" ? orders.value.map(compactOrder) : [],
+    unreadAlerts: alerts.status === "fulfilled" ? alerts.value.count : null,
+    recommendations: recs.status === "fulfilled" ? recs.value.slice(0, 6) : [],
+  });
+});</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Distinct client types with autonomous client teams.</td>
+<td>A single client type or a tiny team: one API is fine.</td>
+<td>Business logic duplicated across BFFs (push it down). Fan-out amplifies latency (parallelise, timeouts, partial responses). BFFs calling each other (keep them leaf-level). Proliferation (one per client type, not per screen).</td>
+</tr></tbody></table></div>
+<p>Tools: any web framework (Express, NestJS, Fastify, FastAPI, Spring WebFlux, Go), GraphQL servers as a BFF, Next.js/Remix server components as a web BFF, AWS AppSync, Apollo Router.</p>
+
+<div class="quiz" data-id="st-bff">
+  <p class="qq">The web BFF and the mobile BFF both compute "is this invoice overdue?" with slightly different rules, and customers notice. What's the fix?</p>
+  <ol>
+    <li>Merge the two BFFs into one</li>
+    <li data-correct>Move the overdue rule into the invoicing service and have both BFFs read the result</li>
+    <li>Have the mobile BFF call the web BFF</li>
+    <li>Put the rule in the API gateway</li>
+  </ol>
+  <div class="why"><p>BFFs shape data for presentation; business rules live once, in the owning service. Merging throws away the per-client benefit, BFF-to-BFF calls create coupling and latency chains, and the gateway is the wrong home for domain logic.</p></div>
+</div>
+
+<h3>3. Service mesh</h3>
+<p><strong>Problem.</strong> Forty services in five languages each implement retries, timeouts, mTLS and metrics differently, or not at all. Security requires encrypted, authenticated service-to-service traffic. Updating a resilience library across all languages takes a quarter.</p>
+<p><strong>Solution.</strong> Move service-to-service networking (mTLS, retries, timeouts, load balancing, traffic splitting, telemetry) into an infrastructure layer of proxies managed by a control plane. Like a city's centrally managed traffic lights instead of every driver negotiating each junction.</p>
+<ul>
+<li><strong>Data plane:</strong> proxies intercept each workload's traffic: sidecars per pod (classic Istio, Linkerd), shared per-node proxies plus optional L7 waypoints (Istio ambient), or eBPF (Cilium).</li>
+<li><strong>Control plane:</strong> distributes routes, policies and workload certificates (SPIFFE identities) and rotates them automatically.</li>
+<li><strong>Features:</strong> automatic mTLS, authorisation by service identity, retries/timeouts/outlier detection, canary traffic splits, fault injection, uniform golden-signal metrics. Apps must still forward trace headers.</li>
+</ul>
+<pre><code># Istio: require mTLS, and allow only checkout to call payments
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata: { name: default, namespace: prod }
+spec: { mtls: { mode: STRICT } }
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: { name: payments-allow-checkout, namespace: prod }
+spec:
+  selector: { matchLabels: { app: payments } }
+  rules:
+  - from: [{ source: { principals: ["cluster.local/ns/prod/sa/checkout"] } }]
+---
+# Canary: 10% to v2
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata: { name: pricing }
+spec:
+  hosts: [pricing]
+  http:
+  - route:
+    - { destination: { host: pricing, subset: v1 }, weight: 90 }
+    - { destination: { host: pricing, subset: v2 }, weight: 10 }</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Many services, polyglot stacks, zero-trust/mTLS requirements, and a platform team to run it.</td>
+<td>A handful of services: a shared library or plain Kubernetes may be enough.</td>
+<td>Extra latency, CPU and memory, operational complexity. Control plane outage (data plane keeps last config, but cert rotation and new pods suffer). Sidecar startup ordering. Double retries (app + mesh). Misconfigured policies block traffic (staged rollout, dry-run). Debugging opacity.</td>
+</tr></tbody></table></div>
+<p>Tools: Istio (sidecar and ambient), Linkerd (lightweight Rust micro-proxies), Cilium Service Mesh (eBPF), Consul, Kuma/Kong Mesh, Google Cloud Service Mesh. AWS App Mesh has been announced for discontinuation and Open Service Mesh is archived.</p>
+
+<div class="quiz" data-id="st-mesh">
+  <p class="qq">After adopting Istio with retries configured, does the payments service still need application-level timeouts and idempotency?</p>
+  <ol>
+    <li>No: the mesh handles retries and timeouts, so the app can drop both</li>
+    <li>It needs timeouts but not idempotency</li>
+    <li data-correct>Yes: mesh retries make duplicates <em>more</em> likely, and only the app knows which operations are safe to repeat and what its deadline means</li>
+    <li>Only if the mesh is in ambient mode</li>
+  </ol>
+  <div class="why"><p>The mesh moves mechanics into infrastructure but doesn't understand your business semantics. A proxy retrying a POST after a timeout can charge a card twice unless the app dedupes with an idempotency key. Timeouts in the app still matter for DB calls, for cancelling work, and for picking a fallback.</p></div>
+</div>
+
+<h3>4. Sidecar</h3>
+<p><strong>Problem.</strong> Every service needs to ship logs, refresh secrets from Vault and terminate mTLS. Doing that in each service's language duplicates effort and ties app releases to infrastructure changes.</p>
+<p><strong>Solution.</strong> A helper process deployed alongside each app instance, sharing its lifecycle, network namespace and volumes, providing supporting features without changing the app. Like a motorcycle sidecar. The app talks to it over <code>localhost</code> or shared files.</p>
+<p>Kubernetes <strong>native sidecars</strong> (init containers with <code>restartPolicy: Always</code>, beta in 1.29, stable in 1.33) start before the app and stop after it, fixing old ordering bugs.</p>
+<pre><code>spec:
+  initContainers:
+  - name: vault-agent
+    image: hashicorp/vault:1.18
+    restartPolicy: Always            # native sidecar: starts first, runs alongside
+    args: ["agent", "-config=/etc/vault/agent.hcl"]
+    volumeMounts: [{ name: secrets, mountPath: /vault/secrets }]
+  containers:
+  - name: app
+    image: acme/orders:1.42
+    volumeMounts: [{ name: secrets, mountPath: /vault/secrets, readOnly: true }]
+  volumes:
+  - { name: secrets, emptyDir: { medium: Memory } }</code></pre>
+<p>The app reads the rendered credentials file and watches it (fsnotify), rebuilding its DB pool when the secret rotates.</p>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Infrastructure concerns needed by many polyglot services.</td>
+<td>A library is simpler, or per-instance overhead (CPU and memory × thousands of pods) is too costly: use a node-level DaemonSet agent instead.</td>
+<td>Startup/shutdown ordering bugs (native sidecars). Resource starvation (set requests and limits). A proxy sidecar crash takes app traffic down. Version drift across the fleet (automate injection and upgrades).</td>
+</tr></tbody></table></div>
+<p>Tools: Envoy and Linkerd proxies, Fluent Bit/Vector, Vault Agent, OpenTelemetry Collector (agent mode), Dapr, Cloud SQL Auth Proxy.</p>
+
+<h3>5. Ambassador</h3>
+<p><strong>Problem.</strong> A legacy service must call a third-party SOAP API that requires request signing, retries and connection pooling. Adding all that to the old codebase is risky.</p>
+<p><strong>Solution.</strong> An ambassador is a sidecar-style proxy specialised in <strong>outbound</strong> calls to a remote service: routing, retries, auth and signing, timeouts, failover, telemetry, even protocol translation. The app just calls <code>http://localhost:9000</code>. Like an embassy: you speak your language; it handles local customs.</p>
+<pre><code># Envoy as ambassador (excerpt): local listener -&gt; external HTTPS cluster with retries
+route: { cluster: partner_api, timeout: 5s,
+         retry_policy: { retry_on: "5xx,connect-failure", num_retries: 2 } }
+clusters:
+- name: partner_api
+  type: LOGICAL_DNS
+  # endpoint api.partner.com:443, upstream TLS with sni: api.partner.com
+
+# Application code stays trivial
+resp = requests.post("http://localhost:9000/v2/orders", json=payload, timeout=6)</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Adding resilience or auth to legacy or polyglot apps calling external services.</td>
+<td>The extra hop's latency matters, or a library is easy to add.</td>
+<td>Ambassador down = all outbound calls fail (health-check it, restart policy). Hidden retries double up with app retries. Config drift.</td>
+</tr></tbody></table></div>
+<p>Tools: Envoy, NGINX, HAProxy, Dapr bindings, Cloud SQL Auth Proxy, Twemproxy/mcrouter (cache ambassadors).</p>
+
+<div class="quiz" data-id="st-amb">
+  <p class="qq">What distinguishes an ambassador from a general sidecar?</p>
+  <ol>
+    <li>An ambassador runs on a different node</li>
+    <li data-correct>An ambassador is a sidecar with one job: representing the app's outbound calls to a specific remote service</li>
+    <li>An ambassador translates domain models, a sidecar doesn't</li>
+    <li>Ambassadors only work with service meshes</li>
+  </ol>
+  <div class="why"><p>"Sidecar" is the deployment shape; "ambassador" is a role that shape can play, focused on outbound traffic. Domain-model translation is the anti-corruption layer's job; an ambassador translates protocols and adds technical concerns (signing, retries), not business meaning.</p></div>
+</div>
+
+<h3>6. Database per service</h3>
+<p><strong>Problem.</strong> Six services share one database. Catalog's schema change broke invoicing's queries. One service's slow analytics query locked tables others use. No team can change "its" tables safely.</p>
+<p><strong>Solution.</strong> Each service owns its data store privately; others get that data only through the owner's API or events, never by querying its tables. Like separate households: you ask for sugar, you don't walk into the neighbour's kitchen.</p>
+<ol>
+<li>Own schema or database and credentials per service; others have no grants.</li>
+<li>Share data through APIs (on demand) or events (consumers keep local copies of what they need: event-carried state transfer).</li>
+<li>Cross-service consistency via sagas and the outbox.</li>
+<li>Cross-service reporting goes to an analytics store fed by CDC or events (ClickHouse, BigQuery, Snowflake).</li>
+</ol>
+<div class="tbl"><table><thead><tr><th>Variant</th><th>Isolation</th><th>Cost</th></tr></thead><tbody>
+<tr><td>Private tables per service on a shared DB</td><td>Weakest: ownership by convention and grants</td><td>Lowest</td></tr>
+<tr><td>Schema per service on a shared server</td><td>Good for change; noisy-neighbour risk remains</td><td>Low</td></tr>
+<tr><td>Database server per service</td><td>Strongest</td><td>Highest</td></tr>
+</tbody></table></div>
+<pre><code>-- Enforce ownership with roles (PostgreSQL schema-per-service)
+CREATE SCHEMA invoicing AUTHORIZATION invoicing_svc;
+REVOKE ALL ON SCHEMA invoicing FROM PUBLIC;
+-- orders_svc has no grants on invoicing.*: it must use the API or events
+
+-- Invoicing's local, event-fed copy, applied only if newer
+INSERT INTO order_refs(order_id, tenant_id, supplier_id, total, version) VALUES ($1,$2,$3,$4,$5)
+ON CONFLICT (order_id) DO UPDATE SET total=EXCLUDED.total, version=EXCLUDED.version
+WHERE order_refs.version &lt; EXCLUDED.version;</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Independently deployable services with real ownership. In a modular monolith, use schema per module.</td>
+<td>The "services" always change together: merge them instead.</td>
+<td>Hidden shared access (a "read-only" query becomes a hard dependency). Duplicated data drifts (reconcile, versions). Cross-service joins in app code get slow (precompute via events). Cost of many DB instances.</td>
+</tr></tbody></table></div>
+
+<div class="quiz" data-id="st-dbps">
+  <p class="qq">Finance needs a monthly report joining orders, invoices and payments, each owned by a different service. What's the right approach?</p>
+  <ol>
+    <li>Give the reporting job read access to all three databases</li>
+    <li>Have the report call all three APIs for every row and join in memory</li>
+    <li data-correct>Feed all three into an analytics store via CDC or events, and run the report there</li>
+    <li>Merge the three services' databases</li>
+  </ol>
+  <div class="why"><p>Direct reads create hidden coupling: the next schema change silently breaks finance. Per-row API calls are slow and hammer the services. An analytics store built for joins, fed by CDC, keeps ownership intact. Merging databases undoes the pattern for a reporting need.</p></div>
+</div>
+
+<h3>7. Anti-corruption layer (ACL)</h3>
+<p><strong>Problem.</strong> A new procurement service integrates with a 15-year-old ERP whose model uses cryptic codes (<code>VND_TYP=3</code>), amounts as strings with commas, and dates as <code>DD.MM.YY</code>. These concepts leak everywhere, and the new code becomes as messy as the old.</p>
+<p><strong>Solution.</strong> A translation layer between your clean domain model and the external one, so the external model never leaks in. Like a skilled interpreter who also adapts cultural context. The term is from Eric Evans's <em>Domain-Driven Design</em> (2003).</p>
+<ol>
+<li>Define your domain model independently.</li>
+<li>Adapters call the legacy system and translate both ways: codes → enums, strings → <code>Money</code>, local time → UTC.</li>
+<li>Validate and reject garbage at the boundary.</li>
+<li>Keep every legacy-specific detail inside the ACL, which can be a module, a library or a separate service.</li>
+</ol>
+<pre><code>const KIND: Record&lt;string, Supplier["kind"]&gt; = { "1": "MANUFACTURER", "2": "DISTRIBUTOR", "3": "FARMER" };
+export function fromErpVendor(v: ErpVendorRecord): Supplier {
+  const kind = KIND[v.VND_TYP];
+  if (!kind) throw new AclError(`Unknown vendor type ${v.VND_TYP} for ${v.VND_NO}`);
+  return { id: `erp-${v.VND_NO.trim()}`, kind, name: v.VND_NM.trim(),
+           creditLimit: Money.inr(parseIndianAmount(v.CR_LMT)) };   // "1,25,000.00" -&gt; 125000.00
+}
+
+// Facade: the domain sees a port, never SOAP
+public interface SupplierDirectory { Optional&lt;Supplier&gt; find(SupplierId id); }</code></pre>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Integrating legacy or third-party systems whose models differ from yours; during strangler-fig migrations.</td>
+<td>The external model is clean and aligned with yours: just use it.</td>
+<td>ACL leaks (legacy fields passed through "for now"). ACL becomes a bottleneck service. Translation bugs (test with real legacy samples). Unknown codes crash processing (handle gracefully, alert).</td>
+</tr></tbody></table></div>
+<p>Tools: plain code with ports and adapters, Apache Camel, MuleSoft, Boomi, CDC to capture legacy changes, schema mapping libraries.</p>
+
+<h3>8. Strangler fig migration</h3>
+<p><strong>Problem.</strong> A 10-year-old monolith must be replaced. A big-bang rewrite was tried: after 18 months it still couldn't match every feature, and it was cancelled.</p>
+<p><strong>Solution.</strong> Replace the legacy system incrementally, routing one capability at a time to new code until the old system can be retired. Named by Martin Fowler (2004) after strangler fig vines that grow around a host tree until they stand alone.</p>
+<pre class="mermaid">
+flowchart LR
+  U[Users] --> F["Routing facade (gateway / proxy)"]
+  F -->|"everything else"| L[Legacy monolith]
+  F -->|"/invoices: canary 5% then 100%"| N[New invoicing service]
+  F -.shadow copy, diff logged.-> N
+  L <-.CDC during transition.-> N
+</pre>
+<p>Tenant- or flag-based routing with a shadow comparison:</p>
+<pre><code># Route by path; move endpoints one at a time
+location /api/invoices/ { proxy_pass http://invoicing-new; }    # migrated
+location /api/          { proxy_pass http://legacy-monolith; }  # everything else
+
+const useNew = await flags.isEnabled("suppliers-new", { tenantId: req.tenantId });
+if (useNew) return res.json(await newSuppliers.get(id));
+const legacyResp = await legacy.get(`/api/suppliers/${id}`);
+shadowCompare(() =&gt; newSuppliers.get(id), legacyResp).catch(() =&gt; {});   // async, never affects the user
+res.json(legacyResp);</code></pre>
+<div class="order" data-id="st-strangler" data-title="Strangling one slice">
+  <p>Put the steps of migrating one capability in order.</p>
+  <ol>
+    <li>Put a routing facade in front of the legacy system</li>
+    <li>Pick a slice with clear boundaries and high value or pain</li>
+    <li>Build the new implementation with an ACL to the legacy model</li>
+    <li>Sync data with CDC and decide the source of truth per entity</li>
+    <li>Shadow real traffic to the new service and compare responses</li>
+    <li>Shift traffic gradually by tenant or percentage, with instant rollback</li>
+    <li>Retire the legacy code path and data, then repeat</li>
+  </ol>
+  <div class="why"><p>You need control of routing before anything else, then a well-chosen slice. The new code is protected by an ACL, data is kept in sync before any traffic moves, shadowing proves correctness at no user risk, and gradual shifting proves performance. Only after 100% of traffic has moved do you delete the old path, otherwise the migration never really finishes.</p></div>
+</div>
+<div class="tbl"><table><thead><tr><th>Use when</th><th>Avoid when</th><th>Trade-offs and failure modes</th></tr></thead><tbody><tr>
+<td>Large legacy replacements where the business must keep running.</td>
+<td>Small systems that can be safely rewritten in weeks. Hard when there's no interception point: find one (UI, DB or network).</td>
+<td>Never finishing the last 20% (set retirement deadlines). Dual writes between old and new (use CDC or one source of truth per entity). Data drift (reconciliation jobs). Performance regressions hidden until full traffic (canary, shadow load). Users seeing inconsistent behaviour between paths.</td>
+</tr></tbody></table></div>
+<p>Tools: NGINX, Envoy, Kong; feature flags (LaunchDarkly, Unleash, OpenFeature); Debezium for CDC; traffic mirroring (Istio mirroring, GoReplay, Diffy-style comparison); contract tests. Inside a codebase, the equivalent is branch by abstraction.</p>
+
+<div class="quiz" data-id="st-shadow">
+  <p class="qq">What is shadow traffic in a strangler-fig migration?</p>
+  <ol>
+    <li>Sending 5% of users to the new service</li>
+    <li data-correct>Copying real requests to the new service, discarding its responses, and logging differences from the legacy response</li>
+    <li>Replaying yesterday's logs against the legacy system</li>
+    <li>Running the new service in a separate region as a standby</li>
+  </ol>
+  <div class="why"><p>Shadowing tests the new code on real production inputs with zero user impact: users always get the legacy answer. A 5% canary is the <em>next</em> step, where users do get the new response. Shadow only read paths, or make sure shadowed writes don't cause side effects.</p></div>
+</div>
+
+<h3>Which pattern solves it?</h3>
+<div class="sort" data-id="st-sort" data-title="Match the structure problem to the pattern" data-bins="API gateway|BFF|Sidecar / mesh|ACL|Strangler fig">
+  <p>Pick the pattern that addresses each problem most directly.</p>
+  <ul>
+    <li data-bin="API gateway">Fourteen services each do their own JWT checks, CORS and rate limiting<span class="note">Centralise cross-cutting edge concerns.</span></li>
+    <li data-bin="BFF">The mobile app needs 6 calls and 400 KB to render its home screen<span class="note">A client-specific backend aggregates and trims.</span></li>
+    <li data-bin="Sidecar / mesh">Security demands mTLS between 40 services written in 5 languages<span class="note">Move it into proxies managed centrally.</span></li>
+    <li data-bin="ACL">ERP vendor codes like <code>VND_TYP=3</code> are spreading through the new domain code<span class="note">Translate at the boundary so the legacy model stays out.</span></li>
+    <li data-bin="Strangler fig">A big-bang rewrite of the monolith was cancelled after 18 months<span class="note">Replace slice by slice behind a routing facade.</span></li>
+    <li data-bin="Sidecar / mesh">Every pod needs Vault secrets rendered and rotated without code changes<span class="note">A helper container next to each app.</span></li>
+  </ul>
+</div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Concern</th><th>Edge (north-south)</th><th>Inside (east-west)</th><th>Per instance</th></tr></thead><tbody>
+<tr><td>Pattern</td><td>API gateway, BFF</td><td>Service mesh</td><td>Sidecar, ambassador</td></tr>
+<tr><td>Typical tools</td><td>Kong, Apigee, AWS API Gateway, Envoy Gateway, APISIX, Traefik</td><td>Istio, Linkerd, Cilium, Consul</td><td>Envoy, Vault Agent, Fluent Bit, OTel Collector, Dapr</td></tr>
+<tr><td>Main cost</td><td>A hop and a shared config to govern</td><td>Latency, resources, platform team</td><td>CPU and memory × pods; lifecycle ordering</td></tr>
+<tr><td>Never put here</td><td>Business rules</td><td>Business semantics (idempotency)</td><td>Domain translation</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="st-migration" data-title="Strangler migration goes sideways">
+  <div class="step" data-step="start">
+    <p>You're moving <code>/api/invoices</code> from the monolith to a new invoicing service. Shadow traffic showed a 0.2% response diff, mostly rounding. The team wants to go live. To keep both databases in step, a developer proposes that the new service writes to both its own DB and the legacy DB on every change. What do you say?</p>
+    <button data-go="dual">Fine, dual writes are the simplest way</button>
+    <button data-go="cdc">Pick one source of truth per entity and sync the other side with CDC; fix the rounding diff before any canary</button>
+    <button data-go="bigbang">Switch 100% of invoices traffic tonight and fix diffs later</button>
+  </div>
+  <div class="step" data-step="dual" data-end="bad"><p>Dual writes have no atomicity: when the second write fails or times out, the two databases disagree and nothing records it. Over weeks you get drift that reconciliation has to untangle, in invoices of all things. Use one source of truth per entity with CDC (or an outbox) to propagate.</p></div>
+  <div class="step" data-step="bigbang" data-end="bad"><p>That's the big bang you were trying to avoid, just smaller. A 0.2% rounding diff on invoices means wrong amounts on real bills, and full traffic may expose performance problems shadowing never hit. Canary by tenant with instant rollback exists for exactly this.</p></div>
+  <div class="step" data-step="cdc">
+    <p>Rounding is fixed (the ACL now parses <code>"1,25,000.00"</code> correctly), CDC keeps legacy in sync, and 5% of tenants are on the new path. Six months later, 95% of endpoints are migrated but the monolith still runs "for the last few reports". What now?</p>
+    <button data-go="good">Set a retirement date with an owner, move or replace the remaining reports (often via an analytics store), and decommission the legacy DB</button>
+    <button data-go="leave">Leave it running; it's only a few reports</button>
+    <button data-go="freeze">Freeze the monolith but keep CDC running indefinitely</button>
+  </div>
+  <div class="step" data-step="good" data-end="good"><p>The last 20% is where strangler migrations go to die. Without a deadline you pay for two systems, CDC pipelines and two on-call surfaces forever, and the "few reports" keep the legacy schema frozen. Reports usually belong in an analytics store fed by events anyway. Retiring the old path is the step that turns the migration into a win.</p></div>
+  <div class="step" data-step="leave" data-end="meh"><p>It works today, but you keep the full cost of the legacy system (hosting, patching, CDC, expertise) for a sliver of value, and people start adding features to it again. Migrations that are "almost done" tend to stay that way.</p></div>
+  <div class="step" data-step="freeze" data-end="meh"><p>Better than adding features, but CDC pipelines, the legacy DB and its security patching remain a permanent operational cost and a source of drift incidents. Set a date and finish.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Every team waits on the gateway team to release</td><td>Business logic and per-team config centralised in the gateway</td><td>Self-service, GitOps route config; logic back in services or BFFs</td></tr>
+<tr><td>Payment charged twice after mesh rollout</td><td>Mesh retries + app retries on a non-idempotent call</td><td>Retry in one layer; idempotency keys</td></tr>
+<tr><td>App crashes at boot: "connection refused" to localhost</td><td>App started before the proxy sidecar</td><td>Native sidecars (<code>restartPolicy: Always</code> init containers)</td></tr>
+<tr><td>Catalog migration breaks invoicing</td><td>Shared database, hidden cross-service queries</td><td>Database per service, enforced with grants</td></tr>
+<tr><td>Legacy codes appear in new domain events</td><td>ACL leak "for now"</td><td>Translate at the boundary; reject unknown codes with alerts</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span><p>Every structural pattern trades a coupling problem for an operational one. A gateway is worth it the day you expose more than one service; a mesh is worth it only when you have the scale, the polyglot pain and a platform team; a BFF is worth it when there are distinct clients with their own teams. Database per service and the ACL are about protecting boundaries, and the strangler fig is how you change a system without stopping the business. The question is always: what does this cost us to run, and who owns it?</p></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>API gateway</div><div>One entry point for routing, TLS, auth, quotas and IDs. No business logic.</div></div>
+  <div class="fc"><div>BFF</div><div>One backend per client type, owned by that client team, shaping and aggregating data. Rules stay downstream.</div></div>
+  <div class="fc"><div>Service mesh</div><div>Proxies plus a control plane handle mTLS, retries, timeouts, traffic splits and telemetry for east-west traffic.</div></div>
+  <div class="fc"><div>Sidecar vs ambassador</div><div>Sidecar: any helper next to the app. Ambassador: a sidecar that represents outbound calls to one remote service.</div></div>
+  <div class="fc"><div>Database per service</div><div>Private data; others use the API or events. Report from an analytics store fed by CDC.</div></div>
+  <div class="fc"><div>Anti-corruption layer</div><div>Translates a legacy or foreign model into your domain at the boundary so it never leaks in.</div></div>
+  <div class="fc"><div>Strangler fig</div><div>Routing facade, one slice at a time: sync, shadow, canary, cut over, retire. Repeat.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>What should and shouldn't live in an API gateway?</summary><div class="a">
+<p>Should: cross-cutting, business-agnostic concerns. TLS termination, token validation, coarse authorisation, rate limits and quotas, routing and versioning, request IDs and trace headers, CORS, request size limits, error normalisation, access logs and metrics. Shouldn't: business rules, heavy aggregation for specific screens (that's a BFF), data transformations tied to the domain, and aggressive retries that duplicate service retries. Otherwise the gateway becomes a shared bottleneck, a release blocker and a single team's problem.</p></div></details>
+<details class="q"><summary>How do services trust identity information passed by the gateway?</summary><div class="a">
+<p>Make sure only the gateway can reach the services and set those headers: network policies so services accept traffic only from the gateway (and the mesh), mTLS with the gateway's identity verified, and stripping any client-supplied identity headers at the edge. Stronger: forward a signed token (the original JWT or a short-lived internal one) that services verify themselves, so a compromised internal caller can't forge identity. Treat plain headers from anywhere else as untrusted.</p></div></details>
+<details class="q"><summary>Why would mobile and web need different backends?</summary><div class="a">
+<p>Their needs differ: mobile wants few round trips and small payloads over unreliable networks, offline sync and backward compatibility with old app versions that stay installed for months; web wants rich, aggregated data for dashboards and changes with every deploy. One general API either over-fetches for mobile or under-serves web, and every UI change requires negotiating with a central team. A BFF per client type, owned by that client team, lets each shape its API and ship at its own pace.</p></div></details>
+<details class="q"><summary>Where should business logic live when you have BFFs?</summary><div class="a">
+<p>In the downstream domain services that own the data. BFFs do presentation work: aggregation, trimming, formatting, client-specific caching, partial responses. If two BFFs need the same rule (is this invoice overdue?), that's a sign it belongs in the owning service. Duplicating logic across BFFs causes clients to disagree, which users notice.</p></div></details>
+<details class="q"><summary>What problems does a service mesh solve, and what does it cost?</summary><div class="a">
+<p>It gives uniform, language-independent networking: automatic mTLS and workload identity, service-to-service authorisation, retries, timeouts and outlier detection, traffic splitting for canaries, fault injection and consistent golden-signal metrics, all changed by config instead of library upgrades in five languages. Costs: added latency per hop, CPU and memory for proxies, a control plane to operate and upgrade, harder debugging, startup ordering problems, and the risk of double retries. It pays off with many services, polyglot stacks, zero-trust requirements and a platform team.</p></div></details>
+<details class="q"><summary>Sidecar vs ambient/node-level proxies: trade-offs?</summary><div class="a">
+<p>Sidecars give per-pod isolation and per-workload config and resource accounting, but cost a proxy's CPU and memory in every pod, need injection and restarts to upgrade, and complicate pod startup and shutdown. Node-level (Istio ambient's ztunnel, Cilium eBPF) shares one proxy per node for L4 and mTLS, with optional L7 waypoints only where needed: much lower overhead, upgrades without restarting apps, but a shared component per node (larger blast radius, noisier neighbours) and a newer, less battle-tested model.</p></div></details>
+<details class="q"><summary>Does a mesh remove the need for application-level timeouts and idempotency?</summary><div class="a">
+<p>No. The mesh doesn't know which operations are safe to retry; its retries can duplicate a payment unless the app uses idempotency keys. The app still needs timeouts for calls the mesh doesn't proxy (DB, cache), to cancel its own work and to choose a business fallback. Configure retries in one place, usually the mesh for idempotent reads, and keep business semantics in the app.</p></div></details>
+<details class="q"><summary>What kinds of functionality belong in a sidecar?</summary><div class="a">
+<p>Infrastructure concerns that many services need independent of language: network proxying and mTLS, log shipping, metrics and trace collection (OTel Collector agent), secret fetching and rotation (Vault Agent), database auth proxies (Cloud SQL Auth Proxy), configuration reloading, and portable building blocks like Dapr. Not business logic and not domain translation.</p></div></details>
+<details class="q"><summary>Sidecar vs DaemonSet agent: when to use each?</summary><div class="a">
+<p>Sidecar when the helper needs per-pod context or isolation: the pod's network namespace (proxies), per-workload secrets, per-app config, or lifecycle tied to the app. DaemonSet (one agent per node) when the job is node-wide and generic, like collecting container logs from the node's filesystem or node metrics, because it's much cheaper across thousands of pods and upgrades without touching apps. Trade-off: a node agent is shared, so one bad workload can affect others on the node.</p></div></details>
+<details class="q"><summary>How is an ambassador different from a general sidecar?</summary><div class="a">
+<p>A sidecar is a deployment shape: any helper process alongside the app. An ambassador is a specific role: a proxy that handles the app's outbound communication with a particular remote service, adding auth or signing, retries, timeouts, pooling, failover and telemetry so the app simply calls localhost. Other sidecars do unrelated jobs (log shipping, secrets).</p></div></details>
+<details class="q"><summary>Give a use case for an ambassador with a legacy application.</summary><div class="a">
+<p>A legacy Java 6 app must call a partner API that now requires TLS 1.3, HMAC request signing and retries with backoff. Changing the old codebase is risky. Deploy Envoy (or a small custom proxy) next to it listening on <code>localhost:9000</code>: the app keeps sending plain HTTP, and the ambassador adds TLS, signing, timeouts, retries, a circuit breaker and metrics. Watch for retry duplication with any app retries and health-check the ambassador.</p></div></details>
+<details class="q"><summary>Why shouldn't services share a database?</summary><div class="a">
+<p>The schema becomes a hidden API with no versioning: one team's migration breaks another team's queries. Services can't be deployed or scaled independently, one service's slow query locks tables others need, ownership of data and invariants is unclear, and you can't change the storage technology for one service. You get a distributed monolith: the cost of microservices with the coupling of a monolith.</p></div></details>
+<details class="q"><summary>How does a service get data owned by another service?</summary><div class="a">
+<p>Two ways. Query the owner's API on demand, which is simple and always fresh, but couples availability and adds latency. Or subscribe to the owner's events and keep a local copy of just the fields it needs (event-carried state transfer), which is fast and resilient but eventually consistent, so it needs versioned upserts and occasional reconciliation. Writes that span services use sagas and the outbox. Never read the other service's tables.</p></div></details>
+<details class="q"><summary>How do you run reports across many service databases?</summary><div class="a">
+<p>Feed each service's data into an analytics store (ClickHouse, BigQuery, Snowflake) via CDC (Debezium) or published events, and run the joins there. Reports don't touch operational databases, the store is built for big scans and joins, and ownership stays intact. Treat the replicated schemas as contracts (versioned events or data contracts) so service changes don't silently break reports.</p></div></details>
+<details class="q"><summary>What problem does an anti-corruption layer solve?</summary><div class="a">
+<p>It stops a foreign or legacy model from leaking into your domain. Without it, cryptic codes, odd formats and the external system's concepts spread through new code, which inherits the legacy system's mess and breaks whenever the external system changes. The ACL translates at the boundary (codes to enums, strings to Money, local time to UTC), validates input, and isolates all knowledge of the external system, so your domain model stays clean and changes in the legacy system touch one place.</p></div></details>
+<details class="q"><summary>Where should an ACL live: library, module, or service?</summary><div class="a">
+<p>Start as a module inside the consuming service (adapters behind a domain port): simplest, no extra hop, easy to test. Extract it into a shared library if several services integrate with the same legacy system the same way. Make it a separate service only when it needs its own scaling, caching, credentials or deployment cadence, or many services consume the translated model, accepting the cost of another hop and the risk of it becoming a bottleneck.</p></div></details>
+<details class="q"><summary>How does the strangler fig pattern reduce migration risk?</summary><div class="a">
+<p>It replaces the system in small, reversible steps instead of one big switch. Each slice is shadowed against real traffic, rolled out gradually by tenant or percentage, and can be rolled back instantly at the routing facade. The business keeps running on the legacy system throughout, value is delivered after each slice instead of after years, and lessons from early slices improve later ones. The big risks of a rewrite (missing features, data surprises, performance at full load) surface early and small.</p></div></details>
+<details class="q"><summary>How do you keep data consistent between legacy and new systems during migration?</summary><div class="a">
+<p>Decide a single source of truth per entity at each stage, and when it flips. Propagate changes from the source of truth to the other side with CDC (Debezium) or an outbox, sometimes both directions during transition, with loop prevention. Avoid application dual writes, which drift on partial failure. Run reconciliation jobs that compare the two sides and alert on differences. Version records so late updates don't overwrite newer ones.</p></div></details>
+<details class="q"><summary>What's shadow traffic and why is it useful?</summary><div class="a">
+<p>Copying real production requests to the new implementation in parallel, discarding its responses and comparing them with the legacy responses (Istio mirroring, GoReplay, Diffy-style diffing). Users always get the legacy answer, so it tests correctness on real inputs, including the weird ones no test suite has, and shows performance under real load at zero user risk. Shadow reads freely; for writes, use a sandbox or make sure shadowed calls have no side effects.</p></div></details>
+</section>

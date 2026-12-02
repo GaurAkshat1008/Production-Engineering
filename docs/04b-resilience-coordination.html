@@ -1,0 +1,2230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Resilience, Consensus and IDs · Production Engineering Handbook</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚙️</text></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=Space+Grotesk:wght@500;600;700&display=swap">
+<style>/* Production Engineering Handbook. Header band, sticky contents rail, one reading column, interactive blocks. */
+:root {
+  --bg: #F5F4F1;
+  --surface: #FFFFFF;
+  --fg: #17181C;
+  --muted: #5D6270;
+  --line: #DEDCD6;
+  --accent: #B4441B;
+  --accent-soft: #FBE9E1;
+  --key: #0E6B59;
+  --key-soft: #E1F3EE;
+  --tip: #8F5500;
+  --tip-soft: #FFF2DC;
+  --warn: #B3261E;
+  --warn-soft: #FCE8E6;
+  --info: #2F4BD0;
+  --info-soft: #E7EBFC;
+  --code-bg: #EEECE7;
+  --f-display: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111214; --surface: #191B1F; --fg: #E8E6E1; --muted: #A09C94; --line: #2D2F35;
+    --accent: #FF9466; --accent-soft: #3A2016; --key: #5FD0B5; --key-soft: #112C26;
+    --tip: #F0B458; --tip-soft: #2D2313; --warn: #FF8D84; --warn-soft: #321A18;
+    --info: #93A6FF; --info-soft: #1D2646; --code-bg: #1E2025;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } * { transition: none !important; animation: none !important; } }
+body {
+  margin: 0; background: var(--bg); color: var(--fg);
+  font-family: var(--f-body); font-size: 16px; line-height: 1.65;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+a { color: var(--accent); text-underline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+button { font: inherit; color: inherit; }
+
+/* top bar with XP */
+.topbar { max-width: 76rem; margin: 0 auto; display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding-top: 1rem; font-family: var(--f-mono); font-size: 0.78rem; flex-wrap: wrap; }
+.topbar a { text-decoration: none; color: var(--muted); letter-spacing: 0.06em; text-transform: uppercase; }
+.topbar a:hover { color: var(--accent); }
+.xp { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+.xp span { background: var(--surface); border: 1px solid var(--line); border-radius: 999px; padding: 0.2rem 0.65rem; white-space: nowrap; }
+.xp .rank { color: var(--accent); font-weight: 600; }
+
+.masthead { max-width: 76rem; margin: 0 auto; padding-block: 1.75rem 1.75rem; border-bottom: 1px solid var(--line); }
+.crumbs { font-family: var(--f-mono); font-size: 0.78rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); display: flex; gap: 0.75rem; flex-wrap: wrap; }
+.crumbs .lvl { color: var(--accent); font-weight: 600; }
+.masthead h1 { font-family: var(--f-display); font-size: clamp(2rem, 5vw, 3.1rem); line-height: 1.08; margin: 0.6rem 0 0.8rem; letter-spacing: -0.02em; text-wrap: balance; }
+.masthead .lede { max-width: 46rem; color: var(--muted); font-size: 1.08rem; margin: 0; }
+.meta-row { display: flex; flex-wrap: wrap; gap: 1.5rem 2.5rem; margin: 1.5rem 0 0; }
+.meta-row dt { font-family: var(--f-mono); font-size: 0.72rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.meta-row dd { margin: 0.15rem 0 0; font-weight: 500; }
+.progress { margin-top: 1.5rem; display: flex; align-items: center; gap: 0.9rem; font-family: var(--f-mono); font-size: 0.82rem; color: var(--muted); flex-wrap: wrap; }
+.progress .bar { flex: 0 1 16rem; height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; min-width: 8rem; }
+.progress .bar i { display: block; height: 100%; width: 0; background: var(--key); transition: width .3s; }
+
+.layout { max-width: 76rem; margin: 0 auto; display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 3rem; padding-block: 2rem 4rem; }
+@media (max-width: 900px) { .layout { grid-template-columns: minmax(0, 1fr); gap: 1.25rem; } }
+.toc { position: sticky; top: 1rem; align-self: start; max-height: calc(100vh - 2rem); overflow-y: auto; font-size: 0.88rem; }
+@media (max-width: 900px) { .toc { position: static; max-height: none; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 0.75rem 1rem; } }
+.toc summary { font-family: var(--f-mono); font-size: 0.74rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); cursor: pointer; padding-block: 0.25rem; }
+.toc ol { list-style: none; margin: 0.5rem 0 0; padding: 0; display: grid; gap: 0.1rem; }
+.toc a { display: flex; gap: 0.55rem; text-decoration: none; color: var(--muted); padding: 0.28rem 0.5rem; border-radius: 5px; line-height: 1.35; }
+.toc a:hover { color: var(--fg); background: var(--accent-soft); }
+.toc a.active { color: var(--accent); background: var(--accent-soft); font-weight: 500; }
+.toc a .n { font-family: var(--f-mono); font-size: 0.75rem; min-width: 1.4rem; padding-top: 0.1rem; }
+.toc a.done .n::after { content: " ✓"; color: var(--key); }
+.toc .grp { font-family: var(--f-mono); font-size: 0.68rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); padding: 0.9rem 0.5rem 0.2rem; opacity: 0.8; }
+
+article { max-width: 48rem; min-width: 0; }
+article > section { padding-block: 0.5rem 2.5rem; border-bottom: 1px solid var(--line); margin-bottom: 2rem; scroll-margin-top: 1rem; }
+article > section:last-of-type { border-bottom: 0; }
+.part-label { font-family: var(--f-mono); font-size: 0.74rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--accent); margin: 1rem 0 1.25rem; padding-bottom: 0.4rem; border-bottom: 2px solid var(--accent); display: inline-block; }
+h2 { font-family: var(--f-display); font-size: 1.75rem; line-height: 1.2; letter-spacing: -0.01em; margin: 0.5rem 0 0.75rem; text-wrap: balance; }
+h2 .num { font-family: var(--f-mono); font-size: 0.85rem; color: var(--accent); display: block; letter-spacing: 0.04em; margin-bottom: 0.2rem; }
+h3 { font-family: var(--f-display); font-size: 1.2rem; margin: 2rem 0 0.5rem; }
+h4 { font-size: 1rem; margin: 1.25rem 0 0.35rem; }
+p, li { max-width: 46rem; }
+ul, ol { padding-left: 1.3rem; }
+li { margin-block: 0.25rem; }
+code { font-family: var(--f-mono); font-size: 0.86em; background: var(--code-bg); padding: 0.08em 0.35em; border-radius: 4px; overflow-wrap: anywhere; }
+pre { background: var(--code-bg); border-radius: 8px; padding: 0.9rem 1rem; overflow-x: auto; font-size: 0.85rem; line-height: 1.55; }
+pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: normal; }
+pre.mermaid { background: var(--surface); border: 1px solid var(--line); text-align: center; }
+.tbl { overflow-x: auto; margin: 1rem 0; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+th, td { text-align: left; padding: 0.55rem 0.8rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-family: var(--f-mono); font-size: 0.72rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); font-weight: 500; background: var(--bg); }
+tr:last-child td { border-bottom: 0; }
+td.num { font-variant-numeric: tabular-nums; font-family: var(--f-mono); font-size: 0.85rem; white-space: nowrap; }
+
+.done-mark { display: inline-flex; gap: 0.45rem; align-items: center; font-family: var(--f-mono); font-size: 0.78rem; color: var(--muted); cursor: pointer; margin-bottom: 0.5rem; user-select: none; }
+.done-mark input { accent-color: var(--key); width: 1rem; height: 1rem; }
+
+.callout { border-radius: 8px; padding: 0.85rem 1.1rem; margin: 1.25rem 0; border: 1px solid; }
+.callout > :first-child { margin-top: 0; } .callout > :last-child { margin-bottom: 0; }
+.callout .lbl { display: block; font-family: var(--f-mono); font-size: 0.7rem; letter-spacing: 0.1em; text-transform: uppercase; font-weight: 600; margin-bottom: 0.3rem; }
+.callout.key { background: var(--key-soft); border-color: color-mix(in srgb, var(--key) 30%, transparent); } .callout.key .lbl { color: var(--key); }
+.callout.tip { background: var(--tip-soft); border-color: color-mix(in srgb, var(--tip) 30%, transparent); } .callout.tip .lbl { color: var(--tip); }
+.callout.warn { background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 30%, transparent); } .callout.warn .lbl { color: var(--warn); }
+.callout.analogy { background: var(--info-soft); border-color: color-mix(in srgb, var(--info) 30%, transparent); } .callout.analogy .lbl { color: var(--info); }
+.callout.senior { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 30%, transparent); } .callout.senior .lbl { color: var(--accent); }
+
+.chip { font-family: var(--f-mono); font-size: 0.72rem; padding: 0.15rem 0.5rem; border-radius: 999px; background: var(--accent-soft); color: var(--accent); white-space: nowrap; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 1rem; margin: 1rem 0; }
+.grid2 > div { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 0.9rem 1rem; min-width: 0; }
+.grid2 > div h4 { margin-top: 0; }
+.grid2 > div > :last-child { margin-bottom: 0; }
+
+/* interactive shell shared by quiz, scenario, order, sort, widget */
+.ix { background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 8px; padding: 1rem 1.1rem; margin: 1.5rem 0; }
+.ix-tag { display: flex; justify-content: space-between; gap: 1rem; font-family: var(--f-mono); font-size: 0.7rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--accent); font-weight: 600; margin-bottom: 0.5rem; }
+.ix-tag .pts { color: var(--muted); font-weight: 400; }
+.ix > :last-child { margin-bottom: 0; }
+.btn { cursor: pointer; border: 1px solid var(--line); background: var(--bg); border-radius: 6px; padding: 0.4rem 0.8rem; font-size: 0.9rem; transition: border-color .15s, background .15s; }
+.btn:hover { border-color: var(--accent); }
+.btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+:root .btn.primary { color: var(--surface); }
+.btn:disabled { opacity: 0.5; cursor: default; }
+.row { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin: 0.6rem 0; }
+.fb { margin-top: 0.75rem; padding: 0.6rem 0.8rem; border-radius: 6px; font-size: 0.93rem; }
+.fb.ok { background: var(--key-soft); }
+.fb.bad { background: var(--warn-soft); }
+.fb > :first-child { margin-top: 0; } .fb > :last-child { margin-bottom: 0; }
+
+/* quiz */
+.quiz .qq { font-weight: 500; margin: 0 0 0.6rem; }
+.quiz ol.opts { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.4rem; }
+.quiz ol.opts li { margin: 0; max-width: none; }
+.quiz .opt { width: 100%; text-align: left; cursor: pointer; border: 1px solid var(--line); background: var(--bg); border-radius: 6px; padding: 0.55rem 0.8rem; display: flex; gap: 0.6rem; }
+.quiz .opt:hover:not(:disabled) { border-color: var(--accent); }
+.quiz .opt .k { font-family: var(--f-mono); color: var(--muted); }
+.quiz .opt.right { border-color: var(--key); background: var(--key-soft); }
+.quiz .opt.wrong { border-color: var(--warn); background: var(--warn-soft); }
+.quiz .opt:disabled { cursor: default; }
+.quiz .why { display: none; }
+.quiz.answered .why { display: block; }
+
+/* flashcards */
+.flash { display: grid; grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr)); gap: 0.75rem; margin: 1.25rem 0; }
+.fc { perspective: 900px; min-height: 9rem; cursor: pointer; }
+.fc .in { position: relative; width: 100%; height: 100%; min-height: 9rem; transition: transform .45s; transform-style: preserve-3d; }
+.fc.flip .in { transform: rotateY(180deg); }
+.fc .f, .fc .b { position: absolute; inset: 0; backface-visibility: hidden; border: 1px solid var(--line); border-radius: 8px; padding: 0.9rem; display: flex; align-items: center; justify-content: center; text-align: center; overflow: auto; }
+.fc .f { background: var(--surface); font-family: var(--f-display); font-weight: 600; font-size: 1.02rem; }
+.fc .f::after { content: "tap to flip"; position: absolute; bottom: 0.4rem; font-family: var(--f-mono); font-size: 0.62rem; color: var(--muted); font-weight: 400; letter-spacing: 0.06em; }
+.fc .b { background: var(--accent-soft); transform: rotateY(180deg); font-size: 0.88rem; line-height: 1.45; }
+@media (prefers-reduced-motion: reduce) { .fc .b { transform: none; display: none; } .fc.flip .b { display: flex; } .fc.flip .f { display: none; } .fc.flip .in { transform: none; } }
+
+/* interview questions */
+details.q { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; margin: 0.6rem 0; }
+details.q summary { cursor: pointer; padding: 0.7rem 1rem; font-weight: 500; list-style-position: outside; margin-left: 1rem; }
+details.q[open] summary { border-bottom: 1px solid var(--line); }
+details.q .a { padding: 0.6rem 1rem 0.9rem; }
+details.q .a > :first-child { margin-top: 0; }
+details.q.got summary::after { content: " ✓"; color: var(--key); }
+details.q.again summary::after { content: " ↻ review"; color: var(--tip); font-family: var(--f-mono); font-size: 0.75rem; }
+.selfgrade { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-top: 0.8rem; padding-top: 0.6rem; border-top: 1px dashed var(--line); font-family: var(--f-mono); font-size: 0.75rem; color: var(--muted); }
+details.try { border: 1px dashed var(--accent); border-radius: 8px; margin: 1rem 0; padding: 0 1rem; }
+details.try summary { cursor: pointer; padding: 0.6rem 0; font-family: var(--f-mono); font-size: 0.78rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--accent); }
+details.try[open] { padding-bottom: 0.8rem; }
+
+/* scenario */
+.scenario .step { display: none; }
+.scenario .step.on { display: block; animation: fade .25s; }
+.scenario .choices { display: grid; gap: 0.4rem; margin-top: 0.75rem; }
+.scenario .choices button { text-align: left; }
+.scenario .trail { font-family: var(--f-mono); font-size: 0.72rem; color: var(--muted); margin-top: 0.75rem; }
+.scenario .end-good { border-left: 3px solid var(--key); padding-left: 0.8rem; }
+.scenario .end-bad { border-left: 3px solid var(--warn); padding-left: 0.8rem; }
+.scenario .end-meh { border-left: 3px solid var(--tip); padding-left: 0.8rem; }
+@keyframes fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+/* order puzzle */
+.order ol.items { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.35rem; counter-reset: o; }
+.order ol.items li { counter-increment: o; display: flex; gap: 0.6rem; align-items: center; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 0.4rem 0.5rem 0.4rem 0.7rem; margin: 0; max-width: none; }
+.order ol.items li::before { content: counter(o); font-family: var(--f-mono); font-size: 0.75rem; color: var(--muted); min-width: 1.1rem; }
+.order ol.items li .t { flex: 1; }
+.order ol.items li .mv { display: flex; gap: 0.2rem; }
+.order ol.items li .mv button { cursor: pointer; border: 1px solid var(--line); background: var(--surface); border-radius: 4px; width: 1.9rem; height: 1.7rem; line-height: 1; }
+.order ol.items li.ok { border-color: var(--key); background: var(--key-soft); }
+.order ol.items li.no { border-color: var(--warn); background: var(--warn-soft); }
+
+/* sort into bins */
+.sort ul.items { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.35rem; }
+.sort ul.items li { display: flex; gap: 0.6rem; justify-content: space-between; align-items: center; flex-wrap: wrap; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 0.4rem 0.7rem; margin: 0; max-width: none; }
+.sort ul.items li .bins { display: flex; gap: 0.25rem; flex-wrap: wrap; }
+.sort ul.items li .bins button { cursor: pointer; font-family: var(--f-mono); font-size: 0.74rem; border: 1px solid var(--line); background: var(--surface); border-radius: 999px; padding: 0.15rem 0.6rem; }
+.sort ul.items li .bins button.sel { background: var(--accent); border-color: var(--accent); color: var(--surface); }
+.sort ul.items li.ok { border-color: var(--key); background: var(--key-soft); }
+.sort ul.items li.no { border-color: var(--warn); background: var(--warn-soft); }
+.sort ul.items li .note { flex-basis: 100%; font-size: 0.85rem; color: var(--muted); display: none; }
+.sort.checked ul.items li .note { display: block; }
+
+/* widgets */
+.widget label.f { display: grid; grid-template-columns: minmax(9rem, 14rem) 1fr minmax(4.5rem, auto); gap: 0.75rem; align-items: center; font-size: 0.9rem; margin: 0.35rem 0; }
+@media (max-width: 560px) { .widget label.f { grid-template-columns: 1fr auto; } .widget label.f input[type=range] { grid-column: 1 / -1; grid-row: 2; } }
+.widget input[type=range] { width: 100%; accent-color: var(--accent); }
+.widget output, .widget .v { font-family: var(--f-mono); font-size: 0.85rem; text-align: right; }
+.widget select, .widget input[type=text], .widget input[type=number], .widget textarea { font: inherit; font-size: 0.9rem; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 0.35rem 0.5rem; }
+.widget textarea { width: 100%; font-family: var(--f-mono); font-size: 0.8rem; min-height: 4.5rem; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); gap: 0.5rem; margin: 0.8rem 0; }
+.stat { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 0.5rem 0.7rem; }
+.stat b { display: block; font-family: var(--f-mono); font-size: 1.15rem; font-variant-numeric: tabular-nums; }
+.stat small { font-family: var(--f-mono); font-size: 0.68rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.stat.good b { color: var(--key); } .stat.bad b { color: var(--warn); } .stat.mid b { color: var(--tip); }
+.viz { width: 100%; height: auto; display: block; margin: 0.5rem 0; }
+.viz text { font-family: var(--f-mono); font-size: 11px; fill: var(--muted); }
+.lane { display: flex; gap: 3px; flex-wrap: wrap; margin: 0.4rem 0; }
+.lane i { width: 14px; height: 14px; border-radius: 3px; background: var(--line); display: inline-block; }
+.lane i.hit, .lane i.ok { background: var(--key); } .lane i.miss, .lane i.rej { background: var(--warn); } .lane i.wait { background: var(--tip); }
+.bars { display: grid; gap: 0.3rem; margin: 0.6rem 0; }
+.bars .br { display: grid; grid-template-columns: minmax(6rem, 11rem) 1fr minmax(4rem, auto); gap: 0.6rem; align-items: center; font-size: 0.85rem; }
+.bars .br .track { height: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 3px; overflow: hidden; }
+.bars .br .track i { display: block; height: 100%; background: var(--accent); transition: width .25s; }
+.bars .br .track i.k { background: var(--key); } .bars .br .track i.w { background: var(--warn); } .bars .br .track i.t { background: var(--tip); }
+@media (max-width: 560px) { .bars .br { grid-template-columns: 5.5rem 1fr 4.2rem; font-size: 0.8rem; } }
+.bars .br span:last-child { font-family: var(--f-mono); font-size: 0.8rem; text-align: right; }
+.log { font-family: var(--f-mono); font-size: 0.78rem; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 0.5rem 0.7rem; max-height: 10rem; overflow-y: auto; white-space: pre-wrap; }
+.pill { font-family: var(--f-mono); font-size: 0.78rem; padding: 0.2rem 0.6rem; border-radius: 999px; border: 1px solid var(--line); display: inline-block; }
+.pill.good { background: var(--key-soft); border-color: var(--key); color: var(--key); }
+.pill.bad { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); }
+.pill.mid { background: var(--tip-soft); border-color: var(--tip); color: var(--tip); }
+
+/* page nav + toast */
+.pager { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-top: 2rem; }
+.pager a { display: block; border: 1px solid var(--line); background: var(--surface); border-radius: 8px; padding: 0.8rem 1rem; text-decoration: none; color: var(--fg); }
+.pager a:hover { border-color: var(--accent); }
+.pager small { display: block; font-family: var(--f-mono); font-size: 0.7rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.pager .nx { text-align: right; grid-column: 2; }
+.toast { position: fixed; right: 1rem; bottom: 1rem; background: var(--fg); color: var(--bg); font-family: var(--f-mono); font-size: 0.85rem; padding: 0.55rem 0.9rem; border-radius: 8px; opacity: 0; transform: translateY(8px); transition: opacity .2s, transform .2s; pointer-events: none; z-index: 10; }
+.toast.on { opacity: 1; transform: none; }
+
+/* hub */
+.hub { display: grid; grid-template-columns: repeat(auto-fill, minmax(20rem, 1fr)); gap: 1rem; margin: 1rem 0 2rem; }
+.lvcard { display: flex; flex-direction: column; gap: 0.45rem; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 1rem 1.1rem; text-decoration: none; color: var(--fg); transition: border-color .15s, transform .15s; }
+.lvcard:hover { border-color: var(--accent); transform: translateY(-2px); }
+.lvcard .lvtop { display: flex; justify-content: space-between; gap: 0.5rem; font-family: var(--f-mono); font-size: 0.72rem; color: var(--muted); letter-spacing: 0.04em; }
+.lvcard .lvnum { color: var(--accent); font-weight: 600; }
+.lvcard h3 { margin: 0; font-size: 1.15rem; }
+.lvcard p { margin: 0; color: var(--muted); font-size: 0.9rem; }
+.lvcard .skills { display: flex; flex-wrap: wrap; gap: 0.3rem; }
+.lvcard .mini { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; margin-top: auto; }
+.lvcard .mini i { display: block; height: 100%; background: var(--key); width: 0; }
+.track-h { font-family: var(--f-display); font-size: 1.4rem; margin: 2.25rem 0 0.25rem; display: flex; gap: 0.75rem; align-items: baseline; }
+.track-h .tn { font-family: var(--f-mono); font-size: 0.8rem; color: var(--accent); }
+.track-sub { color: var(--muted); margin: 0; }
+.review-list { list-style: none; padding: 0; display: grid; gap: 0.4rem; }
+.review-list li { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 0.5rem 0.8rem; max-width: none; display: flex; justify-content: space-between; gap: 1rem; }
+.review-list li small { font-family: var(--f-mono); color: var(--muted); white-space: nowrap; }
+.foot { max-width: 76rem; margin: 0 auto; padding-block: 2rem 3rem; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.88rem; }
+</style>
+</head>
+<body data-page="04b-resilience-coordination">
+<div class="topbar"><a href="index.html">← Production Engineering Handbook</a><div class="xp" id="xpbar"></div></div>
+<header class="masthead">
+  <div class="crumbs"><span>Track 04 · APIs and Resilience</span><span class="lvl">Phase 8 of 22</span><span>Chapters 29–31</span></div>
+  <h1>Resilience, Consensus and IDs</h1>
+  <p class="lede">Timeouts, retries, circuit breakers and bulkheads; locks, leader election and Raft; consistent hashing and unique IDs.</p>
+  <dl class="meta-row"><div><dt>Time</dt><dd>3 to 4 h</dd></div><div><dt>Chapters</dt><dd>3</dd></div><div><dt>Interactive</dt><dd>12 quizzes · 5 simulators · 3 scenarios · 5 puzzles</dd></div></dl>
+  <div class="progress"><div class="bar"><i id="pbar"></i></div><span id="ptext">0 of 3 chapters understood</span></div>
+</header>
+<div class="layout">
+  <nav class="toc" aria-label="Contents"><details open id="toc-details"><summary>Contents</summary><ol><li class="grp">Chapter 29 · Timeouts, Retries, Circuit Breakers and Bulkheads</li><li><a href="#resilience" data-sec="resilience"><span class="n">01</span><span>Timeouts, retries, breakers</span></a></li><li class="grp">Chapter 30 · Locks, Leader Election, Raft, ZooKeeper and etcd</li><li><a href="#coordination" data-sec="coordination"><span class="n">02</span><span>Locks, leaders, Raft</span></a></li><li class="grp">Chapter 31 · Consistent Hashing, Unique IDs and Clocks</li><li><a href="#hashing-ids-clocks" data-sec="hashing-ids-clocks"><span class="n">03</span><span>Hashing, IDs, clocks</span></a></li></ol></details></nav>
+  <article>
+<div class="callout key"><span class="lbl">In this phase</span><p>You will be able to wrap every remote call in sensible timeouts, retries, circuit breakers and bulkheads; coordinate distributed work safely with leases, fencing tokens and Raft-based leader election; and spread data with consistent hashing while generating unique IDs at scale.</p></div>
+
+<div class="part-label">Chapter 29 · Timeouts, Retries, Circuit Breakers and Bulkheads</div>
+<section id="resilience" data-toc="Timeouts, retries, breakers"><h2><span class="num">Chapter 29 · §01</span>Timeouts, retries, circuit breakers and bulkheads</h2>
+<label class="done-mark"><input type="checkbox" data-sec="resilience"> Mark this chapter as understood</label>
+
+<p>In a distributed system the question is never <em>whether</em> a dependency will fail or slow down, but <em>when</em>. Four tools stop one failure spreading into a full outage:</p>
+<ul>
+  <li><strong>Timeouts</strong> stop you waiting forever.</li>
+  <li><strong>Retries</strong> recover from brief, random failures, but must be limited and spaced out or they multiply load at the worst moment.</li>
+  <li><strong>Circuit breakers</strong> stop calling a dependency that is clearly broken, give it time to recover, and let you fail fast.</li>
+  <li><strong>Bulkheads</strong> split resources (threads, connections, pools) so one slow dependency can't use up everything.</li>
+</ul>
+<p>Together, with sensible numbers, they turn "the payment service is slow" into "checkout shows a friendly message" instead of "the whole site is down".</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Calling a busy tax office. <strong>Timeout:</strong> if nobody answers in 2 minutes, you hang up instead of waiting all day. <strong>Retry with backoff:</strong> you try again in 5 minutes, then 15, then an hour, not every 10 seconds, which would only jam their lines. <strong>Circuit breaker:</strong> after 5 failed calls you stop for the day and tell your clients "we'll file tomorrow". <strong>Bulkhead:</strong> your company has separate phone lines for sales and support, so angry callers jamming support don't block sales. (The word comes from ships: watertight compartments stop one leak sinking the ship.)</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TB
+  R["Request, overall deadline 2 s"] --> B{"Bulkhead: free slot in payments pool?"}
+  B -->|no| F1["Reject fast / fallback"]
+  B -->|yes| CB{"Circuit breaker state"}
+  CB -->|open| F2["Fail fast / fallback"]
+  CB -->|"closed or half-open"| C["Call dependency, timeout 400 ms"]
+  C -->|success| OK[Return]
+  C -->|"timeout or 5xx"| RB{"Retry budget left and idempotent?"}
+  RB -->|yes| BJ["Backoff + jitter"] --> C
+  RB -->|no| E["Record failure in breaker, return error or fallback"]
+</pre>
+
+<h3>Timeouts</h3>
+<p><strong>Why:</strong> without a timeout, a slow dependency holds your threads, connections and memory. By Little's Law (in-flight = arrival rate × latency), if latency goes from 50 ms to 30 s, in-flight requests grow 600x. You run out of resources and fail too.</p>
+<div class="tbl"><table><thead><tr><th>Kind</th><th>What it bounds</th></tr></thead><tbody>
+<tr><td>Connect timeout</td><td>Establishing the TCP/TLS connection. Short: about 100 ms to 1 s inside a data center.</td></tr>
+<tr><td>Read / response timeout</td><td>Waiting for the response, or the gap between bytes.</td></tr>
+<tr><td>Overall request timeout</td><td>The whole operation, including retries.</td></tr>
+<tr><td>Idle timeout</td><td>Keep-alive connection lifetime (Chapter 2).</td></tr>
+<tr><td>Database statement and lock timeouts</td><td>A single query or lock wait.</td></tr>
+<tr><td>Queue processing (visibility) timeout</td><td>How long a consumer may hold a message.</td></tr>
+</tbody></table></div>
+<p><strong>Choosing values:</strong></p>
+<ul>
+  <li>Base them on <strong>measured latency</strong>: a little above the dependency's p99 or p99.9 under normal load (p99 = 120 ms → timeout 300 to 500 ms).</li>
+  <li>They must <strong>fit inside the caller's deadline</strong>. If a request has 2 s and calls three dependencies one after another, none of them can have a 2 s timeout.</li>
+  <li><strong>Defaults are often infinite.</strong> Python <code>requests</code> has no timeout unless you pass one; many HTTP clients have no overall timeout. Always set them explicitly.</li>
+</ul>
+<p><strong>Deadline propagation:</strong> pass the <em>remaining</em> time budget down the call chain so downstream services stop work the caller has already abandoned. gRPC does it natively (the <code>grpc-timeout</code> header and context deadlines). Over HTTP, pass a header such as <code>X-Request-Deadline</code> and honour it. Go's <code>context.Context</code>, gRPC Java's <code>Deadline</code> and .NET's <code>CancellationToken</code> make this natural.</p>
+
+<div class="widget" data-widget="queueing" data-title="Why a slow dependency exhausts your pool" data-rate="400" data-svc="50" data-workers="40"><p>Start at 50 ms service time, then raise it toward a few hundred ms. Watch utilisation hit 100% and latency explode: this is what happens to your threads when a dependency slows and you have no timeout.</p></div>
+
+<div class="quiz" data-id="res-to-1">
+  <p class="qq">The gateway times out at 5 s, but services call each other with 30 s timeouts. Users see errors at 5 s, yet logs show the work finishing at 25 s. What is the real fix?</p>
+  <ol>
+    <li>Raise the gateway timeout to 30 s so the work can finish</li>
+    <li data-correct>Propagate deadlines so timeouts shrink deeper in the chain and work is cancelled when the caller gives up</li>
+    <li>Add a retry at the gateway so the second attempt succeeds</li>
+  </ol>
+  <div class="why"><p>Work done after the caller has gone is pure waste, and it often triggers duplicate retries. Each hop should get the remaining budget, minus its own overhead. Raising the gateway timeout makes users wait 30 s and ties up more resources. A gateway retry just doubles the wasted work.</p></div>
+</div>
+
+<h3>Retries</h3>
+<div class="grid2">
+<div><h4>Retries help with</h4><ul>
+  <li>Transient failures: a dropped connection, a brief leader election, a 503 from an instance being replaced, throttling.</li>
+</ul></div>
+<div><h4>Retries hurt when</h4><ul>
+  <li>The dependency is <strong>overloaded</strong>: retries add load (a "retry storm") and keep it down.</li>
+  <li>The error is <strong>permanent</strong> (400, 404, validation).</li>
+  <li>The operation <strong>isn't idempotent</strong> (POST without an idempotency key): retries create duplicates.</li>
+</ul></div>
+</div>
+<p><strong>Rules for safe retries:</strong></p>
+<ol>
+  <li><strong>Retry only retryable errors:</strong> connection errors, timeouts (if idempotent), 502/503/504, 429 (honour <code>Retry-After</code>), gRPC <code>UNAVAILABLE</code>, <code>RESOURCE_EXHAUSTED</code> (with backoff), sometimes <code>DEADLINE_EXCEEDED</code>.</li>
+  <li><strong>Idempotent operations only</strong>, or ones with idempotency keys.</li>
+  <li><strong>Limit attempts:</strong> 2 to 3 in total.</li>
+  <li><strong>Exponential backoff with jitter:</strong> wait <code>base × 2^attempt</code>, capped, randomised. Marc Brooker's 2015 AWS post "Exponential Backoff and Jitter" showed that <strong>full jitter</strong>, <code>sleep = random(0, min(cap, base × 2^attempt))</code>, greatly reduces contention compared with plain exponential backoff.</li>
+  <li><strong>Retry budgets:</strong> cap retries as a fraction of traffic (for example, at most 10% extra requests). Google's SRE book covers per-request limits and per-client budgets; Envoy and Finagle support budgets.</li>
+  <li><strong>Retry at one layer only.</strong> If browser, gateway, service and DB driver each try 3 times, one user action becomes 3<sup>4</sup> = 81 attempts at the bottom.</li>
+  <li><strong>Don't retry past the deadline.</strong> If the caller's budget is gone, stop.</li>
+  <li><strong>Hedged requests</strong> (a variant): for latency-sensitive idempotent reads, if the first request hasn't answered by the p95 time, send a second to another replica and use whichever returns first ("The Tail at Scale", Dean and Barroso, 2013). A little extra load, much lower tail latency.</li>
+</ol>
+
+<div class="widget" data-widget="backoff" data-title="Retry storm: immediate vs backoff vs jitter"><p>Make the server fail for a few seconds, then compare strategies. Immediate retries keep it pinned above capacity; plain exponential backoff makes clients retry in synchronised waves; full jitter spreads them out so the server recovers.</p></div>
+
+<div class="quiz" data-id="res-retry-1">
+  <p class="qq">Browser, API gateway, service and DB driver each retry failed calls up to 3 times. In the worst case, how many attempts can one user click cause at the database?</p>
+  <ol>
+    <li>12</li>
+    <li>3</li>
+    <li data-correct>81</li>
+    <li>9</li>
+  </ol>
+  <div class="why"><p>Retries multiply across layers, they don't add: 3 × 3 × 3 × 3 = 81. That's why you retry at one layer only (usually the one closest to the failing call, with the best knowledge of idempotency) and use retry budgets. 12 is the tempting "add them up" answer.</p></div>
+</div>
+
+<div class="quiz" data-id="res-retry-2">
+  <p class="qq">Why does adding jitter to exponential backoff help, even though the average wait stays similar?</p>
+  <ol>
+    <li data-correct>Clients that failed together stop retrying together, so retries spread out instead of arriving in synchronised spikes</li>
+    <li>Random waits are shorter on average, so requests succeed sooner</li>
+    <li>Jitter makes the server prioritise retried requests</li>
+  </ol>
+  <div class="why"><p>Without jitter, thousands of clients that failed at the same instant all wait exactly 100 ms, 200 ms, 400 ms and hit the server in waves, each wave as big as the original spike. Randomising the wait desynchronises them, turning spikes into a smooth trickle the recovering server can absorb.</p></div>
+</div>
+
+<h3>Circuit breakers</h3>
+<p>A circuit breaker wraps calls to a dependency and tracks failures. It was popularised by Michael Nygard's <em>Release It!</em>.</p>
+<div class="tbl"><table><thead><tr><th>State</th><th>Behaviour</th></tr></thead><tbody>
+<tr><td><strong>Closed</strong></td><td>Calls pass through; failures are counted in a sliding window (by count or time).</td></tr>
+<tr><td><strong>Open</strong></td><td>The failure rate or slow-call rate crossed a threshold (for example 50% of the last 20 calls). Calls fail immediately without touching the dependency, for a cool-down (for example 30 s).</td></tr>
+<tr><td><strong>Half-open</strong></td><td>After the cool-down, a few trial calls go through. Success → closed; failure → open again.</td></tr>
+</tbody></table></div>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> Closed
+  Closed --> Open: failure rate over threshold
+  Open --> HalfOpen: wait duration elapsed
+  HalfOpen --> Closed: trial calls succeed
+  HalfOpen --> Open: trial call fails
+</pre>
+<p><strong>Benefits:</strong> fail fast (protects your threads and your users' time), give the dependency room to recover, and enable fallbacks.</p>
+<p><strong>Settings to think about:</strong> minimum calls before evaluating; failure-rate threshold; slow-call threshold (calls slower than X count as failures); wait duration in open; number of half-open trial calls; which exceptions count (don't count 4xx client errors).</p>
+<p><strong>Per what?</strong> One breaker per dependency, or per endpoint, or per host. A single global breaker for "the payments API" may open when only one region is failing. Service meshes implement a related idea, <strong>outlier detection</strong>: eject individual bad hosts from the load-balancing pool.</p>
+
+<div class="widget" data-widget="breaker" data-title="Circuit breaker state machine"><p>Break the dependency and watch the breaker trip open, fail fast during the cool-down, then probe in half-open. Heal the dependency during the cool-down to see it close again.</p></div>
+
+<div class="quiz" data-id="res-cb-1">
+  <p class="qq">One customer starts sending malformed requests; the recommendations dependency answers them with 400. Ten minutes later the recommendations breaker is open for <em>all</em> customers. What went wrong?</p>
+  <ol>
+    <li>The cool-down was too short</li>
+    <li data-correct>4xx client errors were counted as dependency failures</li>
+    <li>The half-open state allowed too many trial calls</li>
+    <li>The breaker should have been global instead of per-endpoint</li>
+  </ol>
+  <div class="why"><p>A 400 means the <em>request</em> was bad, not that the dependency is unhealthy. Counting it lets one client trip the breaker for everyone. Ignore 4xx in failure counts (Resilience4j <code>ignoreExceptions</code>) and handle abusive clients with per-tenant limits.</p></div>
+</div>
+
+<h3>Bulkheads</h3>
+<p><strong>The problem:</strong> your service calls payments, recommendations and inventory from one shared pool of 200 threads. Recommendations gets slow; all 200 threads end up waiting on it; payments and inventory can't run. One slow, non-critical dependency took down everything.</p>
+<p><strong>Bulkheads</strong> give each dependency or class of work its own limited resources:</p>
+<ul>
+  <li><strong>Thread-pool bulkhead:</strong> a separate pool per dependency (classic Hystrix style).</li>
+  <li><strong>Semaphore bulkhead:</strong> cap concurrent calls per dependency. Cheaper; good for async code.</li>
+  <li><strong>Connection pool</strong> per dependency or database.</li>
+  <li><strong>Separate worker pools per queue</strong> (Chapter 15).</li>
+  <li><strong>Infrastructure bulkheads:</strong> separate clusters, cells (Chapter 4), node pools or databases for critical versus non-critical work.</li>
+</ul>
+<p>When a bulkhead is full, <strong>reject immediately</strong> (or fall back) rather than queueing without limit.</p>
+
+<h3>Fallbacks</h3>
+<div class="tbl"><table><thead><tr><th>Fallback</th><th>Example</th></tr></thead><tbody>
+<tr><td>Cached or stale data</td><td>"Prices as of 2 minutes ago"</td></tr>
+<tr><td>Default values</td><td>Generic recommendations instead of personalised ones</td></tr>
+<tr><td>Degraded feature</td><td>Hide the reviews section</td></tr>
+<tr><td>Queue for later</td><td>"We'll email your invoice"</td></tr>
+<tr><td>Clear error</td><td>For critical operations where a guess would be wrong. Payments: never fake success.</td></tr>
+</tbody></table></div>
+<p>Chapter 38 covers fallbacks and graceful degradation in depth.</p>
+
+<div class="sort" data-id="res-fallback-sort" data-title="Which fallback?" data-bins="Stale cache|Default or hide|Queue for later|Fail clearly">
+  <p>The dependency for each feature is down. Pick the right fallback.</p>
+  <ul>
+    <li data-bin="Stale cache">Product price on the listing page<span class="note">A 2-minute-old price is fine to browse with, as long as it's re-validated at payment.</span></li>
+    <li data-bin="Default or hide">Personalised recommendations<span class="note">Optional feature: show generic best-sellers or hide the section.</span></li>
+    <li data-bin="Default or hide">Product reviews widget<span class="note">Hide it; the page still works.</span></li>
+    <li data-bin="Queue for later">Generating and emailing a PDF invoice<span class="note">Not time-critical: accept the request and process when the service is back.</span></li>
+    <li data-bin="Fail clearly">Charging the customer's card<span class="note">Never fake a payment success; show a clear error and let them retry.</span></li>
+    <li data-bin="Stale cache">Delivery ETA estimate on the order page<span class="note">Last known ETA with a "last updated" note beats an error.</span></li>
+  </ul>
+</div>
+
+<h3>Putting numbers together: a time budget</h3>
+<p>User request deadline: <strong>2,000 ms</strong>. Before revealing, try to fit auth, inventory, pricing and payment into it.</p>
+<details class="try"><summary>Try it yourself first, then reveal the worked answer</summary>
+<div class="tbl"><table><thead><tr><th>Step</th><th>Setting</th><th>Worst case</th></tr></thead><tbody>
+<tr><td>Auth check (cached)</td><td>20 ms budget</td><td>20 ms</td></tr>
+<tr><td>Inventory</td><td>Timeout 300 ms, 1 retry with backoff</td><td>~650 ms</td></tr>
+<tr><td>Pricing</td><td>Timeout 300 ms, 1 retry with backoff</td><td>~650 ms</td></tr>
+<tr><td>Inventory and pricing <strong>in parallel</strong></td><td></td><td>~650 ms</td></tr>
+<tr><td>Payment</td><td>Timeout 1,000 ms; no automatic retry (or retry with idempotency key only if time remains)</td><td>1,000 ms</td></tr>
+<tr><td><strong>Total</strong></td><td>20 + 650 + 1,000</td><td><strong>≈ 1,670 ms &lt; 2,000 ms</strong></td></tr>
+</tbody></table></div>
+<p>If the numbers don't fit, change the design (parallelise, cache, make something async). Don't just raise timeouts.</p>
+</details>
+
+<h3>Worked example: resilient checkout calls</h3>
+<p><em>Numbers are illustrative.</em> The same ideas in four languages and in a service mesh.</p>
+<details class="try"><summary>Show the code</summary>
+<p><strong>Java with Resilience4j.</strong> Count-based window of 20, evaluate after 10 calls, open at 50% failures or 50% slow calls (over 500 ms), 30 s open, 3 trial calls, 4xx ignored. Retry twice with randomised exponential backoff; a semaphore bulkhead of 40 that rejects immediately; a 300 ms time limiter; stale-price fallback.</p>
+<pre><code>CircuitBreakerConfig cbConfig = CircuitBreakerConfig.custom()
+    .slidingWindowType(CircuitBreakerConfig.SlidingWindowType.COUNT_BASED)
+    .slidingWindowSize(20)
+    .minimumNumberOfCalls(10)
+    .failureRateThreshold(50)
+    .slowCallDurationThreshold(Duration.ofMillis(500))
+    .slowCallRateThreshold(50)
+    .waitDurationInOpenState(Duration.ofSeconds(30))
+    .permittedNumberOfCallsInHalfOpenState(3)
+    .ignoreExceptions(ClientErrorException.class)   // 4xx don't count as dependency failures
+    .build();
+CircuitBreaker pricingCb = CircuitBreaker.of("pricing", cbConfig);
+
+RetryConfig retryConfig = RetryConfig.custom()
+    .maxAttempts(2)
+    .intervalFunction(IntervalFunction.ofExponentialRandomBackoff(Duration.ofMillis(50), 2.0, 0.5))
+    .retryExceptions(IOException.class, TimeoutException.class, ServiceUnavailableException.class)
+    .build();
+Retry pricingRetry = Retry.of("pricing", retryConfig);
+
+Bulkhead pricingBulkhead = Bulkhead.of("pricing",
+    BulkheadConfig.custom().maxConcurrentCalls(40).maxWaitDuration(Duration.ZERO).build());
+
+TimeLimiter timeLimiter = TimeLimiter.of(Duration.ofMillis(300));
+
+Supplier&lt;Price&gt; call = () -&gt; pricingClient.getPrice(sku);   // client also has a 300 ms socket timeout
+Supplier&lt;Price&gt; decorated = Decorators.ofSupplier(call)
+    .withBulkhead(pricingBulkhead)
+    .withCircuitBreaker(pricingCb)
+    .withRetry(pricingRetry)
+    .withFallback(List.of(CallNotPermittedException.class, BulkheadFullException.class, IOException.class),
+                  e -&gt; priceCache.getLastKnown(sku))   // stale price, re-validated at payment
+    .decorate();</code></pre>
+<div class="callout warn"><span class="lbl">Watch out</span><p>Decorator order matters. Here the retry wraps the circuit breaker, so the breaker records every attempt. Some teams prefer the reverse. Be deliberate, and test it.</p></div>
+<p><strong>Go with context deadlines and full-jitter backoff.</strong> Each attempt gets 300 ms; the loop stops the moment the caller's deadline is reached.</p>
+<pre><code>func callWithRetry(ctx context.Context, attempts int, base, max time.Duration,
+    fn func(ctx context.Context) error) error {
+    var err error
+    for i := 0; i &lt; attempts; i++ {
+        attemptCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+        err = fn(attemptCtx)
+        cancel()
+        if err == nil || !isRetryable(err) {
+            return err
+        }
+        backoff := time.Duration(rand.Int63n(int64(min(max, base&lt;&lt;i)))) // full jitter
+        select {
+        case &lt;-time.After(backoff):
+        case &lt;-ctx.Done(): // caller's deadline reached: stop retrying
+            return ctx.Err()
+        }
+    }
+    return err
+}
+
+// Overall request budget set once at the edge:
+ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+defer cancel()
+err := callWithRetry(ctx, 2, 50*time.Millisecond, 400*time.Millisecond, pricing.Get)</code></pre>
+<p><strong>Node.js with opossum and a <code>p-limit</code> semaphore bulkhead.</strong> Recommendations are optional, so the fallback degrades quietly.</p>
+<pre><code>import CircuitBreaker from "opossum";
+import pLimit from "p-limit";
+
+const recsLimit = pLimit(20);   // bulkhead: max 20 concurrent calls
+async function fetchRecs(userId: string) {
+  const res = await fetch(`http://recs.internal/users/${userId}`, { signal: AbortSignal.timeout(250) });
+  if (res.status &gt;= 500) throw new Error(`recs ${res.status}`);
+  return res.json();
+}
+
+const recsBreaker = new CircuitBreaker((id: string) =&gt; recsLimit(() =&gt; fetchRecs(id)), {
+  timeout: 300, errorThresholdPercentage: 50, resetTimeout: 30_000, volumeThreshold: 10,
+});
+recsBreaker.fallback(() =&gt; ({ items: [], degraded: true }));   // optional feature: degrade quietly
+
+app.get("/home", async (req, res) =&gt; {
+  const [orders, recs] = await Promise.all([ordersFor(req.user), recsBreaker.fire(req.user.id)]);
+  res.json({ orders, recommendations: recs });
+});</code></pre>
+<p><strong>Python with tenacity and explicit per-phase timeouts.</strong> Note that 5xx responses are turned into an exception so they become retryable.</p>
+<pre><code>import httpx
+from tenacity import retry, stop_after_attempt, wait_random_exponential, retry_if_exception_type
+
+client = httpx.Client(timeout=httpx.Timeout(connect=0.2, read=0.3, write=0.3, pool=0.1))
+
+@retry(stop=stop_after_attempt(2), wait=wait_random_exponential(multiplier=0.05, max=0.4),
+       retry=retry_if_exception_type((httpx.ConnectError, httpx.ReadTimeout, RetryableStatus)))
+def get_stock(sku: str) -&gt; dict:
+    r = client.get(f"http://inventory.internal/stock/{sku}")
+    if r.status_code in (502, 503, 504):
+        raise RetryableStatus(r.status_code)
+    r.raise_for_status()
+    return r.json()</code></pre>
+<p><strong>Service mesh (Istio)</strong>: timeouts, retries, connection limits and outlier detection configured outside the code.</p>
+<pre><code>apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata: { name: pricing }
+spec:
+  hosts: [pricing]
+  http:
+  - route: [{ destination: { host: pricing } }]
+    timeout: 1s
+    retries: { attempts: 2, perTryTimeout: 300ms, retryOn: "connect-failure,refused-stream,unavailable,503" }
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata: { name: pricing }
+spec:
+  host: pricing
+  trafficPolicy:
+    connectionPool: { http: { http2MaxRequests: 200, maxRequestsPerConnection: 100 } }   # bulkhead-like limits
+    outlierDetection: { consecutive5xxErrors: 5, interval: 10s, baseEjectionTime: 30s, maxEjectionPercent: 50 }</code></pre>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Language or layer</th><th>Features</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Resilience4j</td><td>Java, Kotlin</td><td>Circuit breaker, retry, bulkhead, rate limiter, time limiter</td><td>Successor to Netflix Hystrix (maintenance mode)</td></tr>
+<tr><td>Polly</td><td>.NET</td><td>Retry, circuit breaker, timeout, bulkhead, hedging (resilience pipelines)</td><td>Integrated with Microsoft.Extensions.Resilience</td></tr>
+<tr><td>opossum, cockatiel</td><td>Node.js</td><td>Circuit breakers; cockatiel adds retry, bulkhead, timeout</td><td></td></tr>
+<tr><td>tenacity, pybreaker, stamina</td><td>Python</td><td>Retries; circuit breakers</td><td></td></tr>
+<tr><td>sony/gobreaker, failsafe-go, hashicorp/go-retryablehttp</td><td>Go</td><td>Circuit breaker; retries</td><td>Use <code>context</code> for deadlines</td></tr>
+<tr><td>Envoy, Istio, Linkerd</td><td>Proxy / mesh</td><td>Timeouts, retries, retry budgets, outlier detection, connection limits</td><td>Language-agnostic; beware double retries with app code</td></tr>
+<tr><td>AWS SDKs, Google client libraries</td><td>Clients</td><td>Built-in retry modes (standard, adaptive), backoff</td><td>Know their defaults</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="res-retry-storm" data-title="The database is back, the API isn't">
+  <div class="step" data-step="start">
+    <p>03:12. The primary Postgres fails over; the new primary is healthy by 03:12:20. But at 03:25 the API is still returning 503s, and the DB shows connection attempts at 10x normal with CPU pinned on auth handshakes. Mobile clients, the gateway and the service all retry. What do you do first?</p>
+    <button data-go="scaledb">Scale the database up to absorb the load</button>
+    <button data-go="shed">Shed load at the edge and disable retries at the gateway</button>
+    <button data-go="restart">Restart every API pod to clear stuck connections</button>
+  </div>
+  <div class="step" data-step="scaledb" data-end="bad"><p>Resizing a database mid-incident takes minutes and may cause another failover. The load isn't real demand; it's retries multiplying across layers. You'd be paying to feed the storm.</p></div>
+  <div class="step" data-step="restart">
+    <p>Pods restart, all at once, and every one opens a full connection pool immediately while client retries keep pouring in. Connection attempts spike even higher. What now?</p>
+    <button data-go="shed">Shed load at the edge and disable gateway retries</button>
+    <button data-go="scaledb">Scale the database</button>
+  </div>
+  <div class="step" data-step="shed">
+    <p>Within 2 minutes connection attempts drop, the DB catches up, and error rates fall to normal by 03:31. Postmortem: what is the durable fix?</p>
+    <button data-go="good">Retry at one layer only; exponential backoff with full jitter; retry budgets; circuit breakers around the DB client</button>
+    <button data-go="moreretry">Increase retry attempts so requests eventually succeed during failovers</button>
+    <button data-go="longer">Make the DB failover faster</button>
+  </div>
+  <div class="step" data-step="good" data-end="good"><p>Right. The DB recovered in 20 s; the 15-minute outage was self-inflicted by synchronised retries at every layer. One retrying layer, full jitter, a budget (say 10% extra traffic), and a breaker that fails fast while the DB is down let the system recover as fast as its dependency does.</p></div>
+  <div class="step" data-step="moreretry" data-end="bad"><p>More attempts means more amplification. With 4 layers, going from 3 to 5 attempts each moves the worst case from 81 to 625 attempts per user action.</p></div>
+  <div class="step" data-step="longer" data-end="meh"><p>Nice to have, but the failover was already fast (20 s). The problem was what clients did afterwards. Without fixing retries, the next blip causes the same long outage.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Incident</th><th>What you see</th><th>Why</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>No timeout, full outage</td><td>Service stops responding; thread pool exhausted; reports-api is slow</td><td>HTTP client had no read timeout; every thread waited on reports</td><td>Restart; block calls to reports via feature flag</td><td>Explicit timeouts on every client (lint rule or wrapper library); bulkhead per dependency; circuit breaker</td></tr>
+<tr><td>Retry storm prolongs an outage</td><td>DB recovers in 20 s, API stays down 15 min; DB connection attempts 10x</td><td>Every layer retried immediately without jitter</td><td>Shed load at the edge; disable gateway retries</td><td>One retry layer; full jitter; retry budgets; circuit breakers</td></tr>
+<tr><td>Breaker never opens</td><td>Dependency down 10 min; p99 = timeout</td><td>Breaker counted only exceptions but the client returned error responses as normal objects; or minimum call volume too high for low traffic</td><td>Force the breaker open or toggle a feature flag</td><td>Count 5xx and timeouts as failures; slow-call thresholds; tune volume thresholds; fault-inject in staging</td></tr>
+<tr><td>Breaker opens on client errors</td><td>One customer's malformed requests open the breaker for everyone</td><td>400s counted as failures</td><td>Reset the breaker</td><td>Ignore 4xx in failure counts; per-tenant limits for abusive clients</td></tr>
+<tr><td>Downstream timeouts longer than the caller's</td><td>Users see errors at 5 s; backend finishes at 25 s; wasted work and duplicate retries</td><td>Gateway 5 s, service-to-service 30 s, no deadline propagation</td><td>Lower downstream timeouts</td><td>Deadline propagation; timeouts shrink deeper in the chain; cancel work when the caller gives up</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+  <li>Every network call needs a timeout chosen from data, and timeouts must shrink down the call chain.</li>
+  <li>Retries are a loaded gun: idempotent only, few attempts, backoff with jitter, budgets, one layer.</li>
+  <li>Circuit breakers and bulkheads protect you; fallbacks protect your users. Decide fallbacks with product people.</li>
+  <li>Classify dependencies as critical or optional. Optional ones must never take down critical paths.</li>
+  <li>Test resilience by injecting latency and errors (Chapter 69) to see whether your settings actually work.</li>
+  <li>Prefer configuring resilience centrally (shared client libraries or the mesh) for consistency, but avoid double layers.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Timeouts</div><div>Prevent resource exhaustion. Set from measured latency (a bit above p99) and fit inside the caller's deadline. Never trust library defaults.</div></div>
+  <div class="fc"><div>Deadline propagation</div><div>Pass the remaining budget downstream (gRPC deadlines, a header in HTTP) so services stop work the caller already gave up on.</div></div>
+  <div class="fc"><div>Safe retry rules</div><div>Retryable errors only, idempotent only, 2 to 3 attempts, exponential backoff with full jitter, a retry budget, one layer, never past the deadline.</div></div>
+  <div class="fc"><div>Circuit breaker states</div><div>Closed (count failures) → Open (fail fast for a cool-down) → Half-open (a few trial calls) → Closed or back to Open.</div></div>
+  <div class="fc"><div>Bulkhead</div><div>Separate pools or semaphores per dependency so one slow dependency can't take every thread. Reject when full, don't queue forever.</div></div>
+  <div class="fc"><div>Hedged request</div><div>For idempotent reads, send a second request to another replica if the first hasn't answered by p95; use the first reply. Cuts tail latency.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Why are timeouts essential? How do you choose a timeout value?</summary><div class="a">
+  <p>Without a timeout, a slow dependency holds threads, connections and memory indefinitely. By Little's Law, in-flight work = rate × latency, so a latency jump from 50 ms to 30 s means 600x more in-flight requests and your service exhausts its pools and fails too. Timeouts bound that.</p>
+  <p><strong>Choosing:</strong> separate connect (short, 100 ms to 1 s in a DC) and read timeouts, plus an overall timeout including retries. Set read timeouts from measured latency, a little above p99 or p99.9 under normal load (p99 120 ms → 300 to 500 ms). Then check they fit the caller's budget: sequential calls must sum under the deadline, including retries. Never rely on defaults (Python <code>requests</code> has none). Revisit them as latency profiles change.</p>
+</div></details>
+<details class="q"><summary>What is deadline propagation and why does it matter?</summary><div class="a">
+  <p>Instead of each hop having an independent timeout, the edge sets an absolute deadline and every call passes the <em>remaining</em> budget downstream. gRPC does this natively via the <code>grpc-timeout</code> header and context deadlines; over HTTP you pass something like <code>X-Request-Deadline</code>, and in code you use Go <code>context</code>, gRPC Java <code>Deadline</code> or .NET <code>CancellationToken</code>.</p>
+  <p>It matters because without it, downstream services keep working after the caller has given up: the user got an error at 5 s while the backend finished at 25 s. That's wasted capacity during exactly the overload that caused the slowness, and it often triggers duplicate retries. With propagation, timeouts naturally shrink deeper in the chain, work is cancelled, and retries stop when no time remains.</p>
+</div></details>
+<details class="q"><summary>When should you retry and when should you not? What is jitter and why does it help?</summary><div class="a">
+  <p><strong>Retry:</strong> transient failures (connection reset, brief leader election, 502/503/504, 429 with <code>Retry-After</code>, gRPC <code>UNAVAILABLE</code>) on idempotent operations, within the deadline, at most 2 to 3 attempts, at one layer, under a retry budget.</p>
+  <p><strong>Don't retry:</strong> permanent errors (400, 404, validation), non-idempotent operations without an idempotency key, when the dependency is overloaded (retries make it worse; a breaker should be open), or when the deadline is used up.</p>
+  <p><strong>Jitter</strong> randomises the backoff delay. Clients that failed together otherwise retry in lockstep waves at 100, 200, 400 ms, each wave hitting a recovering server as hard as the original spike. Full jitter, <code>random(0, min(cap, base × 2^attempt))</code>, spreads retries out; Brooker's 2015 AWS analysis showed it greatly reduces contention and total work.</p>
+</div></details>
+<details class="q"><summary>Explain how a circuit breaker works, including the half-open state.</summary><div class="a">
+  <p>It wraps calls to one dependency and keeps a sliding window of outcomes.</p>
+  <ul>
+    <li><strong>Closed:</strong> calls pass through; failures (5xx, timeouts, slow calls over a threshold, but not 4xx) are counted. Once a minimum number of calls has been seen, if the failure or slow-call rate exceeds the threshold (for example 50% of the last 20), it opens.</li>
+    <li><strong>Open:</strong> calls fail immediately with no network call, usually going to a fallback. This protects your threads and gives the dependency room to recover. Lasts a wait duration (for example 30 s).</li>
+    <li><strong>Half-open:</strong> after the wait, a small number of trial calls (say 3) are allowed through. If they succeed, the breaker closes; if any fails, it opens again for another wait.</li>
+  </ul>
+  <p>Scope it per dependency, endpoint or host; mesh outlier detection does the per-host version. Pitfalls: not counting error responses returned as values, volume thresholds too high for low-traffic services, and counting client errors.</p>
+</div></details>
+<details class="q"><summary>What is a bulkhead? Give an example of a failure it prevents.</summary><div class="a">
+  <p>A bulkhead isolates resources per dependency or class of work, like watertight compartments in a ship. <strong>Example:</strong> a service shares 200 threads across payments, recommendations and inventory. Recommendations slows down; all 200 threads block on it; checkout fails even though payments and inventory are healthy. With bulkheads (say recommendations limited to 20 concurrent calls via a semaphore or its own pool), the 21st recommendations call is rejected immediately and falls back to generic content, while payments and inventory keep their capacity.</p>
+  <p>Forms: thread pools per dependency, semaphores, separate connection pools, worker pools per queue, and at infrastructure level separate clusters, node pools or cells for critical work. When full, reject or fall back rather than queue without bound.</p>
+</div></details>
+<details class="q"><summary>What is a retry storm and how do you prevent it?</summary><div class="a">
+  <p>A retry storm is when retries, not real demand, overwhelm a dependency. A brief failure causes every client to retry; with multiple retrying layers the load multiplies (3 attempts at 4 layers = 81x); without jitter, retries arrive in synchronised waves; and the dependency can't recover. In one incident the DB failed over in 20 s but the API stayed down 15 minutes.</p>
+  <p><strong>Prevent it:</strong> retry at one layer only; small attempt limits; exponential backoff with full jitter; retry budgets (retries at most about 10% of traffic); circuit breakers so you stop calling a dead dependency; honour <code>Retry-After</code>; load shedding at the edge. <strong>In the moment:</strong> shed load at the edge and switch off retries at intermediate layers.</p>
+</div></details>
+<details class="q"><summary>Your service calls three dependencies within a 1-second budget. How do you set timeouts and retries?</summary><div class="a">
+  <p><strong>Clarify:</strong> are the calls independent (can they run in parallel)? Which are critical vs optional? Which are idempotent? What are their p99 latencies?</p>
+  <p><strong>Approach:</strong> reserve some budget for your own work (say 100 ms), leaving about 900 ms. Run independent calls in parallel. If A and B are independent with p99 around 100 ms, give each a 250 ms per-attempt timeout and one jittered retry (worst case about 550 ms), running together. If C depends on their results, it gets what's left (about 300 ms) and retries only if the deadline allows. Propagate the deadline so each call knows the real remaining time and stops retrying when it's gone.</p>
+  <p>Add a breaker and bulkhead per dependency, and fallbacks for the optional ones (stale cache, default). If the numbers still don't fit, change the design: cache, parallelise, or make a call async. Don't just raise timeouts past the budget.</p>
+</div></details>
+<details class="q"><summary>What are hedged requests and when would you use them?</summary><div class="a">
+  <p>A hedged request sends the same request to a second replica if the first hasn't responded within a threshold (typically the p95 latency), and uses whichever reply arrives first, cancelling the other. Described in Dean and Barroso's "The Tail at Scale" (2013).</p>
+  <p>Use it for <strong>latency-sensitive, idempotent reads</strong> against replicated data, especially with fan-out where one slow shard sets the whole request's latency. Because you hedge only after p95, extra load is about 5%, while the tail (p99, p99.9) drops sharply. Don't hedge non-idempotent writes, and don't hedge when the dependency is overloaded (it adds load); cap hedges with a budget. Polly supports hedging natively.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 30 · Locks, Leader Election, Raft, ZooKeeper and etcd</div>
+<section id="coordination" data-toc="Locks, leaders, Raft"><h2><span class="num">Chapter 30 · §02</span>Locks, leader election, Raft, ZooKeeper and etcd</h2>
+<label class="done-mark"><input type="checkbox" data-sec="coordination"> Mark this chapter as understood</label>
+
+<p>Some jobs must be done by exactly one process at a time: only one node runs the nightly billing job, only one worker processes invoice #42, only one database node accepts writes. In a single program you'd use a mutex. Across machines that can crash, pause, or lose the network, you need <strong>distributed coordination</strong>: distributed locks, leases and leader election.</p>
+<p>These are built on <strong>consensus</strong> algorithms such as Raft and Paxos, which let a group of machines agree on a value even when some fail. You almost never implement consensus yourself; you use etcd, ZooKeeper or Consul. But you must understand their guarantees and limits, above all this one: <strong>a lock holder can lose its lock without knowing it</strong>. That's why fencing tokens exist.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A meeting with a talking stick. Only the person holding the stick may speak (a <strong>lock</strong>). If the holder falls asleep, the group can't wait forever, so the stick has a timer: tap it every 30 seconds or it's taken back (a <strong>lease</strong>). Choosing a chair needs a majority vote (<strong>consensus</strong>); if half the room is stuck in another building (a <strong>partition</strong>), the smaller group can't elect anyone, so there are never two chairs. And each chair gets a numbered badge, #7 then #8, so if old chair #7 wakes up and gives orders, staff check the number and ignore it (a <strong>fencing token</strong>).</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart LR
+  A[Worker A] -->|"acquire lease, token 34"| L
+  B[Worker B] -->|"watch key; after A's lease expires, token 35"| L
+  subgraph CS["etcd / ZooKeeper / Consul (3 or 5 nodes)"]
+    L[Raft leader] -->|replicate log| F1[Follower]
+    L -->|replicate log| F2[Follower]
+  end
+  A -->|"write with token 34"| S[("Storage: accept only if token &gt;= last seen")]
+  B -->|"write with token 35"| S
+</pre>
+
+<h3>Why distributed locking is hard</h3>
+<p>On one machine, if a process holding a mutex dies, the OS releases it. Across machines:</p>
+<ul>
+  <li>A holder can <strong>crash</strong>, so the lock must expire. That makes it a <strong>lease</strong>, not a forever lock.</li>
+  <li>A holder can <strong>pause</strong> (GC, VM migration, CPU starvation, swapping) for longer than the lease. The lease expires, someone else gets the lock, then the paused process wakes up still believing it holds it.</li>
+  <li><strong>Networks delay messages</strong>; a release or renewal may arrive late.</li>
+  <li><strong>Clocks drift</strong> (Chapter 31), so time-based expiry is approximate.</li>
+</ul>
+<div class="callout key"><span class="lbl">Key idea</span><p>A leased lock guarantees at most one holder <em>as seen by the lock service</em>, not at most one process <em>acting</em> at any instant. If correctness depends on mutual exclusion, the protected resource itself must check a fencing token.</p></div>
+
+<h3>Two reasons to lock</h3>
+<p>Martin Kleppmann's 2016 article "How to do distributed locking" separates two cases:</p>
+<div class="grid2">
+<div><h4>Efficiency locks</h4><p>Prevent duplicate work (two workers generating the same report). If the lock occasionally fails, work happens twice: a cost, not a disaster. A simple Redis lock is fine.</p></div>
+<div><h4>Correctness locks</h4><p>Prevent corruption (two writers updating the same account inconsistently). Occasional failure is unacceptable. Use a consensus-backed lock <em>plus</em> fencing tokens, or redesign to avoid the lock (transactions, conditional writes, single-writer partitioning).</p></div>
+</div>
+
+<div class="sort" data-id="lock-kind-sort" data-title="Efficiency or correctness?" data-bins="Efficiency lock|Correctness lock">
+  <p>For each use, what kind of lock is it?</p>
+  <ul>
+    <li data-bin="Efficiency lock">Only one instance warms the product cache after a deploy<span class="note">If two warm it, you waste some CPU. Nothing breaks.</span></li>
+    <li data-bin="Correctness lock">Only one writer updates a customer's wallet balance<span class="note">Two writers can lose an update or double-spend: corruption.</span></li>
+    <li data-bin="Efficiency lock">Only one worker regenerates the daily sales report<span class="note">Duplicate generation costs compute but produces the same report.</span></li>
+    <li data-bin="Correctness lock">Only one node generates and sends monthly invoices<span class="note">Duplicates bill customers twice; needs fencing plus unique constraints.</span></li>
+    <li data-bin="Efficiency lock">Only one crawler fetches a given URL this hour<span class="note">A duplicate fetch is wasted bandwidth, not wrong data.</span></li>
+    <li data-bin="Correctness lock">Only one process writes to a shared file in object storage<span class="note">Interleaved writes corrupt the file; use conditional writes or fencing.</span></li>
+  </ul>
+</div>
+
+<h3>Fencing tokens</h3>
+<p>Every time the lock is granted, the lock service hands out a <strong>monotonically increasing number</strong>. The holder sends it with every write to the protected resource. The resource remembers the highest token it has seen and <strong>rejects writes with a lower token</strong>.</p>
+<p><strong>Example:</strong> A gets token 33 and pauses. Its lease expires. B gets token 34 and writes. A wakes and writes with 33 → rejected.</p>
+<ul>
+  <li><strong>Sources of tokens:</strong> etcd revisions (a key's <code>mod_revision</code> or create revision), ZooKeeper's <code>zxid</code> or sequential node numbers, or a database sequence.</li>
+  <li><strong>The resource must support the check:</strong> <code>UPDATE ... WHERE last_token &lt; :token</code>, or conditional writes in object storage or DynamoDB.</li>
+</ul>
+
+<div class="quiz" data-id="coord-fence-1">
+  <p class="qq">Worker A holds a lock with a 10 s lease and checks "lease still valid?" right before each write. Why does it <em>still</em> need fencing tokens?</p>
+  <ol>
+    <li>Because checking the lease is too slow to do before every write</li>
+    <li data-correct>A pause (GC, VM stall) can happen between the check and the write, so the lease may expire after the check passed</li>
+    <li>Because lock services sometimes grant the same token twice</li>
+  </ol>
+  <div class="why"><p>"Check then act" has a gap. A 25 s GC pause right after a successful check means A writes long after its lease expired and B took over. Only the resource, checking the token at the moment of the write, can reject the stale writer. Tokens are strictly increasing by design, so duplicates aren't the issue.</p></div>
+</div>
+
+<h3>Leases</h3>
+<p>A lease is a lock with a time limit that the holder must renew (heartbeat) before it expires.</p>
+<div class="tbl"><table><thead><tr><th>Lease length</th><th>Upside</th><th>Downside</th></tr></thead><tbody>
+<tr><td>Short</td><td>Faster failover when the holder dies</td><td>More renewals; more false expirations during pauses</td></tr>
+<tr><td>Long</td><td>Fewer false expirations</td><td>Slower failover</td></tr>
+</tbody></table></div>
+<p>Holders should stop protected work if they can't renew in time, and check remaining lease time before each critical action. But a pause can happen right after the check, so fencing still matters.</p>
+
+<h3>Leader election</h3>
+<p>Leader election is a lock on "being the leader". The leader does work that must be singular: running schedulers, assigning partitions, accepting writes. Followers watch and take over if the leader's lease expires.</p>
+<div class="tbl"><table><thead><tr><th>Approach</th><th>How</th></tr></thead><tbody>
+<tr><td>Coordination service</td><td>etcd's election API (<code>concurrency.Election</code> in Go); ZooKeeper ephemeral sequential nodes (lowest number leads; each node watches the one just before it, avoiding a herd effect); Consul sessions with KV locks.</td></tr>
+<tr><td>Kubernetes Lease</td><td><code>coordination.k8s.io/v1</code> Lease objects used by controllers (client-go <code>leaderelection</code>, controller-runtime). Backed by the API server and etcd.</td></tr>
+<tr><td>Database-based</td><td>A row with <code>leader_id</code> and <code>expires_at</code> updated with conditional writes, or PostgreSQL advisory locks (session-scoped, released if the connection drops). Simple and fine for many app-level singletons, with the same pause caveats.</td></tr>
+<tr><td>Built in</td><td>Many systems elect leaders internally with Raft: Kafka KRaft, CockroachDB, MongoDB's election protocol, Consul, etcd itself.</td></tr>
+</tbody></table></div>
+
+<h3>Consensus: what it solves</h3>
+<p>Consensus means several nodes agree on a single value, or a sequence of values (a replicated log), such that:</p>
+<ul>
+  <li><strong>Agreement:</strong> all correct nodes decide the same value.</li>
+  <li><strong>Validity:</strong> the value was proposed by someone.</li>
+  <li><strong>Termination:</strong> a decision is eventually made, as long as a majority can communicate.</li>
+</ul>
+<p>The <strong>FLP impossibility result</strong> (Fischer, Lynch, Paterson, 1985) shows no deterministic algorithm can guarantee consensus in a fully asynchronous system if even one process may crash. Practical algorithms (Paxos, Raft) are <strong>always safe</strong>, and <strong>live</strong> when the network behaves reasonably, using timeouts.</p>
+<p><strong>Majority quorums:</strong> with 2f + 1 nodes, the system tolerates f failures. 3 nodes tolerate 1; 5 tolerate 2. Even numbers don't help: 4 nodes still tolerate only 1 (a majority of 4 is 3). Use odd numbers. More nodes means more fault tolerance but slower writes (more acknowledgements).</p>
+
+<div class="widget" data-widget="quorum" data-title="Majority quorums"><p>Set N to 3, 4 and 5 with W and R as a majority. Notice that 4 nodes need 3 acks and tolerate only 1 failure, the same as 3 nodes. Raft writes are W = majority.</p></div>
+
+<div class="quiz" data-id="coord-odd-1">
+  <p class="qq">Your team proposes going from a 3-node to a 4-node etcd cluster "for more fault tolerance". What happens?</p>
+  <ol>
+    <li>It now tolerates 2 failures instead of 1</li>
+    <li data-correct>It still tolerates only 1 failure, and writes need 3 acks instead of 2, so it's slower with no gain</li>
+    <li>It can now survive a 2–2 network partition with both sides writing</li>
+  </ol>
+  <div class="why"><p>A majority of 4 is 3, so losing 2 nodes loses quorum, exactly like 3 nodes losing 2. You pay for an extra node and an extra ack per write. In a 2–2 split, <em>neither</em> side has a majority, so nothing can be written. Go to 5 nodes to tolerate 2 failures.</p></div>
+</div>
+
+<h3>Raft in plain words</h3>
+<p>Raft (Ongaro and Ousterhout, 2014, "In Search of an Understandable Consensus Algorithm") was designed to be easier to understand than Paxos. It runs inside etcd, Consul, CockroachDB, TiKV, Kafka KRaft, RabbitMQ quorum queues and many more.</p>
+<ol>
+  <li><strong>Roles:</strong> each node is a leader, follower or candidate.</li>
+  <li><strong>Terms:</strong> time is split into numbered terms, each with at most one leader.</li>
+  <li><strong>Election:</strong> followers expect heartbeats from the leader. A follower that hears nothing for a <strong>randomised election timeout</strong> (150 to 300 ms in the paper's examples) becomes a candidate, increments the term, votes for itself and asks for votes. A node votes for at most one candidate per term, and only for a candidate whose log is at least as up to date as its own. A majority of votes makes a leader. Randomised timeouts make split votes rare.</li>
+  <li><strong>Log replication:</strong> clients send commands to the leader, which appends them to its log and sends them to followers. Once a <strong>majority</strong> has stored an entry it is <strong>committed</strong>; the leader applies it to its state machine and replies. Followers apply committed entries in order.</li>
+  <li><strong>Safety:</strong> the voting rule guarantees a new leader has every committed entry. Followers' conflicting uncommitted entries are overwritten by the leader's log.</li>
+  <li><strong>Partitions:</strong> a leader cut off from the majority can't commit anything. The majority side elects a new leader with a higher term. When the partition heals, the old leader sees the higher term and steps down.</li>
+</ol>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Client
+  participant L as Leader (term 5)
+  participant F1 as Follower 1
+  participant F2 as Follower 2
+  C->>L: SET x=3
+  L->>L: append entry
+  L->>F1: AppendEntries
+  L->>F2: AppendEntries
+  F1-->>L: ok
+  Note over L,F1: majority (L + F1) has it, committed
+  L->>L: apply x=3
+  L-->>C: success
+  F2-->>L: ok (late)
+</pre>
+<p><strong>Paxos</strong> (Leslie Lamport) is the older family (Multi-Paxos for logs), used in Google's Chubby and Spanner. Raft and Multi-Paxos are similar in power; Raft is more prescriptive. <strong>ZAB</strong> (ZooKeeper Atomic Broadcast) is ZooKeeper's own protocol.</p>
+
+<div class="order" data-id="raft-order" data-title="A Raft leader change and a write">
+  <p>The leader crashes. Put the events in order, ending with a committed write.</p>
+  <ol>
+    <li>A follower's randomised election timeout fires with no heartbeat received</li>
+    <li>It becomes a candidate, increments the term and votes for itself</li>
+    <li>It requests votes; peers with a log no more up to date grant them</li>
+    <li>With a majority of votes it becomes leader and starts sending heartbeats</li>
+    <li>A client command arrives; the leader appends it and sends AppendEntries</li>
+    <li>A majority has stored the entry, so it is committed, applied and acknowledged</li>
+  </ol>
+  <div class="why"><p>Election always comes first: missing heartbeats trigger a timeout, the candidate bumps the term and self-votes, and peers only vote for candidates whose log is at least as current, which is what guarantees the new leader has all committed entries. Only a leader accepts writes, and an entry is committed once a majority stores it, not when every follower has it.</p></div>
+</div>
+
+<div class="quiz" data-id="coord-raft-1">
+  <p class="qq">A 5-node Raft cluster partitions into {old leader, 1 follower} and {3 followers}. What happens to a write sent to the old leader?</p>
+  <ol>
+    <li>It commits, because the old leader is still leader for its term</li>
+    <li data-correct>It can't commit (only 2 of 5 acks); the majority side elects a new leader with a higher term, and the old leader steps down when the partition heals</li>
+    <li>Both sides commit writes and Raft merges them after healing</li>
+  </ol>
+  <div class="why"><p>Committing needs a majority (3 of 5). The minority side can append but never commit, so clients time out. The 3-node side elects a leader in a higher term and keeps serving. On healing, the old leader sees the higher term, steps down, and its uncommitted entries are overwritten. Raft never has two sides committing, which is the whole point.</p></div>
+</div>
+
+<h3>The coordination services</h3>
+<div class="tbl"><table><thead><tr><th>Service</th><th>What it gives you</th><th>Watch out for</th></tr></thead><tbody>
+<tr><td><strong>etcd</strong> (Raft)</td><td>Key-value store behind Kubernetes. Linearizable reads and writes, leases (keys deleted when the lease expires), watches, transactions (compare-and-swap), monotonic revisions (great for fencing), election and lock helpers.</td><td>Metadata only: request size limit around 1.5 MB, default DB quota 2 GB, configurable to about 8 GB recommended. fsync on every commit, so it needs fast SSDs; monitor <code>wal_fsync_duration</code>.</td></tr>
+<tr><td><strong>ZooKeeper</strong> (ZAB)</td><td>Hierarchical znodes; ephemeral nodes (deleted when the session ends); sequential nodes; one-time watches. Recipes via Apache Curator: locks, leader election, barriers, counters.</td><td>Older JVM ops model; subtle session semantics. Long history in Hadoop, HBase, older Kafka (now KRaft), Solr, ClickHouse (ClickHouse Keeper is a compatible replacement).</td></tr>
+<tr><td><strong>Consul</strong> (Raft)</td><td>Service discovery, health checks and KV; sessions for locks; multi-datacenter.</td><td>More than you need just for locks; good when you also want discovery and a mesh.</td></tr>
+</tbody></table></div>
+<p><strong>Others:</strong> Google Chubby (internal; the classic 2006 lock-service paper), Kubernetes Leases, database advisory locks, Redis (not consensus-based by default; see the Redlock debate in Chapter 10), and DynamoDB conditional writes (lock tables with lease expiry; AWS ships a DynamoDB Lock Client).</p>
+
+<h3>Avoiding locks altogether</h3>
+<p>Often the best distributed lock is no lock:</p>
+<ul>
+  <li><strong>Partition the work</strong> so each key has one owner (Kafka partitions, consistent hashing in Chapter 31). One consumer per partition gives natural mutual exclusion per key.</li>
+  <li><strong>Use the database's concurrency control:</strong> transactions, <code>SELECT ... FOR UPDATE SKIP LOCKED</code> to claim jobs, conditional updates, unique constraints.</li>
+  <li><strong>Make operations idempotent</strong> so duplicates are harmless and an efficiency lock is enough.</li>
+  <li><strong>Single-writer principle:</strong> route all writes for an entity to one process (actor model: Akka, Orleans, Durable Objects).</li>
+</ul>
+
+<h3>Worked example: a singleton scheduler with leader election</h3>
+<p><em>Illustrative.</em> A "billing-run" service runs 3 replicas for availability, but only one may generate monthly invoices. If the leader dies, another takes over within about 15 s. Invoices must <strong>never</strong> be generated twice. Design it before revealing.</p>
+<details class="try"><summary>Try it yourself first, then reveal the worked answer</summary>
+<p><strong>Design:</strong></p>
+<ol>
+  <li>Leader election via etcd (or a Kubernetes Lease) with a 10 s lease.</li>
+  <li>The leader takes a fencing token: the etcd revision of its election key.</li>
+  <li>Invoice writes go to PostgreSQL with a check against the highest token seen for the run, plus a unique constraint on <code>(tenant_id, billing_period)</code> as the final idempotency safety net.</li>
+</ol>
+<p><strong>Go with etcd election.</strong> <code>Campaign</code> blocks until we lead; <code>sess.Done()</code> fires when the lease is lost, and we stop work immediately.</p>
+<pre><code>cli, _ := clientv3.New(clientv3.Config{Endpoints: []string{"etcd-1:2379", "etcd-2:2379", "etcd-3:2379"}})
+sess, _ := concurrency.NewSession(cli, concurrency.WithTTL(10)) // 10 s lease, auto-renewed
+defer sess.Close()
+
+elec := concurrency.NewElection(sess, "/billing-run/leader")
+if err := elec.Campaign(ctx, hostname); err != nil { log.Fatal(err) } // blocks until leader
+
+resp, _ := elec.Leader(ctx)
+fencingToken := resp.Kvs[0].CreateRevision // monotonic across leaders
+
+go func() {
+    &lt;-sess.Done() // lease lost (long pause or network issue)
+    log.Println("lost leadership; stopping work")
+    cancelWork()
+}()
+
+runBillingWith(ctxWork, fencingToken)</code></pre>
+<p><strong>Fencing check in the database.</strong> The claim only succeeds if no newer leader has claimed the run; every invoice write checks the token is still current.</p>
+<pre><code>CREATE TABLE billing_runs (
+  period        text PRIMARY KEY,
+  fencing_token bigint NOT NULL,
+  status        text NOT NULL
+);
+
+-- Leader claims the run; succeeds only if no newer leader has claimed it
+INSERT INTO billing_runs(period, fencing_token, status) VALUES ('2026-11', :token, 'RUNNING')
+ON CONFLICT (period) DO UPDATE SET fencing_token = EXCLUDED.fencing_token, status = 'RUNNING'
+WHERE billing_runs.fencing_token &lt; EXCLUDED.fencing_token AND billing_runs.status &lt;&gt; 'DONE';
+
+-- Every invoice write checks the token is still current
+INSERT INTO invoices(tenant_id, period, amount)
+SELECT :tenant, :period, :amount
+WHERE EXISTS (SELECT 1 FROM billing_runs WHERE period = :period AND fencing_token = :token)
+ON CONFLICT (tenant_id, period) DO NOTHING;   -- idempotent safety net</code></pre>
+<p><strong>Kubernetes Lease election</strong> (client-go, Fabric8, Spring Cloud Kubernetes): frameworks expose "on granted" and "on revoked" callbacks. Do work only between them, and stop immediately on revoke.</p>
+<p><strong>Python efficiency lock with Redis</strong>, acceptable for avoiding duplicate cache warming. The release script deletes the key only if it still holds <em>our</em> token.</p>
+<pre><code>import uuid
+RELEASE = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
+
+def with_efficiency_lock(r, name, ttl_ms, fn):
+    token = str(uuid.uuid4())
+    if not r.set(f"lock:{name}", token, nx=True, px=ttl_ms):
+        return False                                 # someone else is doing it
+    try:
+        fn()
+        return True
+    finally:
+        r.eval(RELEASE, 1, f"lock:{name}", token)   # release only our own lock</code></pre>
+<p><strong>PostgreSQL advisory lock</strong> for a simple app-level singleton. It is session-scoped, so you must hold the same connection.</p>
+<pre><code>const client = await pool.connect();   // session-scoped: hold this connection
+const { rows } = await client.query("SELECT pg_try_advisory_lock(hashtext('nightly-export')) AS ok");
+if (rows[0].ok) {
+  try { await runNightlyExport(); }
+  finally { await client.query("SELECT pg_advisory_unlock(hashtext('nightly-export'))"); client.release(); }
+} else {
+  client.release();                    // another instance holds it
+}</code></pre>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Consensus</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>etcd</td><td>Raft</td><td>Simple KV, leases, watches, revisions; Kubernetes-native</td><td>Small data only; disk-latency sensitive</td><td>Coordination, config, leader election (especially near Kubernetes)</td></tr>
+<tr><td>ZooKeeper + Curator</td><td>ZAB</td><td>Mature recipes; ephemeral and sequential nodes</td><td>Older ops model; JVM; subtle session semantics</td><td>Existing Hadoop or JVM ecosystems</td></tr>
+<tr><td>Consul</td><td>Raft</td><td>Service discovery + KV + health + multi-DC</td><td>More than you need for locks alone</td><td>You also need service discovery</td></tr>
+<tr><td>Kubernetes Lease</td><td>(etcd)</td><td>Built in; libraries handle it</td><td>Tied to API server health and latency</td><td>Controllers and K8s-native singletons</td></tr>
+<tr><td>PostgreSQL advisory locks / row leases</td><td>DB transactions</td><td>No new system</td><td>Tied to DB availability; PgBouncer transaction mode breaks session locks</td><td>App-level singletons with an existing DB</td></tr>
+<tr><td>DynamoDB lock client / conditional writes</td><td>DynamoDB</td><td>Managed; works serverless</td><td>Lease and clock caveats</td><td>AWS serverless coordination</td></tr>
+<tr><td>Redis <code>SET NX PX</code> / Redlock</td><td>None (single node) / debated</td><td>Very simple, fast</td><td>Not safe for correctness without fencing</td><td>Efficiency locks only</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="coord-two-leaders" data-title="Duplicate invoices after a GC pause">
+  <div class="step" data-step="start">
+    <p>Monday morning, support has 140 tickets: tenants received two November invoices. Logs show billing-run pod <code>b-0</code> logged "leader, token 812" at 02:00, then nothing until 02:00:31, when it resumed writing. Meanwhile <code>b-2</code> logged "leader, token 813" at 02:00:12. GC logs on <code>b-0</code> show a 25 s stop-the-world pause. The lease is 10 s. What first?</p>
+    <button data-go="lease">Raise the lease to 60 s so pauses don't cause expiry</button>
+    <button data-go="cleanup">Stop the run, void and refund the duplicate invoices, notify affected tenants</button>
+    <button data-go="gc">Tune the JVM GC so pauses never exceed 10 s</button>
+  </div>
+  <div class="step" data-step="lease">
+    <p>That reduces the chance but doesn't fix customers who were double-billed, and a 60 s lease means a minute of no leader when a pod really dies. You still need to deal with the 140 tenants. What now?</p>
+    <button data-go="cleanup">Void and refund the duplicates first</button>
+  </div>
+  <div class="step" data-step="gc">
+    <p>Good hygiene, but customers are still holding two invoices, and no GC tuning guarantees a pause bound (VM migrations and swapping pause processes too). Deal with the damage first?</p>
+    <button data-go="cleanup">Yes, void and refund the duplicates</button>
+  </div>
+  <div class="step" data-step="cleanup">
+    <p>Duplicates are voided by 11:00 (the Chapter 82 playbook). Now the permanent fix. Which design guarantees this can't recur?</p>
+    <button data-go="fence">Fencing tokens checked by the database on every write, a unique constraint on (tenant_id, period), stop work on lease loss, and tune GC</button>
+    <button data-go="redis">Switch the leader election to a Redlock across 5 Redis nodes</button>
+    <button data-go="check">Have the leader check its lease before each invoice write</button>
+  </div>
+  <div class="step" data-step="fence" data-end="good"><p>Correct. You accept that a paused holder will wake up believing it leads, and make the <em>resource</em> reject it: writes carrying token 812 fail once 813 has claimed the run. The unique constraint makes even a fencing bug harmless, and stopping work on <code>sess.Done()</code> narrows the window further.</p></div>
+  <div class="step" data-step="redis" data-end="bad"><p>Redlock has the same fundamental problem: after a pause, the old holder doesn't know its lock expired. Without fencing at the resource, any lock service, consensus-backed or not, allows this.</p></div>
+  <div class="step" data-step="check" data-end="meh"><p>Narrows the window but doesn't close it: a pause can hit right after the check passes. Only a check at the resource, at write time, is safe.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Incident</th><th>What you see</th><th>Why</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Two leaders after a GC pause</td><td>Duplicate monthly invoices</td><td>25 s GC pause; 10 s lease expired; new leader started; old one woke and kept writing</td><td>Remove duplicates (Chapter 82); refund or void</td><td>Fencing tokens checked by the DB; unique constraints; stop work on lease loss; tune GC</td></tr>
+<tr><td>etcd slow, Kubernetes unstable</td><td>API server slow; controllers lose leases; pods restart; etcd logs "apply request took too long"</td><td>etcd on shared network disks with high fsync latency; DB grown large with many events</td><td>Defragment etcd; reduce noisy controllers; move to faster disks</td><td>Dedicated SSDs; monitor fsync and backend commit durations; compaction and quota settings; managed control planes</td></tr>
+<tr><td>Lost quorum</td><td>Coordination cluster rejects writes; elections stop; dependents can't elect leaders</td><td>2 of 3 nodes in the same zone, which failed</td><td>Restore nodes; last resort, the documented DR procedure (restore etcd from snapshot, force a new cluster), which is risky</td><td>Spread across 3 zones; 5 nodes for critical clusters; regular snapshots; tested restore runbook</td></tr>
+<tr><td>Lock never released</td><td>Nightly job hasn't run for 3 days; lock key with no TTL</td><td>Lock without expiry; holder crashed</td><td>Delete the stale lock after confirming no holder is running</td><td>Always leases or TTLs; monitor lock age; alert when singleton jobs miss their schedule</td></tr>
+<tr><td>Advisory locks broken by a pooler</td><td>Two instances both "hold" the same PostgreSQL advisory lock</td><td>PgBouncer in transaction mode reassigns server connections between transactions; session locks don't follow the client</td><td>Stop one instance</td><td>Direct (session-mode) connection, <code>pg_try_advisory_xact_lock</code> inside a transaction, or a lease table</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+  <li>First ask: can we avoid the lock? Partitioning, idempotency and database constraints are simpler and safer.</li>
+  <li>Classify locks as efficiency or correctness. Correctness locks need consensus plus fencing at the resource.</li>
+  <li>Leases expire and processes pause. Design for a holder that thinks it still holds the lock.</li>
+  <li>Use proven coordination services. Never implement consensus yourself for production.</li>
+  <li>Run coordination clusters with odd sizes across failure domains, on fast disks, with monitoring and backups. They are tier-0 infrastructure.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Distributed lock = lease</div><div>It must expire because holders crash. A paused holder can keep acting after its lease expired and someone else took over.</div></div>
+  <div class="fc"><div>Fencing token</div><div>A monotonic number issued with each grant and sent with every write. The resource rejects any token lower than the highest it has seen.</div></div>
+  <div class="fc"><div>Efficiency vs correctness lock</div><div>Efficiency: duplicates only waste work, a Redis lock is fine. Correctness: duplicates corrupt data, so consensus plus fencing, or no lock at all.</div></div>
+  <div class="fc"><div>Raft election</div><div>Randomised timeout → candidate bumps term, votes for itself → peers vote once per term for an up-to-date log → majority wins.</div></div>
+  <div class="fc"><div>Raft commit</div><div>Leader appends, replicates via AppendEntries; an entry is committed once a majority stores it, then applied and acknowledged.</div></div>
+  <div class="fc"><div>Why odd cluster sizes</div><div>2f+1 nodes tolerate f failures. 4 nodes tolerate 1, like 3, but need more acks. Use 3 or 5, across zones.</div></div>
+  <div class="fc"><div>Avoiding locks</div><div>Partition so each key has one owner, use DB transactions and SKIP LOCKED, make operations idempotent, single-writer actors.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Why is a distributed lock harder than a local mutex?</summary><div class="a">
+  <p>A local mutex lives in one OS that sees everything: if the holder dies, the kernel releases it, and there's no network between them. Across machines:</p>
+  <ul>
+    <li>Holders crash without releasing, so locks must expire: they become leases.</li>
+    <li>Holders pause (GC, VM migration, swapping) longer than the lease, then wake believing they still hold it.</li>
+    <li>Messages (renewals, releases) are delayed or lost.</li>
+    <li>Clocks drift, so expiry times are approximate.</li>
+    <li>The lock service itself must be fault tolerant, which needs consensus.</li>
+  </ul>
+  <p>The result: a lease guarantees one holder <em>as the lock service sees it</em>, not one actor at any instant. For correctness, the resource must enforce it with fencing tokens.</p>
+</div></details>
+<details class="q"><summary>What is a fencing token and how does it prevent corruption?</summary><div class="a">
+  <p>A strictly increasing number the lock service issues with every grant (etcd revision, ZooKeeper zxid or sequential node number, a DB sequence). The holder attaches it to every write. The protected resource stores the highest token seen and rejects writes with a lower one.</p>
+  <p>Example: A gets 33 and pauses; its lease expires; B gets 34 and writes; A wakes and writes with 33, which is rejected because 34 has been seen. It works because the check happens at the resource, at the moment of the write, closing the gap that any client-side "am I still the holder?" check leaves. The resource must support it: <code>UPDATE ... WHERE last_token &lt; :token</code>, or conditional writes in DynamoDB or object storage.</p>
+</div></details>
+<details class="q"><summary>Explain the difference between an efficiency lock and a correctness lock.</summary><div class="a">
+  <p>From Kleppmann's 2016 analysis. An <strong>efficiency lock</strong> prevents duplicate work, like two workers building the same report or warming the same cache. If it fails occasionally, you waste some compute. A simple Redis <code>SET NX PX</code> with a token-checked release is fine.</p>
+  <p>A <strong>correctness lock</strong> prevents corruption, like two writers updating an account or two leaders sending invoices. Occasional failure is unacceptable, so you need a consensus-backed lock (etcd, ZooKeeper) <em>and</em> fencing tokens checked by the resource, plus idempotency constraints as a safety net. Better still, redesign so you don't need a lock: transactions, conditional writes, or single-writer partitioning.</p>
+</div></details>
+<details class="q"><summary>Describe how Raft elects a leader and commits a log entry.</summary><div class="a">
+  <p><strong>Election:</strong> nodes are followers, candidates or leaders, and time is divided into terms. The leader sends heartbeats. A follower that hears nothing within a randomised election timeout (e.g. 150 to 300 ms) becomes a candidate, increments the term, votes for itself and sends RequestVote. Each node grants at most one vote per term, and only to a candidate whose log is at least as up to date as its own. With a majority, the candidate becomes leader for that term. Randomised timeouts make split votes rare; if one happens, a new term starts.</p>
+  <p><strong>Commit:</strong> the client sends a command to the leader, which appends it to its log and sends AppendEntries to followers. Once a majority (including the leader) has stored it, it's committed; the leader applies it to its state machine and replies. Followers learn the commit index and apply in order. The voting rule ensures any future leader has all committed entries; conflicting uncommitted entries on followers are overwritten. A leader isolated in a minority can't commit and steps down when it sees a higher term.</p>
+</div></details>
+<details class="q"><summary>Why do consensus clusters use an odd number of nodes?</summary><div class="a">
+  <p>Decisions need a majority. With 2f+1 nodes you tolerate f failures: 3 tolerate 1, 5 tolerate 2. Adding a node to make it even doesn't raise tolerance: 4 nodes need 3 for a majority, so they still tolerate only 1, while every write waits for one more ack and there's one more machine to run. Even sizes also allow symmetric splits (2–2) where neither side has a majority. So use 3 for most clusters and 5 for critical ones, spread across failure domains: 2 of 3 nodes in one zone means a zone failure loses quorum.</p>
+</div></details>
+<details class="q"><summary>How would you ensure a scheduled job runs on only one of several replicas?</summary><div class="a">
+  <p><strong>Clarify:</strong> what happens if it runs twice? Is that wasteful or harmful?</p>
+  <ul>
+    <li><strong>Cheapest:</strong> don't run the scheduler in every replica; use a Kubernetes CronJob with <code>concurrencyPolicy: Forbid</code> or an external scheduler. That still needs idempotency, since retries can rerun it.</li>
+    <li><strong>Leader election:</strong> etcd election, a Kubernetes Lease (client-go <code>leaderelection</code>), ZooKeeper via Curator, or a DB lease row / advisory lock if you already have Postgres. Only the leader schedules; stop immediately when leadership is revoked.</li>
+    <li><strong>If duplicates are harmful</strong> (invoices): take a fencing token from the election, have every write check it in the DB, and add unique constraints such as <code>(tenant_id, period)</code> so a duplicate is a no-op.</li>
+    <li><strong>Operate it:</strong> leases with TTLs (never locks without expiry), monitor lock age, alert when the job misses its schedule. With PgBouncer in transaction mode, use transaction-level advisory locks or a lease table.</li>
+  </ul>
+</div></details>
+<details class="q"><summary>Compare etcd, ZooKeeper and Consul.</summary><div class="a">
+  <ul>
+    <li><strong>etcd:</strong> Raft-based flat KV store, the backbone of Kubernetes. Linearizable ops, leases, watches, transactions and monotonic revisions (ideal fencing tokens). Built for small metadata (about 1.5 MB requests, 2 GB default quota); very sensitive to fsync latency. Default choice near Kubernetes.</li>
+    <li><strong>ZooKeeper:</strong> ZAB protocol, hierarchical znodes with ephemeral and sequential nodes and one-time watches; Curator provides battle-tested recipes. Mature but older JVM ops model with subtle session semantics. Choose it inside existing Hadoop/HBase/Solr ecosystems.</li>
+    <li><strong>Consul:</strong> Raft-based, combining service discovery, health checks, KV, sessions for locks, multi-datacenter support, and a mesh. Choose it when you want discovery too; overkill for locks alone.</li>
+  </ul>
+  <p>All need odd-sized clusters across zones, fast disks, monitoring and backups.</p>
+</div></details>
+<details class="q"><summary>Is a Redis lock safe for protecting a bank balance update? Why or why not?</summary><div class="a">
+  <p>No, not on its own. A single Redis node isn't consensus-based: with async replication, a failover can lose the lock key and grant it to a second client. Redlock (multiple independent nodes) is debated because it relies on timing assumptions. And even with a perfect lock service, a client that pauses past its TTL will wake up and write while another client holds the lock; no lock service can prevent that without fencing.</p>
+  <p>For a balance, avoid the distributed lock entirely: use a database transaction with row locking or a conditional update (<code>UPDATE accounts SET balance = balance - :amt WHERE id = :id AND balance &gt;= :amt AND version = :v</code>), record transfers idempotently with unique transaction IDs, or route all writes for an account to a single writer. Use Redis locks only as efficiency locks.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 31 · Consistent Hashing, Unique IDs and Clocks</div>
+<section id="hashing-ids-clocks" data-toc="Hashing, IDs, clocks"><h2><span class="num">Chapter 31 · §03</span>Consistent Hashing, Unique IDs and Clocks</h2>
+<label class="done-mark"><input type="checkbox" data-sec="hashing-ids-clocks"> Mark this chapter as understood</label>
+
+<h3>The idea</h3>
+<p>Three small-looking problems appear in every distributed system.</p>
+<ul>
+<li><strong>Consistent hashing:</strong> which server holds this key, such that adding or removing a server moves only a small share of keys? Essential for caches, sharded databases and load balancing.</li>
+<li><strong>Unique IDs:</strong> how can many machines create identifiers that never collide without asking a central counter?</li>
+<li><strong>Clocks:</strong> what time is it, and which event came first? Hard, because every clock drifts, jumps and disagrees.</li>
+</ul>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p><strong>Hashing:</strong> a round table with seats 0 to 359. Each guest (key) sits at their number and is served by the next waiter (server) clockwise. A new waiter takes guests from just one neighbour. <strong>IDs:</strong> each post office prints receipts with its branch code, the date and a counter, so no two branches collide and nobody phones head office. <strong>Clocks:</strong> office wristwatches are each seconds off. Two memos marked "10:00:03" cannot be ordered by trusting the watches.</p></div>
+
+<pre class="mermaid">
+flowchart LR
+  K1["key: user 42"] --> H[Hash function]
+  K2["key: user 77"] --> H
+  H --> R["Hash ring 0 .. 2^32"]
+  R --> A["Node A: vnodes A1 A2 A3"]
+  R --> B["Node B: vnodes B1 B2 B3"]
+  R --> C["Node C: vnodes C1 C2 C3"]
+  D["New node D"] -. takes only nearby ranges .-> R
+</pre>
+
+<h3>Why hash(key) mod N fails</h3>
+<p>With N servers, <code>hash(key) % N</code> spreads keys evenly. Change N from 4 to 5 and roughly 80% of keys map to a different server. For a cache that means a flood of misses and a stampede on the database. For a sharded database it means moving most of the data.</p>
+
+<h3>Consistent hashing</h3>
+<p>Introduced by Karger et al. (1997) for distributed web caches.</p>
+<ol>
+<li>Hash each node to a position on a ring (for example 0 to 2<sup>32</sup>-1).</li>
+<li>Hash each key onto the same ring.</li>
+<li>A key belongs to the first node clockwise from it.</li>
+<li>Adding a node takes only the keys between it and its predecessor (about 1/N of all keys). Removing a node hands its keys to its successor.</li>
+</ol>
+<div class="widget" data-widget="hashring" data-title="Consistent hashing vs mod N"><p>Add and remove nodes and compare how many keys move under mod N versus the ring. Then raise the virtual node count and watch the load balance.</p></div>
+
+<div class="quiz" data-id="hash31-1">
+  <p class="qq">A cache cluster grows from 4 nodes to 5. Roughly what share of keys move with mod N versus a consistent hash ring?</p>
+  <ol>
+    <li>About 20% for both</li>
+    <li data-correct>About 80% with mod N, about 20% with the ring</li>
+    <li>About 20% with mod N, about 80% with the ring</li>
+    <li>About 50% for both</li>
+  </ol>
+  <div class="why"><p>With mod N the divisor changes, so most hash results land elsewhere (about 80% here). On the ring only the new node's arc changes owner, about 1/5 of the keys. The tempting "both 20%" ignores that mod N reshuffles everything.</p></div>
+</div>
+
+<h3>Virtual nodes, replication and weighting</h3>
+<ul>
+<li><strong>Virtual nodes (vnodes):</strong> with only a few nodes the arcs are uneven. Give each physical node many ring positions (100 to 256). Load evens out, and when a node leaves, its keys scatter over many nodes instead of landing on one neighbour.</li>
+<li><strong>Weighting:</strong> bigger machines get more vnodes.</li>
+<li><strong>Replication:</strong> store each key on the next R distinct physical nodes clockwise (Dynamo, Cassandra).</li>
+</ul>
+<p>Used by Memcached clients (ketama), Dynamo, Cassandra, Riak, ScyllaDB, Envoy ring hash and Maglev, HAProxy and Nginx consistent hashing, and chat systems routing users to servers.</p>
+
+<div class="quiz" data-id="hash31-2">
+  <p class="qq">Why give each physical node many virtual nodes?</p>
+  <ol>
+    <li>To increase the replication factor</li>
+    <li>To make hashing cryptographically secure</li>
+    <li data-correct>To even out range sizes and spread a departing node's keys across many nodes</li>
+    <li>To avoid hashing the keys at all</li>
+  </ol>
+  <div class="why"><p>One position per node gives random, uneven arcs, and a failure dumps the whole arc on a single neighbour, which may overload. Many vnodes average out the arcs and spread the handoff. They have nothing to do with replication or security.</p></div>
+</div>
+
+<h3>Alternatives and bounded loads</h3>
+<div class="tbl"><table><thead><tr><th>Scheme</th><th>How it works</th><th>Trade-off</th></tr></thead><tbody>
+<tr><td>Rendezvous (HRW)</td><td>Score = hash(key, node) for each node; pick highest</td><td>No ring; O(N) per lookup, fine for small N; only keys on a changed node move</td></tr>
+<tr><td>Jump consistent hash (Google, 2014)</td><td>Tiny function mapping a key to a bucket number</td><td>Perfectly balanced and fast, but nodes can only be added or removed at the end of a numbered list</td></tr>
+<tr><td>Maglev (Google, 2016)</td><td>Lookup table built from node preferences</td><td>Very fast lookups; used in load balancers</td></tr>
+<tr><td>Fixed logical partitions plus directory</td><td>Many fixed partitions assigned to nodes in a map</td><td>Often simplest for databases</td></tr>
+</tbody></table></div>
+<p><strong>Bounded loads</strong> (Mirrokni, Thorup, Zadimoghaddam, 2016): plain consistent hashing can still overload a node owning hot keys. This variant caps each node's load and spills to the next node. HAProxy exposes it as <code>hash-balance-factor</code>.</p>
+
+<h3>Unique ID generation</h3>
+<p>Weigh these requirements:</p>
+<ul>
+<li><strong>Uniqueness</strong> across machines without coordination.</li>
+<li><strong>Size:</strong> 64-bit fits a BIGINT and indexes well; 128-bit is larger.</li>
+<li><strong>Time ordering:</strong> keeps B-tree inserts near the end of the index and gives rough sort by creation.</li>
+<li><strong>Unpredictability:</strong> sequential IDs leak volume and enable enumeration if authorization is weak.</li>
+<li><strong>Readability:</strong> short codes for invoices.</li>
+</ul>
+<div class="tbl"><table><thead><tr><th>Scheme</th><th>Size</th><th>Time-ordered</th><th>Coordination</th><th>Notes</th></tr></thead><tbody>
+<tr><td>DB auto-increment / sequence</td><td>64-bit</td><td>Yes</td><td>Central DB</td><td>Simple; bottleneck across shards; leaks volume</td></tr>
+<tr><td>Block allocation (hi/lo)</td><td>64-bit</td><td>Roughly</td><td>Occasional</td><td>Each app reserves a block, such as 1,000 IDs</td></tr>
+<tr><td>UUIDv4</td><td>128-bit</td><td>No</td><td>None</td><td>Ubiquitous; random inserts hurt B-tree locality (esp. InnoDB clustered PKs)</td></tr>
+<tr><td>UUIDv7 (RFC 9562, 2024)</td><td>128-bit</td><td>Yes (ms timestamp + random)</td><td>None</td><td>Modern default for 128-bit IDs</td></tr>
+<tr><td>ULID</td><td>128-bit</td><td>Yes</td><td>None</td><td>26-char Base32, lexicographically sortable</td></tr>
+<tr><td>Snowflake (Twitter, 2010)</td><td>64-bit</td><td>Yes</td><td>Worker ID assignment</td><td>41-bit ms time + 10-bit worker + 12-bit sequence (4,096 IDs/ms/worker)</td></tr>
+<tr><td>Sonyflake, Instagram-style</td><td>64-bit</td><td>Yes</td><td>Worker or shard ID</td><td>Different bit splits; Instagram embedded the logical shard ID</td></tr>
+<tr><td>KSUID</td><td>160-bit</td><td>Yes (second resolution)</td><td>None</td><td>Used by Segment</td></tr>
+<tr><td>NanoID / short codes</td><td>Configurable</td><td>No</td><td>None (check collisions)</td><td>Short public codes; compute collision probability</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="hash31-3">
+  <p class="qq">Why do random UUIDv4 primary keys hurt write performance on a clustered B-tree (such as InnoDB) compared with UUIDv7?</p>
+  <ol>
+    <li data-correct>Random keys insert at arbitrary pages, causing page splits and cache misses; time-ordered keys append near the end</li>
+    <li>UUIDv4 is longer than UUIDv7</li>
+    <li>UUIDv4 requires a central coordinator</li>
+    <li>UUIDv4 values collide more often</li>
+  </ol>
+  <div class="why"><p>Both are 128-bit and coordination-free. The difference is ordering: UUIDv7 starts with a millisecond timestamp so new rows land in the hot right-hand edge of the index, while v4 scatters inserts across the whole tree.</p></div>
+</div>
+
+<h3>Snowflake layout and pitfalls</h3>
+<pre><code>| 1 bit unused | 41 bits: ms since custom epoch | 10 bits: worker id | 12 bits: sequence |</code></pre>
+<p>41 bits of milliseconds is about 69 years from your chosen epoch. Pitfalls:</p>
+<ul>
+<li><strong>Duplicate worker IDs</strong> cause collisions. Assign them from config, a Kubernetes StatefulSet ordinal or a coordination service.</li>
+<li><strong>Clock moving backwards</strong> (after an NTP correction) can reissue old values. Implementations should wait or refuse.</li>
+</ul>
+<p><strong>Recommendations.</strong> Internal keys on a single DB: BIGINT sequences are fine. Distributed generation: UUIDv7, or Snowflake-style 64-bit if you need compact integers. Public IDs: do not expose guessable sequences, and always enforce authorization. Human-facing numbers such as invoices often need gapless per-tenant sequences: use a counter row in a transaction (<code>UPDATE counters SET n = n + 1 ... RETURNING n</code>) and accept the contention.</p>
+
+<div class="sort" data-id="hash31-sort" data-title="Pick the ID scheme" data-bins="Sequence / counter|UUIDv7 or Snowflake|Random (v4 / NanoID)">
+  <p>Which scheme fits each need best?</p>
+  <ul>
+    <li data-bin="Sequence / counter">Gapless per-tenant invoice numbers required by law<span class="note">Only a transactional counter guarantees no gaps; accept the row contention.</span></li>
+    <li data-bin="UUIDv7 or Snowflake">Primary key for orders created by 50 services in several regions<span class="note">Coordination-free and time-ordered keeps index inserts local.</span></li>
+    <li data-bin="Random (v4 / NanoID)">Short unguessable share link for a document<span class="note">Unpredictability matters more than ordering; check collision odds for the length.</span></li>
+    <li data-bin="UUIDv7 or Snowflake">Compact 64-bit IDs for a huge table with many writers<span class="note">Snowflake fits a BIGINT; just manage worker IDs.</span></li>
+    <li data-bin="Sequence / counter">Single Postgres, internal table, no public exposure<span class="note">A BIGINT sequence is simplest and smallest.</span></li>
+  </ul>
+</div>
+
+<h3>Physical clocks</h3>
+<p>Every machine has a quartz clock that drifts, commonly tens of parts per million (seconds per day). <strong>NTP</strong> syncs to reference servers (milliseconds over the internet, better inside a data centre). Clouds offer precise services (Amazon Time Sync, Google's leap-smearing NTP, Azure time sync), and <strong>PTP</strong> gives microsecond sync on supporting hardware.</p>
+<ul>
+<li><strong>Skew:</strong> two machines disagree by ms to seconds, more if NTP is broken.</li>
+<li><strong>Jumps:</strong> NTP can step a clock; VMs can jump after migration or pause.</li>
+<li><strong>Leap seconds:</strong> an occasional extra second (none since 2016; the 2022 decision is to stop by 2035). Several services broke on June 30, 2012. Google and AWS smear the second over hours.</li>
+</ul>
+<div class="grid2">
+<div><h4>Wall clock</h4><p><code>Date.now()</code>, <code>time.time()</code>, <code>System.currentTimeMillis()</code>. Can jump. Use for human-facing and stored "when it happened" timestamps.</p></div>
+<div><h4>Monotonic clock</h4><p><code>performance.now()</code>, <code>time.monotonic()</code>, <code>System.nanoTime()</code>. Never goes backwards. Use for durations and timeouts.</p></div>
+</div>
+<ul>
+<li>Never measure elapsed time with wall-clock differences.</li>
+<li>Never order events across machines by comparing timestamps; last-write-wins with skew silently loses data.</li>
+<li>Store UTC, convert at display, and store the user's time zone separately when business rules need it.</li>
+</ul>
+
+<div class="quiz" data-id="hash31-4">
+  <p class="qq">You time an API call with <code>Date.now()</code> before and after. Metrics occasionally show negative latency. Why?</p>
+  <ol>
+    <li>The API returned before it was called</li>
+    <li data-correct>NTP stepped the wall clock backwards mid-call; use a monotonic clock</li>
+    <li>The server's cache was cold</li>
+    <li>Date.now() has only second resolution</li>
+  </ol>
+  <div class="why"><p>The wall clock can be adjusted at any moment. A monotonic clock only moves forward, so differences are always valid durations. Resolution is a separate, minor issue.</p></div>
+</div>
+
+<h3>Logical clocks</h3>
+<p>When you need order (what could have caused what) rather than real time, use logical clocks.</p>
+<h4>Lamport timestamps (1978)</h4>
+<ul>
+<li>Each process keeps a counter, increments it before each event and sends it with messages.</li>
+<li>On receive: <code>counter = max(local, received) + 1</code>.</li>
+<li>If A happened-before B then L(A) &lt; L(B). The reverse does not hold, so a smaller number does not prove causality.</li>
+<li>Ties broken by process ID give a total order consistent with causality, but concurrency cannot be detected.</li>
+</ul>
+<h4>Vector clocks</h4>
+<ul>
+<li>Each process holds a vector of counters, one per process. Increment your own entry on each event; merge by element-wise max on receive.</li>
+<li>If every entry of V1 is at most V2, V1 happened-before V2. If neither dominates, the events are concurrent: a conflict.</li>
+<li>Used by Dynamo-style stores and Riak. They grow with participants, so version vectors (per replica) and dotted version vectors keep them manageable.</li>
+</ul>
+<h4>Hybrid clocks and TrueTime</h4>
+<ul>
+<li><strong>HLC (Kulkarni, 2014):</strong> physical time plus a logical counter: close to wall-clock yet respects causality. Used by CockroachDB, YugabyteDB, MongoDB cluster time.</li>
+<li><strong>TrueTime (Spanner, 2012):</strong> GPS and atomic clocks give each server an interval [earliest, latest] with bounded uncertainty (a few ms). Spanner waits out the uncertainty before committing ("commit wait"), giving globally meaningful timestamps and external consistency. AWS ClockBound and Aurora DSQL use precise time similarly.</li>
+</ul>
+
+<div class="quiz" data-id="hash31-5">
+  <p class="qq">Vector clocks V1 = [2, 1, 0] and V2 = [1, 2, 0]. What do they tell you?</p>
+  <ol>
+    <li>V1 happened before V2</li>
+    <li>V2 happened before V1</li>
+    <li data-correct>The events are concurrent: neither vector dominates the other</li>
+    <li>They are the same event</li>
+  </ol>
+  <div class="why"><p>V1 is larger in the first entry, V2 in the second, so neither is less than or equal to the other everywhere. That means no causal path either way, and a Dynamo-style store would keep both as siblings for merging. A Lamport timestamp could not reveal this.</p></div>
+</div>
+
+<h3>Worked example: ring routing and ID generation</h3>
+<p>Illustrative code.</p>
+<details class="try"><summary>Try it yourself first: with a ring of 4 cache nodes and 100,000 keys, what share should move when you add a fifth?</summary>
+<p>About 1/5, or 20%, versus roughly 80% with mod N. Here is a ring with virtual nodes that proves it:</p>
+<pre><code>import { createHash } from "node:crypto";
+function h32(s: string): number {
+  return createHash("md5").update(s).digest().readUInt32BE(0);
+}
+export class HashRing {
+  private ring: { pos: number; node: string }[] = [];
+  constructor(nodes: string[], private vnodes = 160) { nodes.forEach((n) =&gt; this.add(n)); }
+  add(node: string) {
+    for (let i = 0; i &lt; this.vnodes; i++) this.ring.push({ pos: h32(`${node}#${i}`), node });
+    this.ring.sort((a, b) =&gt; a.pos - b.pos);
+  }
+  remove(node: string) { this.ring = this.ring.filter((e) =&gt; e.node !== node); }
+  get(key: string): string {
+    const p = h32(key);
+    let lo = 0, hi = this.ring.length - 1;
+    if (p &gt; this.ring[hi].pos) return this.ring[0].node;   // wrap around
+    while (lo &lt; hi) {                                      // first pos &gt;= p
+      const mid = (lo + hi) &gt;&gt; 1;
+      if (this.ring[mid].pos &lt; p) lo = mid + 1; else hi = mid;
+    }
+    return this.ring[lo].node;
+  }
+}
+// add "cache-e" to 4 nodes and 100k keys: about 20% move, vs about 80% with mod N</code></pre>
+<p>Rendezvous hashing is much shorter:</p>
+<pre><code>import hashlib
+def rendezvous(key: str, nodes: list[str]) -&gt; str:
+    return max(nodes, key=lambda n: int.from_bytes(
+        hashlib.sha1(f"{n}:{key}".encode()).digest()[:8], "big"))</code></pre>
+<p>A Snowflake generator in Go. Note that it refuses to run if the clock goes backwards, and waits when the 4,096 per-ms sequence is exhausted:</p>
+<pre><code>func (s *Snowflake) Next() (int64, error) {
+    s.mu.Lock(); defer s.mu.Unlock()
+    now := time.Now().UnixMilli()
+    if now &lt; s.lastMs {
+        return 0, fmt.Errorf("clock moved backwards by %d ms", s.lastMs-now) // refuse, don't duplicate
+    }
+    if now == s.lastMs {
+        s.seq = (s.seq + 1) &amp; 0xFFF                    // 12 bits
+        if s.seq == 0 { for now &lt;= s.lastMs { now = time.Now().UnixMilli() } }
+    } else { s.seq = 0 }
+    s.lastMs = now
+    return ((now - s.epochMs) &lt;&lt; 22) | (s.workerID &lt;&lt; 12) | s.seq, nil
+}</code></pre>
+<p>UUIDv7: Python 3.14+ has <code>uuid.uuid7()</code> (earlier use <code>uuid6</code> or <code>uuid-utils</code>); Java can use java-uuid-generator's <code>Generators.timeBasedEpochGenerator()</code>; PostgreSQL 18 has a native <code>uuidv7()</code>.</p>
+<pre><code>class LamportClock:
+    def __init__(self): self.t = 0
+    def tick(self): self.t += 1; return self.t              # local event or send
+    def receive(self, remote_t): self.t = max(self.t, remote_t) + 1; return self.t
+
+// correct duration measurement
+const start = performance.now();           // monotonic
+await doWork();
+const ms = performance.now() - start;      // NOT Date.now() - startDate</code></pre>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Need</th><th>Options</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Consistent hashing</td><td>ketama (Memcached clients), Go stathat/consistent, Guava <code>consistentHash</code> (jump-style), Envoy ring hash / Maglev</td><td>Prefer library or proxy support over custom code</td></tr>
+<tr><td>ID generation</td><td>UUIDv7 libs, PostgreSQL 18 <code>uuidv7()</code>, ULID libs, Snowflake (Sonyflake, Baidu UidGenerator), DB sequences</td><td>Ensure worker ID uniqueness for Snowflake</td></tr>
+<tr><td>Time sync</td><td>chrony / ntpd, cloud time services, PTP</td><td>Monitor offset; alert on drift</td></tr>
+<tr><td>Logical / hybrid time</td><td>Built into CockroachDB, YugabyteDB, MongoDB, Spanner; HLC libraries</td><td>Rarely hand-rolled</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="hash31-stampede" data-title="Adding a cache node melts the database">
+  <div class="step" data-step="start">
+    <p>You add a 9th Memcached node to a cluster of 8. DB load spikes 5x and stays high for 20 minutes. Cache hit rate fell from 95% to 10% at the moment of the change. What do you do now?</p>
+    <button data-go="remove">Remove the new node immediately</button>
+    <button data-go="shed">Rate limit the DB-bound traffic and warm the hottest keys</button>
+    <button data-go="scaledb">Scale up the database</button>
+  </div>
+  <div class="step" data-step="remove" data-end="meh"><p>That changes N again and reshuffles most keys a second time, causing a second wave of misses. The cluster needs a pause, not another topology change.</p></div>
+  <div class="step" data-step="scaledb" data-end="bad"><p>Resizing takes time you do not have, and the root cause (about 8 in 9 keys remapped by <code>hash % N</code>) remains for the next resize.</p></div>
+  <div class="step" data-step="shed">
+    <p>The DB stabilises as the cache refills. How do you prevent a repeat?</p>
+    <button data-go="ketama">Switch clients to consistent hashing (ketama), add nodes off-peak, add stampede protection</button>
+    <button data-go="never">Never add nodes again</button>
+  </div>
+  <div class="step" data-step="ketama" data-end="good"><p>With a ring only about 1/9 of the keys move, so misses are a modest bump instead of a flood. Off-peak changes and request coalescing (single-flight) protect the database further.</p></div>
+  <div class="step" data-step="never" data-end="bad"><p>Capacity needs change. Avoiding growth just moves the incident to a bigger, worse time.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead><tbody>
+<tr><td>Unique-key violations; records overwritten</td><td>Two pods share a Snowflake worker ID, or the clock stepped back after NTP</td><td>Restart one pod with a different ID. For good: worker IDs from StatefulSet ordinal or a coordinator; refuse on backwards clock; monitor offset</td></tr>
+<tr><td>Profile changes vanish in multi-node setup</td><td>Last-write-wins on wall-clock; one node was 3 s fast</td><td>Restore from audit logs. For good: version numbers, conditional writes, vector clocks or HLC; alert on NTP offset</td></tr>
+<tr><td>Negative latencies; timeouts fire at once or never</td><td>Durations measured with wall clock during an NTP step</td><td>Ignore bad samples. For good: monotonic clocks for all durations and timeouts, plus lint rules</td></tr>
+<tr><td>One cache node at 100% CPU, others 30%</td><td>Few vnodes give uneven ranges, plus a few very hot keys</td><td>Local L1 cache for hot keys. For good: more vnodes, bounded-load hashing, replicate hot keys, detect hot keys</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Prefer proven placement schemes (library or proxy consistent hashing, fixed logical partitions) over clever custom ones.</li>
+<li>Choose IDs deliberately by size, ordering, privacy and human use. UUIDv7 is a strong default for distributed systems.</li>
+<li>Never trust cross-machine wall-clock comparisons for correctness. Use versions, logical clocks or a single authority.</li>
+<li>Monotonic clocks for durations, UTC for storage, and clock offset as a monitored production metric.</li>
+<li>Know where your database gets its ordering (single leader log, HLC, TrueTime). It explains its consistency guarantees.</li>
+</ul></div>
+
+<div class="order" data-id="hash31-order" data-title="Receiving a message with a Lamport clock">
+  <p>Put the steps of a Lamport-clock exchange between A and B in order.</p>
+  <ol><li>A increments its counter before sending</li><li>A attaches its counter value to the message</li><li>B receives the message</li><li>B sets its counter to max(local, received)</li><li>B adds 1 to get the receive event's timestamp</li></ol>
+  <div class="why"><p>The sender ticks and stamps. The receiver takes the max so its time is never behind anything that could have caused the event, then adds one so the receive is strictly after the send.</p></div>
+</div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>hash mod N problem</div><div>Changing N remaps most keys (about 80% going from 4 to 5), causing cache stampedes or huge data moves.</div></div>
+  <div class="fc"><div>Consistent hashing</div><div>Nodes and keys on one ring; a key goes to the next node clockwise. Adding a node moves about 1/N of keys.</div></div>
+  <div class="fc"><div>Virtual nodes</div><div>Many ring positions per physical node to even out load and spread failures. Weight by capacity.</div></div>
+  <div class="fc"><div>Snowflake layout</div><div>41-bit ms timestamp, 10-bit worker ID, 12-bit sequence. Needs unique worker IDs and a clock that never goes backwards.</div></div>
+  <div class="fc"><div>UUIDv7 vs v4</div><div>v7 is time-ordered, keeping index inserts local; v4 is random and fragments B-trees.</div></div>
+  <div class="fc"><div>Wall vs monotonic clock</div><div>Wall clock can jump: for timestamps. Monotonic never goes backwards: for durations and timeouts.</div></div>
+  <div class="fc"><div>Lamport vs vector clocks</div><div>Lamport orders consistently with causality but cannot show concurrency. Vector clocks can detect concurrent updates.</div></div>
+  <div class="fc"><div>HLC and TrueTime</div><div>HLC pairs physical time with a logical counter. TrueTime exposes an uncertainty interval and waits it out before commit.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Why is hash(key) % N a bad way to assign keys to cache servers? How does consistent hashing help?</summary><div class="a">
+<p>When N changes, nearly every key remaps (about 80% going from 4 to 5; 8 of 9 from 8 to 9). On a cache that causes a mass of misses and a database stampede; on a sharded DB it forces moving most data.</p>
+<p>Consistent hashing places nodes and keys on a ring and assigns each key to the next node clockwise, so adding or removing a node moves only about 1/N of keys. With vnodes the load stays even. Alternatives are rendezvous, jump hash or fixed logical partitions with a directory.</p>
+</div></details>
+<details class="q"><summary>What are virtual nodes and why are they used?</summary><div class="a">
+<p>Each physical node is placed at many ring positions (100 to 256). A single position per node gives uneven arcs, and a failure drops its whole arc onto one neighbour. Vnodes average out the arc sizes, spread a departing node's keys across many nodes, and let stronger machines take more vnodes (weighting). The cost is a larger ring to store and search, and more metadata to maintain.</p>
+</div></details>
+<details class="q"><summary>Compare UUIDv4, UUIDv7, ULID and Snowflake IDs.</summary><div class="a">
+<ul>
+<li><strong>UUIDv4:</strong> 128-bit, random, no coordination, but random inserts hurt B-tree locality.</li>
+<li><strong>UUIDv7:</strong> 128-bit, ms timestamp prefix plus random; time-ordered, coordination-free, my default for distributed systems.</li>
+<li><strong>ULID:</strong> 128-bit, time-ordered, 26-char Base32 and lexicographically sortable.</li>
+<li><strong>Snowflake:</strong> 64-bit (41 time, 10 worker, 12 sequence), compact and time-ordered, but needs unique worker IDs and sane clocks.</li>
+</ul>
+<p>Pick by size, ordering, privacy and whether humans read them.</p>
+</div></details>
+<details class="q"><summary>How does a Snowflake ID generator work, and what can cause duplicates?</summary><div class="a">
+<p>Each ID packs a millisecond timestamp since a custom epoch (41 bits, about 69 years), a worker ID (10 bits) and a per-millisecond sequence (12 bits, 4,096 IDs per ms per worker). The generator increments the sequence within the same millisecond and waits for the next millisecond when it overflows.</p>
+<p>Duplicates come from two workers sharing a worker ID (copied config, hostname hash collision) or from the clock stepping backwards after an NTP correction. Prevent them with unique assignment (StatefulSet ordinal or coordination service), refusing or waiting when time goes backwards, and monitoring offset.</p>
+</div></details>
+<details class="q"><summary>Why shouldn't you use wall-clock time to measure durations?</summary><div class="a">
+<p>The wall clock can be stepped by NTP, adjusted by VM migration or pause, or shifted by leap seconds, so a difference can be negative or wrong. Timeouts built on it may fire instantly or never. Use a monotonic clock (<code>performance.now()</code>, <code>time.monotonic()</code>, <code>System.nanoTime()</code>) for durations and timeouts, and keep wall time in UTC only for "when did it happen" records.</p>
+</div></details>
+<details class="q"><summary>Explain Lamport timestamps. What can't they tell you?</summary><div class="a">
+<p>Each process keeps a counter, increments it for each event, sends it with messages, and on receive sets it to max(local, received) + 1. If A happened-before B then L(A) &lt; L(B), and tie-breaking by process ID yields a total order consistent with causality.</p>
+<p>The converse fails: L(A) &lt; L(B) does not mean A caused B, so Lamport clocks cannot detect concurrent events. For that you need vector clocks.</p>
+</div></details>
+<details class="q"><summary>How do vector clocks detect concurrent updates?</summary><div class="a">
+<p>Each process keeps one counter per participant, bumps its own on each event, and merges by element-wise max on receive. To compare two versions: if every entry of one is at most the other's, it happened before. If neither dominates (one is bigger somewhere, the other elsewhere), the updates were concurrent and are a conflict, so the store keeps siblings for the application or a CRDT to merge.</p>
+<p>The cost is vector size growing with participants; version vectors per replica and dotted version vectors reduce it.</p>
+</div></details>
+<details class="q"><summary>How does Google Spanner use TrueTime to provide strong consistency?</summary><div class="a">
+<p>GPS and atomic clocks give each server a time interval [earliest, latest] with a small bounded uncertainty (a few ms). When committing, Spanner picks a timestamp and then waits until that timestamp is certainly in the past on every server ("commit wait"). Any transaction that starts afterwards must get a later timestamp, so timestamp order matches real-time order across the globe: external consistency.</p>
+<p>The price is a few ms of added commit latency, and the need for specialised time hardware. Others (AWS ClockBound, Aurora DSQL) use precise clocks similarly; CockroachDB uses HLC with weaker guarantees.</p>
+</div></details>
+<details class="q"><summary>Is a Redis lock safe for protecting a bank balance update? Why or why not?</summary><div class="a">
+  <p>No, not on its own. A single Redis node isn't consensus-based: with async replication, a failover can lose the lock key and grant it to a second client. Pauses and clock jumps can also let a lock expire while the holder still thinks it holds it. Redlock (multiple independent nodes) is debated for the same timing reasons.</p>
+  <p>For a balance, avoid the distributed lock: use a database transaction with row locking or a conditional update (<code>UPDATE accounts SET balance = balance - :amt WHERE id = :id AND balance &gt;= :amt</code>), plus an idempotency key. If a lock is needed, use fencing tokens so the storage rejects stale holders.</p>
+</div></details>
+</section>
+
+<nav class="pager"><a href="04a-apis.html"><small>← Previous phase</small>API Styles, Idempotency and Rate Limiting</a><a class="nx" href="05a-patterns-consistency.html"><small>Next phase →</small>Choosing Patterns, Consistency, Sagas and CQRS</a></nav>
+  </article>
+</div>
+<footer class="foot">Production Engineering Handbook · Phase 8: Resilience, Consensus and IDs · Progress and XP are saved in this browser only.</footer>
+<script>/* Production Engineering Handbook: progress, XP, quizzes, scenarios, puzzles and simulators. No dependencies. */
+(function () {
+  "use strict";
+  var KEY = "peh:v1";
+  var PAGE = document.body.dataset.page || "page";
+  var S;
+  try { S = JSON.parse(localStorage.getItem(KEY) || "{}") || {}; } catch (e) { S = {}; }
+  S.xp = S.xp || 0; S.awards = S.awards || {}; S.done = S.done || {}; S.grade = S.grade || {}; S.days = S.days || []; S.ans = S.ans || {};
+  function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
+  function today() { var d = new Date(); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); }
+  function streak() {
+    var set = {}; S.days.forEach(function (d) { set[d] = 1; });
+    var n = 0, d = new Date();
+    if (!set[today()]) d.setDate(d.getDate() - 1);
+    for (;;) {
+      var k = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+      if (!set[k]) break; n++; d.setDate(d.getDate() - 1);
+    }
+    return n;
+  }
+  var RANKS = [[0, "Intern"], [100, "Junior Engineer"], [300, "SDE-2"], [700, "Senior Engineer"], [1300, "Staff Engineer"], [2200, "Principal Engineer"]];
+  function rank(xp) { var r = RANKS[0]; RANKS.forEach(function (x) { if (xp >= x[0]) r = x; }); var i = RANKS.indexOf(r); return { name: r[1], next: RANKS[i + 1] ? RANKS[i + 1][0] : null }; }
+  var toastEl;
+  function toast(msg) {
+    if (!toastEl) { toastEl = document.createElement("div"); toastEl.className = "toast"; toastEl.setAttribute("role", "status"); document.body.appendChild(toastEl); }
+    toastEl.textContent = msg; toastEl.classList.add("on");
+    clearTimeout(toastEl._t); toastEl._t = setTimeout(function () { toastEl.classList.remove("on"); }, 1800);
+  }
+  function award(id, pts, why) {
+    var k = PAGE + ":" + id;
+    if (S.awards[k]) return false;
+    S.awards[k] = pts; S.xp += pts;
+    if (S.days.indexOf(today()) < 0) S.days.push(today());
+    if (S.days.length > 400) S.days = S.days.slice(-400);
+    save(); renderXP(); toast("+" + pts + " XP · " + why);
+    return true;
+  }
+  function renderXP() {
+    var el = document.getElementById("xpbar"); if (!el) return;
+    var r = rank(S.xp);
+    el.innerHTML = '<span class="rank">' + r.name + '</span><span>' + S.xp + ' XP' + (r.next ? ' / ' + r.next : '') + '</span><span>🔥 ' + streak() + ' day streak</span>';
+  }
+  window.PEH = { state: S, save: save, award: award, rank: rank, streak: streak, toast: toast };
+
+  function h(tag, attrs, kids) {
+    var e = document.createElement(tag);
+    if (attrs) Object.keys(attrs).forEach(function (k) {
+      if (k === "text") e.textContent = attrs[k];
+      else if (k === "html") e.innerHTML = attrs[k];
+      else if (k.slice(0, 2) === "on") e.addEventListener(k.slice(2), attrs[k]);
+      else e.setAttribute(k, attrs[k]);
+    });
+    (kids || []).forEach(function (c) { if (c != null) e.appendChild(typeof c === "string" ? document.createTextNode(c) : c); });
+    return e;
+  }
+  function hash(s) { var x = 5381; for (var i = 0; i < s.length; i++) x = ((x << 5) + x + s.charCodeAt(i)) | 0; return (x >>> 0).toString(36); }
+  function tag(label, pts) { return h("div", { class: "ix-tag" }, [h("span", { text: label }), pts ? h("span", { class: "pts", text: pts }) : null]); }
+  function shuffle(a) { for (var i = a.length - 1; i > 0; i--) { var j = Math.floor(Math.random() * (i + 1)); var t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
+
+  /* ---------- section progress ---------- */
+  var boxes = Array.prototype.slice.call(document.querySelectorAll(".done-mark input"));
+  S.done[PAGE] = S.done[PAGE] || {};
+  function renderDone() {
+    var done = 0;
+    boxes.forEach(function (b) {
+      var on = !!S.done[PAGE][b.dataset.sec]; b.checked = on; if (on) done++;
+      var l = document.querySelector('.toc a[data-sec="' + b.dataset.sec + '"]'); if (l) l.classList.toggle("done", on);
+    });
+    var pb = document.getElementById("pbar"), pt = document.getElementById("ptext");
+    if (pb) pb.style.width = (boxes.length ? Math.round(done / boxes.length * 100) : 0) + "%";
+    if (pt) pt.textContent = done + " of " + boxes.length + " chapters understood";
+    S.total = S.total || {}; S.total[PAGE] = boxes.length; save();
+  }
+  boxes.forEach(function (b) {
+    b.addEventListener("change", function () {
+      S.done[PAGE][b.dataset.sec] = b.checked; save(); renderDone();
+      if (b.checked) award("sec-" + b.dataset.sec, 20, "chapter understood");
+    });
+  });
+  renderDone();
+
+  /* ---------- quiz ---------- */
+  document.querySelectorAll(".quiz").forEach(function (q, qi) {
+    var id = q.dataset.id || "q" + hash(q.textContent.slice(0, 120));
+    var ol = q.querySelector("ol"); if (!ol) return;
+    q.classList.add("ix"); q.insertBefore(tag("Quick check", "+10 XP"), q.firstChild);
+    ol.className = "opts";
+    var lis = Array.prototype.slice.call(ol.children);
+    var letters = "ABCDEFG";
+    var btns = lis.map(function (li, i) {
+      var b = h("button", { class: "opt", type: "button" }, [h("span", { class: "k", text: letters[i] })]);
+      var t = h("span"); while (li.firstChild) t.appendChild(li.firstChild); b.appendChild(t);
+      b._ok = li.hasAttribute("data-correct"); li.appendChild(b); return b;
+    });
+    var why = q.querySelector(".why"); if (why) { why.classList.add("fb"); q.appendChild(why); }
+    var tries = 0;
+    function finish(firstTry) {
+      q.classList.add("answered"); btns.forEach(function (b) { b.disabled = true; if (b._ok) b.classList.add("right"); });
+      if (why) why.classList.add(firstTry ? "ok" : "bad");
+    }
+    var prev = S.ans[PAGE + ":" + id];
+    if (prev != null) finish(prev === 1);
+    btns.forEach(function (b) {
+      b.addEventListener("click", function () {
+        tries++;
+        if (b._ok) {
+          finish(tries === 1); S.ans[PAGE + ":" + id] = tries === 1 ? 1 : 0; save();
+          if (tries === 1) award("quiz-" + id, 10, "correct first try"); else toast("Got there. No XP on a second try.");
+        } else { b.classList.add("wrong"); b.disabled = true; }
+      });
+    });
+  });
+
+  /* ---------- flashcards ---------- */
+  document.querySelectorAll(".flash .fc").forEach(function (c) {
+    var f = c.children[0], bk = c.children[1]; if (!f || !bk) return;
+    var fr = h("div", { class: "f" }), ba = h("div", { class: "b" });
+    while (f.firstChild) fr.appendChild(f.firstChild); while (bk.firstChild) ba.appendChild(bk.firstChild);
+    c.innerHTML = ""; c.appendChild(h("div", { class: "in" }, [fr, ba]));
+    c.tabIndex = 0; c.setAttribute("role", "button"); c.setAttribute("aria-label", "Flashcard: " + fr.textContent + ". Press to flip.");
+    function flip() { c.classList.toggle("flip"); }
+    c.addEventListener("click", flip);
+    c.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); flip(); } });
+  });
+
+  /* ---------- interview questions with self-grade ---------- */
+  document.querySelectorAll("details.q").forEach(function (d) {
+    var sm = d.querySelector("summary"), a = d.querySelector(".a"); if (!sm || !a) return;
+    var id = PAGE + ":iq-" + hash(sm.textContent);
+    var g = S.grade[id];
+    if (g) d.classList.add(g.v === 1 ? "got" : "again");
+    var row = h("div", { class: "selfgrade" }, [h("span", { text: "How did you do?" })]);
+    function set(v) {
+      S.grade[id] = { v: v, q: sm.textContent.trim(), page: PAGE, title: document.title, t: Date.now() }; save();
+      d.classList.toggle("got", v === 1); d.classList.toggle("again", v === 0);
+      if (v === 1) award("iq-" + hash(sm.textContent), 5, "interview answer"); else toast("Added to your review queue on the home page");
+    }
+    row.appendChild(h("button", { class: "btn", type: "button", text: "✓ Nailed it", onclick: function () { set(1); } }));
+    row.appendChild(h("button", { class: "btn", type: "button", text: "↻ Review later", onclick: function () { set(0); } }));
+    a.appendChild(row);
+  });
+
+  /* ---------- branching scenario ---------- */
+  document.querySelectorAll(".scenario").forEach(function (sc) {
+    var id = sc.dataset.id || "sc" + hash(sc.textContent.slice(0, 120));
+    sc.classList.add("ix");
+    sc.insertBefore(tag(sc.dataset.title ? "Scenario · " + sc.dataset.title : "Scenario: what would you do?", "+15 XP for the best path"), sc.firstChild);
+    var steps = {}, first = null, trail = [];
+    sc.querySelectorAll(".step").forEach(function (st) {
+      steps[st.dataset.step] = st; if (!first) first = st.dataset.step;
+      var bs = Array.prototype.slice.call(st.querySelectorAll(":scope > button[data-go]"));
+      if (bs.length) {
+        var box = h("div", { class: "choices" }); bs.forEach(function (b) { b.className = "btn"; b.type = "button"; box.appendChild(b); }); st.appendChild(box);
+        bs.forEach(function (b) { b.addEventListener("click", function () { trail.push(b.textContent.trim()); go(b.dataset.go); }); });
+      }
+      if (st.dataset.end) {
+        st.classList.add("end-" + st.dataset.end);
+        var lab = { good: "✅ Best outcome", meh: "⚠️ Works, with a cost", bad: "❌ This makes it worse" }[st.dataset.end];
+        st.insertBefore(h("p", { class: "pill " + ({ good: "good", meh: "mid", bad: "bad" }[st.dataset.end]), text: lab }), st.firstChild);
+        st.appendChild(h("div", { class: "row" }, [h("button", { class: "btn", type: "button", text: "↺ Try another path", onclick: function () { trail = []; go(first); } })]));
+      }
+    });
+    var tr = h("div", { class: "trail" }); sc.appendChild(tr);
+    function go(k) {
+      Object.keys(steps).forEach(function (x) { steps[x].classList.toggle("on", x === k); });
+      tr.textContent = trail.length ? "Your path: " + trail.join(" → ") : "";
+      if (steps[k] && steps[k].dataset.end === "good") award("sc-" + id, 15, "scenario solved");
+    }
+    go(first);
+  });
+
+  /* ---------- order puzzle ---------- */
+  document.querySelectorAll(".order").forEach(function (o) {
+    var id = o.dataset.id || "or" + hash(o.textContent.slice(0, 120));
+    var ol = o.querySelector("ol"); if (!ol) return;
+    o.classList.add("ix"); o.insertBefore(tag(o.dataset.title ? "Put in order · " + o.dataset.title : "Put these in order", "+10 XP"), o.firstChild);
+    ol.className = "items";
+    var items = Array.prototype.slice.call(ol.children).map(function (li, i) {
+      var t = h("span", { class: "t" }); while (li.firstChild) t.appendChild(li.firstChild); li.appendChild(t); li._i = i;
+      var up = h("button", { type: "button", "aria-label": "Move up", text: "↑" }), dn = h("button", { type: "button", "aria-label": "Move down", text: "↓" });
+      up.addEventListener("click", function () { if (li.previousElementSibling) ol.insertBefore(li, li.previousElementSibling); clear(); up.focus(); });
+      dn.addEventListener("click", function () { if (li.nextElementSibling) ol.insertBefore(li.nextElementSibling, li); clear(); dn.focus(); });
+      li.appendChild(h("span", { class: "mv" }, [up, dn])); return li;
+    });
+    var tries = 0;
+    do { shuffle(items); } while (items.length > 2 && items.every(function (x, i) { return x._i === i; }));
+    items.forEach(function (li) { ol.appendChild(li); });
+    var why = o.querySelector(".why"); if (why) { why.classList.add("fb", "ok"); why.style.display = "none"; }
+    var msg = h("span", { class: "v" });
+    function clear() { items.forEach(function (li) { li.classList.remove("ok", "no"); }); msg.textContent = ""; }
+    var check = h("button", { class: "btn primary", type: "button", text: "Check order", onclick: function () {
+      tries++; var all = true;
+      Array.prototype.slice.call(ol.children).forEach(function (li, i) { var ok = li._i === i; li.classList.add(ok ? "ok" : "no"); if (!ok) all = false; });
+      if (all) { msg.textContent = "Correct."; if (why) { why.style.display = ""; o.appendChild(why); } if (tries <= 2) award("or-" + id, 10, "ordered correctly"); }
+      else msg.textContent = "Green ones are in the right place. Keep moving the red ones.";
+    } });
+    o.insertBefore(h("div", { class: "row" }, [check, msg]), why || null);
+  });
+
+  /* ---------- sort into bins ---------- */
+  document.querySelectorAll(".sort").forEach(function (o) {
+    var id = o.dataset.id || "so" + hash(o.textContent.slice(0, 120));
+    var bins = (o.dataset.bins || "").split("|").map(function (s) { return s.trim(); }).filter(Boolean);
+    var ul = o.querySelector("ul"); if (!ul || !bins.length) return;
+    o.classList.add("ix"); o.insertBefore(tag(o.dataset.title ? "Sort it · " + o.dataset.title : "Sort each item", "+10 XP"), o.firstChild);
+    ul.className = "items";
+    var lis = Array.prototype.slice.call(ul.children);
+    lis.forEach(function (li) {
+      var note = li.querySelector(".note"); if (note) li.removeChild(note);
+      var t = h("span", { class: "t" }); while (li.firstChild) t.appendChild(li.firstChild); li.appendChild(t);
+      var bx = h("span", { class: "bins" });
+      bins.forEach(function (b) {
+        bx.appendChild(h("button", { type: "button", text: b, onclick: function () {
+          li._pick = b; bx.querySelectorAll("button").forEach(function (x) { x.classList.toggle("sel", x.textContent === b); }); li.classList.remove("ok", "no");
+        } }));
+      });
+      li.appendChild(bx); if (note) li.appendChild(note);
+    });
+    shuffle(lis).forEach(function (li) { ul.appendChild(li); });
+    var tries = 0, msg = h("span", { class: "v" });
+    o.appendChild(h("div", { class: "row" }, [h("button", { class: "btn primary", type: "button", text: "Check", onclick: function () {
+      tries++; var right = 0;
+      lis.forEach(function (li) { var ok = li._pick === li.dataset.bin; li.classList.toggle("ok", ok); li.classList.toggle("no", !ok); if (ok) right++; });
+      o.classList.add("checked");
+      msg.textContent = right + " of " + lis.length + " right" + (right === lis.length ? ". Nice." : ". Read the notes, then fix the red ones.");
+      if (right === lis.length && tries <= 2) award("so-" + id, 10, "sorted correctly");
+    } }), msg]));
+  });
+
+  /* ---------- widgets ---------- */
+  function fmtNum(n, d) {
+    if (!isFinite(n)) return "∞";
+    var a = Math.abs(n), u = ["", "K", "M", "B", "T"], i = 0;
+    while (a >= 1000 && i < u.length - 1) { a /= 1000; n /= 1000; i++; }
+    return (Math.round(n * Math.pow(10, d == null ? 1 : d)) / Math.pow(10, d == null ? 1 : d)) + u[i];
+  }
+  function fmtBytes(b) { var u = ["B", "KB", "MB", "GB", "TB", "PB", "EB"], i = 0; while (b >= 1000 && i < u.length - 1) { b /= 1000; i++; } return (Math.round(b * 10) / 10) + " " + u[i]; }
+  function fmtDur(sec) {
+    if (!isFinite(sec)) return "∞";
+    if (sec < 1e-6) return Math.round(sec * 1e9) + " ns";
+    if (sec < 1e-3) return Math.round(sec * 1e6) + " µs";
+    if (sec < 1) return (Math.round(sec * 1e4) / 10) + " ms";
+    if (sec < 120) return (Math.round(sec * 10) / 10) + " s";
+    if (sec < 7200) return (Math.round(sec / 6) / 10) + " min";
+    if (sec < 172800) return (Math.round(sec / 360) / 10) + " h";
+    if (sec < 86400 * 365 * 2) return (Math.round(sec / 8640) / 10) + " days";
+    return (Math.round(sec / 3153600) / 10) + " years";
+  }
+  function slider(label, min, max, step, val, fmt) {
+    var inp = h("input", { type: "range", min: min, max: max, step: step, value: val, "aria-label": label });
+    var out = h("output");
+    var el = h("label", { class: "f" }, [h("span", { text: label }), inp, out]);
+    function upd() { out.textContent = fmt ? fmt(+inp.value) : inp.value; }
+    inp.addEventListener("input", upd); upd();
+    return { el: el, inp: inp, get: function () { return +inp.value; }, set: function (v) { inp.value = v; upd(); } };
+  }
+  function select(label, opts, val) {
+    var s = h("select", { "aria-label": label });
+    opts.forEach(function (o) { var op = h("option", { value: o[0], text: o[1] }); if (o[0] === val) op.selected = true; s.appendChild(op); });
+    return { el: h("label", { class: "f" }, [h("span", { text: label }), s, h("span")]), inp: s, get: function () { return s.value; } };
+  }
+  function stat(label, cls) { var b = h("b", { text: "–" }); var e = h("div", { class: "stat" + (cls ? " " + cls : "") }, [b, h("small", { text: label })]); return { el: e, set: function (v, c) { b.textContent = v; e.className = "stat" + (c ? " " + c : ""); } }; }
+  function bars(rows) {
+    var box = h("div", { class: "bars" }), items = {};
+    rows.forEach(function (r) { var i = h("i"); var v = h("span", { text: "" }); box.appendChild(h("div", { class: "br" }, [h("span", { text: r }), h("div", { class: "track" }, [i]), v])); items[r] = { i: i, v: v }; });
+    return { el: box, set: function (r, pct, label, cls) { var it = items[r]; if (!it) return; it.i.style.width = Math.max(0, Math.min(100, pct)) + "%"; it.i.className = cls || ""; it.v.textContent = label; } };
+  }
+  function onAll(list, fn) { list.forEach(function (x) { (x.inp || x).addEventListener("input", fn); (x.inp || x).addEventListener("change", fn); }); }
+  function svg(w, hgt) { var s = document.createElementNS("http://www.w3.org/2000/svg", "svg"); s.setAttribute("viewBox", "0 0 " + w + " " + hgt); s.setAttribute("class", "viz"); s.setAttribute("role", "img"); return s; }
+  function sv(tagn, attrs, txt) { var e = document.createElementNS("http://www.w3.org/2000/svg", tagn); Object.keys(attrs).forEach(function (k) { e.setAttribute(k, attrs[k]); }); if (txt != null) e.textContent = txt; return e; }
+  function css(v) { return getComputedStyle(document.documentElement).getPropertyValue(v).trim(); }
+  function zipf(n, s) { var w = [], t = 0; for (var i = 1; i <= n; i++) { var x = 1 / Math.pow(i, s); w.push(x); t += x; } var c = 0; return w.map(function (x) { c += x / t; return c; }); }
+  function pick(cdf) { var r = Math.random(), lo = 0, hi = cdf.length - 1; while (lo < hi) { var m = (lo + hi) >> 1; if (cdf[m] < r) lo = m + 1; else hi = m; } return lo; }
+  function pct(arr, p) { if (!arr.length) return 0; var a = arr.slice().sort(function (x, y) { return x - y; }); return a[Math.min(a.length - 1, Math.floor(p * a.length))]; }
+
+  var W = {};
+
+  W.latency = function (el) {
+    var rows = [
+      ["L1 cache reference", 1e-9], ["Branch mispredict", 3e-9], ["L2 cache reference", 4e-9], ["Mutex lock/unlock", 17e-9],
+      ["Main memory reference", 100e-9], ["Compress 1 KB (fast codec)", 2e-6], ["Read 1 MB sequentially from memory", 10e-6],
+      ["Redis GET in the same zone", 300e-6], ["Read 4 KB randomly from SSD", 20e-6], ["Round trip within a data centre", 500e-6],
+      ["Read 1 MB sequentially from SSD", 200e-6], ["Simple indexed DB query", 2e-3], ["Disk seek (spinning disk)", 4e-3],
+      ["Read 1 MB sequentially from disk", 5e-3], ["Round trip, same continent", 40e-3], ["Round trip, US ⇄ Europe", 90e-3],
+      ["Round trip, US ⇄ Australia", 180e-3], ["New TLS connection across the world", 500e-3]
+    ];
+    rows.sort(function (a, b) { return a[1] - b[1]; });
+    var mode = select("Show as", [["real", "Real time"], ["human", "If 1 ns were 1 second"]], "real");
+    var tb = h("tbody");
+    var t = h("div", { class: "tbl" }, [h("table", null, [h("thead", { html: "<tr><th>Operation</th><th>Time</th><th>Scale</th></tr>" }), tb])]);
+    function draw() {
+      tb.innerHTML = "";
+      rows.forEach(function (r) {
+        var v = mode.get() === "real" ? fmtDur(r[1]) : fmtDur(r[1] * 1e9);
+        var w = Math.max(2, (Math.log10(r[1]) + 9.2) / 9.2 * 100);
+        tb.appendChild(h("tr", null, [h("td", { text: r[0] }), h("td", { class: "num", text: v }), h("td", { style: "width:35%" }, [h("div", { class: "bars" }, [h("div", { class: "track", style: "height:10px;background:var(--bg);border:1px solid var(--line);border-radius:3px;overflow:hidden" }, [h("i", { style: "display:block;height:100%;background:var(--accent);width:" + w + "%" })])])])]));
+      });
+    }
+    onAll([mode], draw); draw();
+    el.append(mode.el, t, h("p", { class: "v", style: "text-align:left;font-size:.8rem;color:var(--muted)", text: "Bars use a log scale. Values are rough orders of magnitude; measure your own system." }));
+  };
+
+  W.estimator = function (el) {
+    var dau = slider("Daily active users", 0.1, 500, 0.1, +(el.dataset.dau || 10), function (v) { return v + "M"; });
+    var rpu = slider("Requests per user per day", 1, 500, 1, +(el.dataset.rpu || 20));
+    var rw = slider("Reads per write", 1, 1000, 1, +(el.dataset.rw || 10), function (v) { return v + " : 1"; });
+    var peak = slider("Peak ÷ average", 1, 10, 0.5, 3, function (v) { return v + "×"; });
+    var size = slider("Bytes stored per write", 100, 5000000, 100, +(el.dataset.size || 2000), fmtBytes);
+    var yrs = slider("Retention (years)", 1, 10, 1, 3);
+    var rep = slider("Replication factor", 1, 5, 1, 3, function (v) { return v + "×"; });
+    var cap = slider("QPS one server handles", 100, 20000, 100, 2000);
+    var st = ["Average QPS", "Peak QPS", "Write QPS (avg)", "New data per day", "Total storage", "Servers at peak (+30% headroom)"].map(function (l) { return stat(l); });
+    function draw() {
+      var req = dau.get() * 1e6 * rpu.get(), avg = req / 86400, pk = avg * peak.get(), wq = avg / (rw.get() + 1);
+      var perDay = wq * 86400 * size.get();
+      st[0].set(fmtNum(avg)); st[1].set(fmtNum(pk)); st[2].set(fmtNum(wq));
+      st[3].set(fmtBytes(perDay)); st[4].set(fmtBytes(perDay * 365 * yrs.get() * rep.get()));
+      st[5].set(String(Math.max(1, Math.ceil(pk * 1.3 / cap.get()))));
+    }
+    onAll([dau, rpu, rw, peak, size, yrs, rep, cap], draw);
+    el.append(dau.el, rpu.el, rw.el, peak.el, size.el, yrs.el, rep.el, cap.el, h("div", { class: "stats" }, st.map(function (s) { return s.el; })),
+      h("p", { style: "font-size:.85rem;color:var(--muted);margin:0", text: "Rule of thumb: 1M requests/day ≈ 12 QPS on average. A day has about 86,400 (≈ 10⁵) seconds." }));
+    draw();
+  };
+
+  W.nines = function (el) {
+    var levels = [99, 99.5, 99.9, 99.95, 99.99, 99.999];
+    var lv = slider("Availability target", 0, 5, 1, 2, function (i) { return levels[i] + "%"; });
+    var deps = slider("Hard dependencies in series", 1, 10, 1, 1);
+    var err = slider("Current error rate", 0, 20, 0.01, 0.5, function (v) { return v + "%"; });
+    var st = ["Downtime / year", "Downtime / 30 days", "Downtime / week", "Combined availability", "Burn rate", "Month's budget gone in"].map(function (l) { return stat(l); });
+    function draw() {
+      var a = levels[lv.get()] / 100, bad = 1 - a;
+      st[0].set(fmtDur(bad * 365 * 86400)); st[1].set(fmtDur(bad * 30 * 86400)); st[2].set(fmtDur(bad * 7 * 86400));
+      var comb = Math.pow(a, deps.get()); st[3].set((Math.round(comb * 1e5) / 1e3) + "%", deps.get() > 1 ? "mid" : "");
+      var br = (err.get() / 100) / bad; st[4].set((Math.round(br * 10) / 10) + "×", br > 14.4 ? "bad" : br > 1 ? "mid" : "good");
+      st[5].set(br > 0 ? fmtDur(30 * 86400 / br) : "never", br > 14.4 ? "bad" : br > 1 ? "mid" : "good");
+    }
+    onAll([lv, deps, err], draw);
+    el.append(lv.el, deps.el, err.el, h("div", { class: "stats" }, st.map(function (s) { return s.el; })),
+      h("p", { style: "font-size:.85rem;color:var(--muted);margin:0", text: "Burn rate 1× spends the budget exactly over 30 days. A common fast-burn page fires at 14.4× sustained for 1 hour (2% of the monthly budget)." }));
+    draw();
+  };
+
+  W.lb = function (el) {
+    var algo = select("Algorithm", [["rr", "Round robin"], ["random", "Random"], ["least", "Least connections"], ["p2c", "Power of two choices"]], "rr");
+    var slow = slider("Server C slowness", 1, 10, 1, 5, function (v) { return v + "× slower"; });
+    var load = slider("Load (% of capacity)", 10, 95, 5, 70, function (v) { return v + "%"; });
+    var names = ["A", "B", "C", "D"], b = bars(names.map(function (n) { return "Server " + n; }));
+    var st = [stat("Requests sent"), stat("p50 latency"), stat("p99 latency")];
+    function run() {
+      var base = 20, svc = [base, base, base * slow.get(), base];
+      var capacity = svc.reduce(function (s, x) { return s + 1 / x; }, 0);
+      var gap = 1 / (capacity * load.get() / 100);
+      var free = [0, 0, 0, 0], queue = [[], [], [], []], cnt = [0, 0, 0, 0], lat = [], rr = 0, t = 0;
+      for (var i = 0; i < 3000; i++) {
+        t += -Math.log(1 - Math.random()) * gap;
+        var inflight = queue.map(function (q) { while (q.length && q[0] <= t) q.shift(); return q.length; });
+        var k, a = algo.get();
+        if (a === "rr") k = rr++ % 4;
+        else if (a === "random") k = Math.floor(Math.random() * 4);
+        else if (a === "least") { k = 0; for (var j = 1; j < 4; j++) if (inflight[j] < inflight[k]) k = j; }
+        else { var x = Math.floor(Math.random() * 4), y = (x + 1 + Math.floor(Math.random() * 3)) % 4; k = inflight[x] <= inflight[y] ? x : y; }
+        var s = Math.max(t, free[k]), dur = svc[k] * (0.5 + Math.random()), end = s + dur;
+        free[k] = end; queue[k].push(end); cnt[k]++; lat.push(end - t);
+      }
+      names.forEach(function (n, j) { b.set("Server " + n, cnt[j] / 3000 * 100, Math.round(cnt[j] / 30) + "%", j === 2 ? "w" : ""); });
+      st[0].set("3000"); var p50 = pct(lat, 0.5), p99 = pct(lat, 0.99);
+      st[1].set(fmtDur(p50 / 1000)); st[2].set(fmtDur(p99 / 1000), p99 > 400 ? "bad" : p99 > 150 ? "mid" : "good");
+    }
+    onAll([algo, slow, load], run);
+    el.append(algo.el, slow.el, load.el, h("p", { style: "font-size:.85rem;color:var(--muted);margin:.4rem 0 0", text: "Share of requests each server received (C is the slow one):" }), b.el, h("div", { class: "stats" }, st.map(function (s) { return s.el; })),
+      h("div", { class: "row" }, [h("button", { class: "btn", type: "button", text: "↻ Run again", onclick: run })]));
+    run();
+  };
+
+  W.cache = function (el) {
+    var cap = slider("Cache size (of 1,000 keys)", 10, 500, 10, 100);
+    var skew = slider("Traffic skew (Zipf s)", 0, 2, 0.1, 1, function (v) { return v === 0 ? "uniform" : v; });
+    var scan = h("input", { type: "checkbox" });
+    var b = bars(["LRU", "LFU", "FIFO"]), lane = h("div", { class: "lane", "aria-label": "Last 80 requests under LRU: green hit, red miss" });
+    function sim(policy, reqs, c) {
+      var map = new Map(), freq = new Map(), hits = 0, trace = [];
+      reqs.forEach(function (k, i) {
+        if (map.has(k)) { hits++; trace.push(1); if (policy === "LRU") { map.delete(k); map.set(k, 1); } freq.set(k, (freq.get(k) || 0) + 1); return; }
+        trace.push(0);
+        if (map.size >= c) {
+          if (policy === "LFU") { var mk = null, mf = Infinity; map.forEach(function (_, kk) { var f = freq.get(kk) || 0; if (f < mf) { mf = f; mk = kk; } }); map.delete(mk); }
+          else map.delete(map.keys().next().value);
+        }
+        map.set(k, 1); freq.set(k, (freq.get(k) || 0) + 1);
+      });
+      return { ratio: hits / reqs.length, trace: trace };
+    }
+    function run() {
+      var cdf = zipf(1000, skew.get() || 0.0001), reqs = [];
+      for (var i = 0; i < 6000; i++) {
+        if (scan.checked && i >= 3000 && i < 3600) reqs.push(1000 + i); else reqs.push(pick(cdf));
+      }
+      var best = 0, res = {};
+      ["LRU", "LFU", "FIFO"].forEach(function (p) { res[p] = sim(p, reqs, cap.get()); best = Math.max(best, res[p].ratio); });
+      ["LRU", "LFU", "FIFO"].forEach(function (p) { var r = res[p].ratio; b.set(p, r * 100, Math.round(r * 1000) / 10 + "% hits", r === best ? "k" : ""); });
+      lane.innerHTML = ""; res.LRU.trace.slice(-80).forEach(function (x) { lane.appendChild(h("i", { class: x ? "hit" : "miss" })); });
+    }
+    onAll([cap, skew, scan], run);
+    el.append(cap.el, skew.el, h("label", { class: "row", style: "font-size:.9rem" }, [scan, " Inject a one-off scan of 600 new keys mid-run (like a batch job)"]), b.el,
+      h("p", { style: "font-size:.85rem;color:var(--muted);margin:.4rem 0 0", text: "Last 80 requests under LRU (green hit, red miss):" }), lane,
+      h("div", { class: "row" }, [h("button", { class: "btn", type: "button", text: "↻ New random run", onclick: run })]));
+    run();
+  };
+
+  W.consumers = function (el) {
+    var parts = slider("Partitions", 1, 12, 1, 6), cons = slider("Consumers in the group", 1, 12, 1, 3);
+    var rate = slider("Produced msgs/s (total)", 100, 20000, 100, 6000), per = slider("One consumer handles msgs/s", 100, 5000, 100, 1500);
+    var grid = h("div", { style: "display:flex;gap:.4rem;flex-wrap:wrap;margin:.6rem 0" });
+    var st = [stat("Active consumers"), stat("Idle consumers"), stat("Max consumer load"), stat("Lag growth")];
+    var palette = ["--accent", "--key", "--info", "--tip", "--warn"];
+    function draw() {
+      var P = parts.get(), C = cons.get(), r = rate.get() / P, p = per.get(), assign = [], load = {};
+      var base = Math.floor(P / C), extra = P % C, idx = 0;
+      for (var c = 0; c < C; c++) { var n = base + (c < extra ? 1 : 0); for (var k = 0; k < n; k++) assign[idx++] = c; }
+      grid.innerHTML = "";
+      for (var i = 0; i < P; i++) {
+        var col = css(palette[assign[i] % palette.length]);
+        load[assign[i]] = (load[assign[i]] || 0) + r;
+        grid.appendChild(h("div", { style: "border:2px solid " + col + ";border-radius:6px;padding:.3rem .5rem;font-family:var(--f-mono);font-size:.75rem;min-width:4.2rem;text-align:center" }, [h("div", { text: "P" + i }), h("div", { style: "color:" + col, text: "C" + assign[i] })]));
+      }
+      var active = Math.min(P, C), mx = 0, lag = 0;
+      Object.keys(load).forEach(function (k) { mx = Math.max(mx, load[k]); lag += Math.max(0, load[k] - p); });
+      st[0].set(String(active)); st[1].set(String(C - active), C > P ? "mid" : "");
+      st[2].set(fmtNum(mx) + "/s", mx > p ? "bad" : "good");
+      st[3].set(lag > 0 ? "+" + fmtNum(lag) + " msgs/s" : "none", lag > 0 ? "bad" : "good");
+    }
+    onAll([parts, cons, rate, per], draw);
+    el.append(parts.el, cons.el, rate.el, per.el, grid, h("div", { class: "stats" }, st.map(function (s) { return s.el; })),
+      h("p", { style: "font-size:.85rem;color:var(--muted);margin:0", text: "A partition is read by at most one consumer in a group, so consumers beyond the partition count sit idle. Add partitions before you need them." }));
+    draw();
+  };
+
+  W.ratelimit = function (el) {
+    var algo = select("Algorithm", [["token", "Token bucket"], ["fixed", "Fixed window"], ["sliding", "Sliding window log"]], "token");
+    var limit = slider("Limit (requests / window or bucket size)", 1, 20, 1, 5);
+    var win = slider("Window or refill period", 1, 10, 1, 5, function (v) { return v + " s"; });
+    var tokens = stat("Tokens / slots left"), okS = stat("Accepted", "good"), noS = stat("Rejected (429)", "bad");
+    var lane = h("div", { class: "lane" }), ok = 0, no = 0, timer = null;
+    var st = { tokens: limit.get(), last: performance.now(), wstart: performance.now(), wcount: 0, logs: [] };
+    function reset() { st = { tokens: limit.get(), last: performance.now(), wstart: performance.now(), wcount: 0, logs: [] }; ok = 0; no = 0; lane.innerHTML = ""; show(); }
+    function now() { return performance.now(); }
+    function left() {
+      var t = now(), L = limit.get(), Wm = win.get() * 1000;
+      if (algo.get() === "token") { st.tokens = Math.min(L, st.tokens + (t - st.last) * L / Wm); st.last = t; return Math.floor(st.tokens); }
+      if (algo.get() === "fixed") { if (t - st.wstart >= Wm) { st.wstart = t - ((t - st.wstart) % Wm); st.wcount = 0; } return L - st.wcount; }
+      st.logs = st.logs.filter(function (x) { return t - x < Wm; }); return L - st.logs.length;
+    }
+    function hit() {
+      var l = left(), accept = l > 0;
+      if (accept) { if (algo.get() === "token") st.tokens -= 1; else if (algo.get() === "fixed") st.wcount++; else st.logs.push(now()); ok++; } else no++;
+      lane.appendChild(h("i", { class: accept ? "ok" : "rej", title: accept ? "accepted" : "rejected" }));
+      while (lane.children.length > 60) lane.removeChild(lane.firstChild);
+      show();
+    }
+    function show() { tokens.set(String(Math.max(0, left()))); okS.set(String(ok), "good"); noS.set(String(no), "bad"); }
+    var auto = h("button", { class: "btn", type: "button", text: "▶ Steady traffic (3/s)" });
+    auto.addEventListener("click", function () {
+      if (timer) { clearInterval(timer); timer = null; auto.textContent = "▶ Steady traffic (3/s)"; }
+      else { timer = setInterval(hit, 333); auto.textContent = "⏸ Stop traffic"; }
+    });
+    setInterval(show, 250);
+    onAll([algo, limit, win], reset);
+    el.append(algo.el, limit.el, win.el,
+      h("div", { class: "row" }, [h("button", { class: "btn primary", type: "button", text: "Send 1 request", onclick: hit }), h("button", { class: "btn", type: "button", text: "Burst 10", onclick: function () { for (var i = 0; i < 10; i++) hit(); } }), auto, h("button", { class: "btn", type: "button", text: "Reset", onclick: reset })]),
+      lane, h("div", { class: "stats" }, [tokens.el, okS.el, noS.el]),
+      h("p", { style: "font-size:.85rem;color:var(--muted);margin:0", text: "Try this with a fixed window: wait until a window is about to roll over, burst, then burst again right after. You get double the limit in a moment. Sliding windows and token buckets don't allow that." }));
+    reset();
+  };
+
+  W.backoff = function (el) {
+    var n = slider("Clients", 10, 1000, 10, 800);
+    var strat = select("Retry strategy", [["immediate", "Retry immediately"], ["fixed", "Fixed 1 s delay"], ["exp", "Exponential backoff"], ["jitter", "Exponential + full jitter"]], "exp");
+    var outage = slider("Outage length", 1, 10, 1, 3, function (v) { return v + " s"; });
+    var capS = slider("Server capacity / 100 ms", 10, 300, 10, 40);
+    var box = h("div"), st = [stat("Peak load after recovery"), stat("Time over capacity"), stat("All clients done by")];
+    function run() {
+      var N = n.get(), out = outage.get() * 1000, cap = capS.get(), s = strat.get(), B = 200, horizon = 60000, buckets = new Array(horizon / 100).fill(0);
+      var pending = [];
+      for (var i = 0; i < N; i++) pending.push({ t: Math.random() * 1000, a: 0 });
+      var done = 0, lastDone = 0, guard = 0;
+      while (pending.length && guard++ < 200000) {
+        pending.sort(function (x, y) { return x.t - y.t; });
+        var r = pending.shift(); if (r.t >= horizon) { continue; }
+        var bk = Math.floor(r.t / 100); buckets[bk]++;
+        var fail = r.t < out || buckets[bk] > cap;
+        if (!fail) { done++; lastDone = Math.max(lastDone, r.t); continue; }
+        if (r.a >= 10) continue;
+        var d = s === "immediate" ? 50 : s === "fixed" ? 1000 : s === "exp" ? B * Math.pow(2, r.a) : Math.random() * B * Math.pow(2, r.a);
+        pending.push({ t: r.t + d, a: r.a + 1 });
+      }
+      var post = buckets.slice(Math.ceil(out / 100)), mx = Math.max.apply(null, post), over = post.filter(function (x) { return x > cap; }).length, allMx = Math.max.apply(null, buckets.slice(0, 120));
+      st[0].set(String(mx), mx > cap * 1.5 ? "bad" : mx > cap ? "mid" : "good");
+      st[1].set((over / 10) + " s", over > 5 ? "bad" : over ? "mid" : "good");
+      st[2].set(done === N ? (Math.round(lastDone / 100) / 10) + " s" : (N - done) + " gave up", done === N ? "" : "bad");
+      var Wd = 600, H = 150, s2 = svg(Wd, H + 20), top = Math.max(allMx, cap) * 1.1, bw = Wd / 120;
+      for (var j = 0; j < 120; j++) {
+        var v = buckets[j], hh = v / top * H;
+        s2.appendChild(sv("rect", { x: j * bw, y: H - hh, width: bw - 1, height: hh, fill: css(v > cap ? "--warn" : "--accent") }));
+      }
+      var cy = H - cap / top * H;
+      s2.appendChild(sv("line", { x1: 0, x2: Wd, y1: cy, y2: cy, stroke: css("--key"), "stroke-dasharray": "4 3" }));
+      s2.appendChild(sv("text", { x: 4, y: cy - 4 }, "capacity"));
+      s2.appendChild(sv("rect", { x: 0, y: H, width: out / 100 * bw, height: 4, fill: css("--warn") }));
+      for (var x = 0; x <= 12; x += 2) s2.appendChild(sv("text", { x: x * 10 * bw + 2, y: H + 16 }, x + "s"));
+      box.innerHTML = ""; box.appendChild(s2);
+    }
+    onAll([n, strat, outage, capS], run);
+    el.append(n.el, strat.el, outage.el, capS.el, box, h("div", { class: "stats" }, st.map(function (s) { return s.el; })),
+      h("p", { style: "font-size:.85rem;color:var(--muted);margin:0", text: "Requests per 100 ms over the first 12 s. The red strip on the axis is the outage. Red bars are over capacity, so those requests fail and retry again. Compare the peak after recovery: without jitter, every client comes back at the same moment." }));
+    run();
+  };
+
+  W.breaker = function (el) {
+    var th = slider("Failures to open", 1, 10, 1, 3), cool = slider("Open cooldown", 1, 10, 1, 4, function (v) { return v + " s"; });
+    var state = "CLOSED", fails = 0, openedAt = 0, down = false, timer = null, saved = 0, calls = 0;
+    var pill = h("span", { class: "pill good", text: "CLOSED" }), log = h("div", { class: "log", "aria-live": "polite" });
+    var st = [stat("Calls to dependency"), stat("Calls short-circuited"), stat("Consecutive failures")];
+    function L(m) { log.textContent = new Date().toLocaleTimeString() + "  " + m + "\n" + log.textContent; }
+    function setState(s) { state = s; pill.textContent = s; pill.className = "pill " + (s === "CLOSED" ? "good" : s === "OPEN" ? "bad" : "mid"); }
+    function req(forceOk) {
+      if (state === "OPEN") {
+        if (Date.now() - openedAt >= cool.get() * 1000) { setState("HALF-OPEN"); L("Cooldown over → HALF-OPEN: letting one trial request through"); }
+        else { saved++; L("OPEN: failed fast without calling the dependency"); upd(); return; }
+      }
+      calls++;
+      var ok = forceOk != null ? forceOk : !down;
+      if (ok) {
+        if (state === "HALF-OPEN") { setState("CLOSED"); L("Trial succeeded → CLOSED"); } else L("Success");
+        fails = 0;
+      } else {
+        fails++; L("Failure (" + fails + ")");
+        if (state === "HALF-OPEN" || fails >= th.get()) { setState("OPEN"); openedAt = Date.now(); L("→ OPEN for " + cool.get() + " s"); }
+      }
+      upd();
+    }
+    function upd() { st[0].set(String(calls)); st[1].set(String(saved), saved ? "good" : ""); st[2].set(String(fails), fails ? "mid" : ""); }
+    var dbtn = h("button", { class: "btn", type: "button", text: "💥 Break the dependency" });
+    dbtn.addEventListener("click", function () { down = !down; dbtn.textContent = down ? "🩹 Heal the dependency" : "💥 Break the dependency"; L(down ? "Dependency is now DOWN" : "Dependency is now healthy"); });
+    var abtn = h("button", { class: "btn", type: "button", text: "▶ Auto traffic" });
+    abtn.addEventListener("click", function () { if (timer) { clearInterval(timer); timer = null; abtn.textContent = "▶ Auto traffic"; } else { timer = setInterval(function () { req(); }, 500); abtn.textContent = "⏸ Stop traffic"; } });
+    el.append(th.el, cool.el, h("div", { class: "row" }, [h("strong", { text: "State: " }), pill]),
+      h("div", { class: "row" }, [h("button", { class: "btn primary", type: "button", text: "Send request", onclick: function () { req(); } }), dbtn, abtn]),
+      h("div", { class: "stats" }, st.map(function (s) { return s.el; })), log);
+    upd();
+  };
+
+  W.hashring = function (el) {
+    var nodes = slider("Nodes", 2, 12, 1, 4), vn = slider("Virtual nodes per node", 1, 200, 1, 1);
+    var box = h("div"), b = h("div"), st = [stat("Keys moved: consistent hashing"), stat("Keys moved: hash mod N"), stat("Busiest node ÷ average")];
+    var K = 2000;
+    function hsh(s) { var x = 2166136261; for (var i = 0; i < s.length; i++) { x ^= s.charCodeAt(i); x = Math.imul(x, 16777619); } return (x >>> 0) / 4294967296; }
+    function ring(n, v) { var r = []; for (var i = 0; i < n; i++) for (var j = 0; j < v; j++) r.push([hsh("node" + i + "#" + j), i]); r.sort(function (a, c) { return a[0] - c[0]; }); return r; }
+    function owner(r, x) { for (var i = 0; i < r.length; i++) if (r[i][0] >= x) return r[i][1]; return r[0][1]; }
+    function draw() {
+      var n = nodes.get(), v = vn.get(), r1 = ring(n, v), r2 = ring(n + 1, v), moved = 0, movedMod = 0, cnt = new Array(n).fill(0);
+      for (var k = 0; k < K; k++) {
+        var x = hsh("key" + k), a = owner(r1, x), c = owner(r2, x); cnt[a]++; if (a !== c) moved++;
+        var hv = Math.floor(x * 4294967296); if (hv % n !== hv % (n + 1)) movedMod++;
+      }
+      st[0].set(Math.round(moved / K * 100) + "%", "good"); st[1].set(Math.round(movedMod / K * 100) + "%", "bad");
+      var mx = Math.max.apply(null, cnt), ratio = mx / (K / n); st[2].set((Math.round(ratio * 100) / 100) + "×", ratio > 1.5 ? "bad" : ratio > 1.2 ? "mid" : "good");
+      var S2 = svg(300, 300), cx = 150, cy = 150, R = 115;
+      S2.appendChild(sv("circle", { cx: cx, cy: cy, r: R, fill: "none", stroke: css("--line"), "stroke-width": 8 }));
+      var pal = ["--accent", "--key", "--info", "--tip", "--warn"];
+      r1.forEach(function (p) { var ang = p[0] * 2 * Math.PI - Math.PI / 2; S2.appendChild(sv("circle", { cx: cx + R * Math.cos(ang), cy: cy + R * Math.sin(ang), r: v > 20 ? 2.5 : 6, fill: css(pal[p[1] % pal.length]), opacity: p[1] >= 5 ? 0.55 : 1 })); });
+      S2.appendChild(sv("text", { x: cx, y: cy, "text-anchor": "middle" }, n + " nodes × " + v + " vnodes"));
+      box.innerHTML = ""; box.style.maxWidth = "300px"; box.style.margin = "0 auto"; box.appendChild(S2);
+      b.innerHTML = ""; var bb = bars(cnt.map(function (_, i) { return "Node " + i; })); cnt.forEach(function (c2, i) { bb.set("Node " + i, c2 / mx * 100, c2 + " keys"); }); b.appendChild(bb.el);
+    }
+    onAll([nodes, vn], draw);
+    el.append(nodes.el, vn.el, box, h("p", { style: "font-size:.85rem;color:var(--muted);margin:0", text: "\"Keys moved\" is what happens when you add one more node. Raise virtual nodes to smooth out the load." }), h("div", { class: "stats" }, st.map(function (s) { return s.el; })), b);
+    draw();
+  };
+
+  W.queueing = function (el) {
+    var lam = slider("Arrivals (requests/s)", 1, 2000, 1, +(el.dataset.rate || 400));
+    var svc = slider("Service time per request", 1, 500, 1, +(el.dataset.svc || 20), function (v) { return v + " ms"; });
+    var c = slider("Workers (threads / pods)", 1, 64, 1, +(el.dataset.workers || 10));
+    var st = [stat("Utilisation ρ"), stat("Avg wait in queue"), stat("Avg response time"), stat("In system (Little's L)")];
+    var box = h("div");
+    function erlangC(cc, a) {
+      var sum = 0, term = 1; for (var k = 0; k < cc; k++) { if (k > 0) term *= a / k; sum += term; }
+      var last = term * a / cc; var pc = last / (1 - a / cc); return pc / (sum + pc);
+    }
+    function resp(l, s, cc) { var mu = 1000 / s, a = l / mu; if (a >= cc) return Infinity; return (erlangC(cc, a) / (cc * mu - l)) * 1000 + s; }
+    function draw() {
+      var l = lam.get(), s = svc.get(), cc = c.get(), rho = l * s / 1000 / cc, R = resp(l, s, cc);
+      st[0].set(Math.round(rho * 100) + "%", rho >= 1 ? "bad" : rho > 0.8 ? "mid" : "good");
+      st[1].set(isFinite(R) ? Math.round((R - s) * 10) / 10 + " ms" : "grows forever", rho >= 1 ? "bad" : "");
+      st[2].set(isFinite(R) ? Math.round(R * 10) / 10 + " ms" : "∞", rho >= 1 ? "bad" : rho > 0.8 ? "mid" : "good");
+      st[3].set(isFinite(R) ? String(Math.round(l * R / 1000 * 10) / 10) : "∞");
+      var Wd = 600, H = 160, sg = svg(Wd, H + 22), pts = [], maxR = s * 8;
+      for (var u = 0.01; u < 0.99; u += 0.01) { var rr = resp(u * cc * 1000 / s, s, cc); pts.push([u * Wd, H - Math.min(rr, maxR) / maxR * H]); }
+      sg.appendChild(sv("polyline", { points: pts.map(function (p) { return p.join(","); }).join(" "), fill: "none", stroke: css("--accent"), "stroke-width": 2 }));
+      if (rho < 1) { var y = H - Math.min(R, maxR) / maxR * H; sg.appendChild(sv("circle", { cx: rho * Wd, cy: y, r: 5, fill: css("--warn") })); }
+      [0, 25, 50, 75, 100].forEach(function (p) { sg.appendChild(sv("text", { x: p / 100 * Wd - (p === 100 ? 30 : 0), y: H + 16 }, p + "%")); });
+      sg.appendChild(sv("text", { x: 4, y: 12 }, "response time (cap " + maxR + " ms)"));
+      box.innerHTML = ""; box.appendChild(sg);
+    }
+    onAll([lam, svc, c], draw);
+    el.append(lam.el, svc.el, c.el, h("div", { class: "stats" }, st.map(function (s) { return s.el; })), box,
+      h("p", { style: "font-size:.85rem;color:var(--muted);margin:0", text: "Response time against utilisation (M/M/c model). The curve is flat, then shoots up past about 80%. That knee is why you keep headroom." }));
+    draw();
+  };
+
+  W.quorum = function (el) {
+    var N = slider("Replicas (N)", 1, 7, 1, 3), Wr = slider("Write quorum (W)", 1, 7, 1, 2), R = slider("Read quorum (R)", 1, 7, 1, 2);
+    var nodes = h("div", { class: "row" }), st = [stat("R + W > N?"), stat("Writes survive node loss"), stat("Reads survive node loss")];
+    function draw() {
+      var n = N.get(); if (Wr.get() > n) Wr.set(n); if (R.get() > n) R.set(n);
+      var w = Wr.get(), r = R.get();
+      st[0].set(r + w > n ? "Yes: reads see the latest write" : "No: reads can be stale", r + w > n ? "good" : "bad");
+      st[1].set(String(n - w), n - w ? "good" : "bad"); st[2].set(String(n - r), n - r ? "good" : "bad");
+      nodes.innerHTML = "";
+      for (var i = 0; i < n; i++) {
+        var inW = i < w, inR = i >= n - r;
+        nodes.appendChild(h("div", { style: "border:1px solid var(--line);border-radius:8px;padding:.4rem .6rem;font-family:var(--f-mono);font-size:.75rem;text-align:center;background:" + (inW && inR ? "var(--key-soft)" : "var(--bg)") }, [h("div", { text: "node " + (i + 1) }), h("div", { text: (inW ? "W" : "·") + " " + (inR ? "R" : "·") })]));
+      }
+    }
+    onAll([N, Wr, R], draw);
+    el.append(N.el, Wr.el, R.el, nodes, h("p", { style: "font-size:.85rem;color:var(--muted);margin:0", text: "Green nodes are in both the write set and the read set. If R + W > N, at least one node always overlaps, so a read always touches a node that has the latest write." }), h("div", { class: "stats" }, st.map(function (s) { return s.el; })));
+    draw();
+  };
+
+  W.jwt = function (el) {
+    function b64u(o) { return btoa(unescape(encodeURIComponent(JSON.stringify(o)))).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_"); }
+    var now = Math.floor(Date.now() / 1000);
+    var sample = b64u({ alg: "RS256", typ: "JWT", kid: "2026-key-1" }) + "." + b64u({ sub: "user_8231", iss: "https://auth.example.com", aud: "orders-api", scope: "orders:read", iat: now - 300, exp: now + 600, tenant: "acme" }) + ".c2lnbmF0dXJlLW5vdC1yZWFs";
+    var ta = h("textarea", { "aria-label": "JWT", spellcheck: "false" }); ta.value = sample;
+    var out = h("div");
+    var notes = { sub: "Subject: who the token is about", iss: "Issuer: who signed it. Must match the one you expect.", aud: "Audience: which API it's for. Reject tokens meant for another service.", exp: "Expiry", iat: "Issued at", nbf: "Not valid before", scope: "Permissions granted", jti: "Unique token ID (lets you denylist it)", tenant: "Custom claim. Never trust it unless the signature is verified." };
+    function dec(p) { p = p.replace(/-/g, "+").replace(/_/g, "/"); while (p.length % 4) p += "="; return JSON.parse(decodeURIComponent(escape(atob(p)))); }
+    function draw() {
+      out.innerHTML = "";
+      var parts = ta.value.trim().split(".");
+      try {
+        var hd = dec(parts[0]), pl = dec(parts[1] || "");
+        var warn = [];
+        if (!hd.alg || String(hd.alg).toLowerCase() === "none") warn.push("alg is \"none\". Never accept unsigned tokens.");
+        if (/^HS/.test(hd.alg)) warn.push("HS* means a shared secret. Every service that verifies the token can also mint one.");
+        if (!pl.exp) warn.push("There's no exp claim, so this token never expires.");
+        else if (pl.exp < Date.now() / 1000) warn.push("This token has expired.");
+        if (!pl.aud) warn.push("There's no aud claim, so a token issued for one API could be replayed against another.");
+        out.appendChild(h("p", { html: "<strong>Header</strong>: <code>" + JSON.stringify(hd).replace(/</g, "&lt;") + "</code>" }));
+        var tb = h("tbody");
+        Object.keys(pl).forEach(function (k) {
+          var v = pl[k]; var vs = (k === "exp" || k === "iat" || k === "nbf") && typeof v === "number" ? new Date(v * 1000).toLocaleString() + " (" + (v > Date.now() / 1000 ? "in " : "") + fmtDur(Math.abs(v - Date.now() / 1000)) + (v > Date.now() / 1000 ? "" : " ago") + ")" : JSON.stringify(v);
+          tb.appendChild(h("tr", null, [h("td", null, [h("code", { text: k })]), h("td", { text: vs }), h("td", { text: notes[k] || "" })]));
+        });
+        out.appendChild(h("div", { class: "tbl" }, [h("table", null, [h("thead", { html: "<tr><th>Claim</th><th>Value</th><th>Meaning</th></tr>" }), tb])]));
+        out.appendChild(h("div", { class: "fb " + (warn.length ? "bad" : "ok") }, [h("p", { text: warn.length ? "⚠ " + warn.join(" ⚠ ") : "No obvious red flags. You still have to verify the signature, iss, aud and exp on the server." })]));
+      } catch (e) { out.appendChild(h("p", { class: "pill bad", text: "That isn't a decodable JWT (header.payload.signature)" })); }
+    }
+    ta.addEventListener("input", draw);
+    el.append(ta, h("p", { style: "font-size:.85rem;color:var(--muted);margin:.3rem 0", text: "This decodes in your browser and nothing is sent anywhere. Decoding is not verifying: anyone can read a JWT, so never put secrets in it. Don't paste real production tokens into any web page." }), out);
+    draw();
+  };
+
+  W.canary = function (el) {
+    var stages = [1, 5, 25, 50, 100];
+    var base = slider("Baseline error rate", 0, 5, 0.1, 0.5, function (v) { return v + "%"; });
+    var bad = slider("New version error rate", 0, 30, 0.1, 4, function (v) { return v + "%"; });
+    var gate = slider("Rollback if canary errors exceed", 0.5, 10, 0.5, 2, function (v) { return v + "%"; });
+    var rps = slider("Traffic (requests/s)", 100, 20000, 100, 2000);
+    var b = bars(stages.map(function (s) { return s + "% stage"; })), log = h("div", { class: "log" }), st = [stat("Outcome"), stat("Users hit by new errors"), stat("Same push as big-bang")];
+    var running = false;
+    function run() {
+      if (running) return; running = true; log.textContent = "";
+      stages.forEach(function (s) { b.set(s + "% stage", 0, ""); });
+      var hurt = 0, i = 0, stepSec = 300;
+      function step() {
+        var s = stages[i], err = bad.get(), obs = err * (0.85 + Math.random() * 0.3);
+        b.set(s + "% stage", 100, (Math.round(obs * 10) / 10) + "% errors", obs > gate.get() ? "w" : "k");
+        hurt += rps.get() * s / 100 * stepSec * Math.max(0, err - base.get()) / 100;
+        log.textContent += "Stage " + s + "%: canary error rate " + (Math.round(obs * 10) / 10) + "% vs gate " + gate.get() + "%\n";
+        if (obs > gate.get()) { log.textContent += "→ Gate failed: automatic rollback.\n"; fin("Rolled back at " + s + "%", "good"); return; }
+        i++; if (i >= stages.length) { fin(err > base.get() + 0.5 ? "Shipped a regression to 100%" : "Rolled out to 100%", err > base.get() + 0.5 ? "bad" : "good"); return; }
+        setTimeout(step, 550);
+      }
+      function fin(m, c) {
+        running = false; st[0].set(m, c); st[1].set(fmtNum(hurt, 0), hurt > 1000 ? "bad" : "good");
+        st[2].set(fmtNum(rps.get() * stepSec * Math.max(0, bad.get() - base.get()) / 100, 0) + " in 5 min", "bad");
+      }
+      step();
+    }
+    el.append(base.el, bad.el, gate.el, rps.el, h("div", { class: "row" }, [h("button", { class: "btn primary", type: "button", text: "▶ Start rollout", onclick: run })]), b.el, log, h("div", { class: "stats" }, st.map(function (s) { return s.el; })),
+      h("p", { style: "font-size:.85rem;color:var(--muted);margin:0", text: "Each stage bakes for 5 simulated minutes. Set the new version's error rate just under the gate to see how a subtle regression slips through: this is why you gate on latency and business metrics too, not only on errors." }));
+  };
+
+  W.dr = function (el) {
+    var opts = [1, 5, 15, 60, 240, 720, 1440, 4320];
+    function lab(i) { var m = opts[i]; return m < 60 ? m + " min" : m < 1440 ? m / 60 + " h" : m / 1440 + " days"; }
+    var rto = slider("RTO: max acceptable downtime", 0, 7, 1, 4, lab), rpo = slider("RPO: max acceptable data loss", 0, 7, 1, 3, lab);
+    var rows = [
+      ["Backup & restore", "Hours to a day", "Hours (last backup)", "$", 720, 240],
+      ["Pilot light", "Tens of minutes to hours", "Minutes (replicated data)", "$$", 60, 5],
+      ["Warm standby", "Minutes", "Seconds to minutes", "$$$", 15, 1],
+      ["Multi-site active-active", "Near zero", "Near zero", "$$$$", 1, 1]
+    ];
+    var tb = h("tbody"), pickS = stat("Cheapest strategy that fits");
+    function draw() {
+      var T = opts[rto.get()], P = opts[rpo.get()], chosen = -1;
+      for (var i = 0; i < rows.length; i++) if (rows[i][4] <= T && rows[i][5] <= P) { chosen = i; break; }
+      if (chosen < 0) chosen = 3;
+      tb.innerHTML = "";
+      rows.forEach(function (r, i) {
+        var tr = h("tr", { style: i === chosen ? "background:var(--key-soft);font-weight:500" : (r[4] > T || r[5] > P ? "opacity:.55" : "") }, [h("td", { text: (i === chosen ? "▶ " : "") + r[0] }), h("td", { text: r[1] }), h("td", { text: r[2] }), h("td", { class: "num", text: r[3] })]);
+        tb.appendChild(tr);
+      });
+      pickS.set(rows[chosen][0], "good");
+    }
+    onAll([rto, rpo], draw);
+    el.append(rto.el, rpo.el, h("div", { class: "stats" }, [pickS.el]), h("div", { class: "tbl" }, [h("table", null, [h("thead", { html: "<tr><th>Strategy</th><th>Typical RTO</th><th>Typical RPO</th><th>Cost</th></tr>" }), tb])]),
+      h("p", { style: "font-size:.85rem;color:var(--muted);margin:0", text: "Strategies that can't meet your targets are faded. Tighter targets cost a lot more, so set them per service, not one for the whole company." }));
+    draw();
+  };
+
+  W.saga = function (el) {
+    var steps = (el.dataset.steps || "Create order|Reserve inventory|Charge payment|Schedule shipping").split("|");
+    var comp = (el.dataset.comp || "Cancel order|Release inventory|Refund payment|Cancel shipment").split("|");
+    var f = slider("Step that fails", 0, steps.length, 1, 2, function (v) { return v === 0 ? "none" : steps[v - 1]; });
+    var lane = h("div", { style: "display:grid;gap:.3rem;margin:.6rem 0" }), running = false;
+    function run() {
+      if (running) return; running = true; lane.innerHTML = "";
+      var fail = f.get(), seq = [];
+      for (var i = 0; i < steps.length; i++) {
+        if (fail === i + 1) { seq.push(["✗ " + steps[i] + " failed", "bad"]); for (var j = i - 1; j >= 0; j--) seq.push(["↩ " + comp[j] + " (compensation)", "mid"]); seq.push(["Saga ended: rolled back, the order is marked failed", "mid"]); break; }
+        seq.push(["✓ " + steps[i], "good"]);
+        if (i === steps.length - 1) seq.push(["Saga complete", "good"]);
+      }
+      var k = 0; (function nx() { if (k >= seq.length) { running = false; return; } lane.appendChild(h("div", { class: "pill " + seq[k][1], style: "border-radius:6px", text: seq[k][0] })); k++; setTimeout(nx, 420); })();
+    }
+    el.append(f.el, h("div", { class: "row" }, [h("button", { class: "btn primary", type: "button", text: "▶ Run saga", onclick: run })]), lane,
+      h("p", { style: "font-size:.85rem;color:var(--muted);margin:0", text: "There is no global rollback. Each completed local transaction is undone by its own compensating action, in reverse order. Every step and every compensation must be idempotent, because they can be retried." }));
+  };
+
+  W.shard = function (el) {
+    var n = slider("Shards", 2, 12, 1, 4);
+    var strat = select("Shard key strategy", [["range", "Range on created_at / sequential ID"], ["hash", "Hash of the key"], ["tenant", "By tenant (one tenant is huge)"], ["hashsalt", "Hash, with the huge tenant split across shards"]], "range");
+    var b = h("div"), st = [stat("Hottest shard's share"), stat("Write hotspot?")];
+    function draw() {
+      var N = n.get(), s = strat.get(), load = new Array(N).fill(0), total = 10000;
+      for (var i = 0; i < total; i++) {
+        var k;
+        if (s === "range") { var recent = Math.random() < 0.8; var id = recent ? 0.9 + Math.random() * 0.1 : Math.random(); k = Math.min(N - 1, Math.floor(id * N)); }
+        else if (s === "hash") k = Math.floor(Math.random() * N);
+        else { var big = Math.random() < 0.4; var tenant = big ? 0 : 1 + Math.floor(Math.random() * 200); k = s === "tenant" ? tenant % N : (big ? Math.floor(Math.random() * N) : tenant % N); }
+        load[k]++;
+      }
+      var mx = Math.max.apply(null, load); var bb = bars(load.map(function (_, i) { return "Shard " + i; }));
+      load.forEach(function (x, i) { bb.set("Shard " + i, x / mx * 100, Math.round(x / total * 100) + "%", x === mx && x / total > 1.6 / N ? "w" : ""); });
+      b.innerHTML = ""; b.appendChild(bb.el);
+      var share = mx / total; st[0].set(Math.round(share * 100) + "% (fair: " + Math.round(100 / N) + "%)", share > 1.6 / N ? "bad" : "good");
+      st[1].set(share > 1.6 / N ? "Yes" : "No", share > 1.6 / N ? "bad" : "good");
+    }
+    onAll([n, strat], draw);
+    el.append(n.el, strat.el, b, h("div", { class: "stats" }, st.map(function (s) { return s.el; })),
+      h("p", { style: "font-size:.85rem;color:var(--muted);margin:0", text: "Range on a time-ordered key sends all new writes to the last shard. Hashing spreads them, but range queries then have to fan out to every shard." }));
+    draw();
+  };
+
+  W.cap = function (el) {
+    var mode = select("When partitioned, this system is", [["CP", "CP: refuse rather than be wrong"], ["AP", "AP: answer, maybe stale"]], "CP");
+    var part = h("input", { type: "checkbox" });
+    var val = { A: 100, B: 100 }, log = h("div", { class: "log" });
+    var na = h("div", { class: "stat" }), nb = h("div", { class: "stat" }), link = h("span", { class: "pill good", text: "⇄ replicating" });
+    function L(m) { log.textContent = m + "\n" + log.textContent; }
+    function show() { na.innerHTML = "<b>" + val.A + "</b><small>Node A balance</small>"; nb.innerHTML = "<b>" + val.B + "</b><small>Node B balance</small>"; link.textContent = part.checked ? "✂ partitioned" : "⇄ replicating"; link.className = "pill " + (part.checked ? "bad" : "good"); }
+    part.addEventListener("change", function () {
+      if (!part.checked) { if (val.A !== val.B) { L("Partition healed: B catches up from A (" + val.B + " → " + val.A + ")"); val.B = val.A; } else L("Partition healed"); }
+      else L("Network partition! A and B can't talk to each other.");
+      show();
+    });
+    function write() {
+      if (part.checked && mode.get() === "CP") { L("WRITE −30 at A → rejected (503): can't reach a majority. Consistent, but unavailable."); return; }
+      val.A -= 30; if (!part.checked) val.B = val.A; L("WRITE −30 at A → ok" + (part.checked ? " (B doesn't know about it yet)" : ", replicated to B")); show();
+    }
+    function read() {
+      if (part.checked && mode.get() === "CP") { L("READ at B → rejected (503): B can't confirm it's up to date."); return; }
+      L("READ at B → " + val.B + (val.B !== val.A ? "  ⚠ stale! A says " + val.A : "  ✓ latest"));
+    }
+    el.append(mode.el, h("label", { class: "row", style: "font-size:.9rem" }, [part, " Cut the network between A and B"]),
+      h("div", { class: "stats" }, [na, h("div", { style: "display:flex;align-items:center;justify-content:center" }, [link]), nb]),
+      h("div", { class: "row" }, [h("button", { class: "btn primary", type: "button", text: "Write −30 at node A", onclick: write }), h("button", { class: "btn", type: "button", text: "Read at node B", onclick: read })]), log);
+    show();
+  };
+
+  document.querySelectorAll(".widget[data-widget]").forEach(function (el) {
+    var fn = W[el.dataset.widget]; if (!fn) { el.textContent = "Unknown widget: " + el.dataset.widget; return; }
+    var titles = { latency: "Latency ladder", estimator: "Back-of-envelope estimator", nines: "Nines and error budgets", lb: "Load balancer simulator", cache: "Cache eviction simulator", consumers: "Partitions and consumer groups", ratelimit: "Rate limiter playground", backoff: "Retry storm simulator", breaker: "Circuit breaker", hashring: "Consistent hashing ring", queueing: "Queueing and Little's Law", quorum: "Quorum calculator", jwt: "JWT inspector", canary: "Canary rollout simulator", dr: "DR strategy picker", saga: "Saga runner", shard: "Shard key simulator", cap: "Partition playground (CAP)" };
+    el.classList.add("ix");
+    var intro = el.innerHTML.trim(); el.innerHTML = "";
+    el.appendChild(tag("Try it · " + (el.dataset.title || titles[el.dataset.widget] || "Simulator")));
+    if (intro) el.appendChild(h("div", { html: intro }));
+    try { fn(el); } catch (e) { el.appendChild(h("p", { text: "This widget failed to load: " + e.message })); }
+    var seen = function () { award("w-" + el.dataset.widget + "-" + (el.dataset.title || ""), 5, "explored a simulator"); el.removeEventListener("input", seen, true); el.removeEventListener("click", seen, true); };
+    el.addEventListener("input", seen, true); el.addEventListener("click", seen, true);
+  });
+
+  /* ---------- toc ---------- */
+  if (window.matchMedia("(max-width: 900px)").matches) { var d = document.getElementById("toc-details"); if (d) d.open = false; }
+  var links = {};
+  document.querySelectorAll(".toc a[data-sec]").forEach(function (a) { links[a.dataset.sec] = a; });
+  if ("IntersectionObserver" in window) {
+    var io = new IntersectionObserver(function (es) { es.forEach(function (e) { if (e.isIntersecting) { Object.keys(links).forEach(function (k) { links[k].classList.remove("active"); }); var l = links[e.target.id]; if (l) l.classList.add("active"); } }); }, { rootMargin: "-10% 0px -80% 0px" });
+    document.querySelectorAll("article > section[id]").forEach(function (s) { io.observe(s); });
+  }
+  renderXP();
+  if (typeof window.PEH_INDEX === "function") window.PEH_INDEX();
+})();
+</script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({ startOnLoad: true, theme: window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "neutral", securityLevel: "strict" });</script>
+</body>
+</html>

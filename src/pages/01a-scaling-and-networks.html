@@ -1,0 +1,1331 @@
+<div class="callout key"><span class="lbl">In this phase</span><p>You will be able to say exactly what "scalable" means for a given system, trace every network round trip a request pays for, estimate capacity on a napkin to the right order of magnitude, and name which axis of the scale cube a design change moves along.</p></div>
+
+<div class="part-label">Chapter 1 · What Scalability Means</div>
+<section id="scalability" data-toc="What scalability means"><h2>What scalability means</h2>
+
+<h3>The idea</h3>
+<p>A system is <strong>scalable</strong> when it can take on more work by adding resources, without a redesign and without each user getting a noticeably worse experience. "More work" can mean more requests per second, more stored data, more countries, or more engineers changing the code.</p>
+<p>Scalability is not speed. A fast system answers <em>one</em> request quickly. A scalable system keeps answering quickly when there are a thousand times more requests.</p>
+<p>And it is never free. Every technique in this course buys capacity by spending something else: money, simplicity, consistency or engineering time. The senior skill is knowing which price to pay, and when.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span>
+<p>A small restaurant has one cook, one waiter and ten tables. On a quiet Tuesday food arrives in 15 minutes. On Saturday 60 people turn up, orders pile up, and food takes 70 minutes. The owner's options map one-to-one onto this course:</p>
+<div class="tbl"><table><thead><tr><th>Restaurant move</th><th>System technique</th></tr></thead><tbody>
+<tr><td>Bigger stove, faster star cook</td><td>Vertical scaling (scale up). Has a ceiling, and the star cook can get sick.</td></tr>
+<tr><td>More cooks and stoves</td><td>Horizontal scaling (scale out). Now they share a fridge and must coordinate.</td></tr>
+<tr><td>Pre-cook soup and rice</td><td>Caching</td></tr>
+<tr><td>Order at a counter, get a buzzer</td><td>Asynchronous processing with a queue</td></tr>
+<tr><td>Open a second branch across town</td><td>Geographic distribution (multi-region)</td></tr>
+<tr><td>Grill, salad and dessert stations</td><td>Splitting by function (microservices)</td></tr>
+</tbody></table></div>
+</div>
+
+<h3>How the parts connect</h3>
+<p>A typical scalable web system. Each box can be scaled on its own, and later chapters cover each one.</p>
+<pre class="mermaid">
+flowchart LR
+  U[Users] --> D[DNS] --> CDN["CDN / edge cache"] --> LB[Load balancer]
+  LB --> A1[App server 1] & A2[App server N]
+  A1 & A2 --> C[(Cache)]
+  A1 & A2 --> P[(Primary DB)] --> R[(Read replica)]
+  A1 & A2 --> Q[Queue] --> W[Workers] --> O[(Object storage)]
+</pre>
+
+<h3>Load: what exactly is growing?</h3>
+<p>Before you talk about scaling, name what is growing. These numbers are called <strong>load parameters</strong>.</p>
+<ul>
+<li><strong>Requests per second</strong> (RPS or QPS): calls hitting the API each second.</li>
+<li><strong>Concurrent users</strong>: people active at the same moment.</li>
+<li><strong>Read/write ratio</strong>: a news site may do 1,000 reads per write; a logging system is nearly all writes.</li>
+<li><strong>Data size</strong>: total stored, and growth per day.</li>
+<li><strong>Fan-out</strong>: how many things one action touches. A celebrity with 50 million followers touches 50 million timelines with one post.</li>
+<li><strong>Payload size</strong>: a 1 KB JSON response and a 50 MB video upload are different problems.</li>
+</ul>
+<p>Same RPS, very different designs: 10,000 reads per second of the same product page is easy (cache it). 10,000 writes per second to different bank accounts is hard.</p>
+
+<div class="quiz" data-id="s-load">
+  <p class="qq">Two services both handle 10,000 requests per second. Which is the harder scaling problem?</p>
+  <ol>
+    <li>10,000 reads/s of the same popular product page</li>
+    <li data-correct>10,000 writes/s, each to a different bank account</li>
+    <li>They are equally hard, because the RPS is the same</li>
+  </ol>
+  <div class="why"><p>Identical reads can be served from a cache or CDN almost for free. Writes to distinct rows must each be durably stored and kept correct, so they hit the database every time. RPS alone never tells you the design; you also need the read/write ratio, fan-out and payload size.</p></div>
+</div>
+
+<h3>Performance: measuring "getting worse"</h3>
+<div class="tbl"><table><thead><tr><th>Measure</th><th>Meaning</th></tr></thead><tbody>
+<tr><td>Latency</td><td>Time for one request, from send to answer.</td></tr>
+<tr><td>Throughput</td><td>Requests finished per second.</td></tr>
+<tr><td>Error rate</td><td>Fraction of requests that fail.</td></tr>
+<tr><td>Saturation</td><td>How full a resource is: CPU at 95%, disk queue full, connection pool exhausted.</td></tr>
+</tbody></table></div>
+<p>Latency is never one number. Send 1,000 requests and some are fast, some slow, so we use <strong>percentiles</strong>:</p>
+<ul>
+<li><strong>p50</strong> (median): half the requests are faster.</li>
+<li><strong>p95</strong>: 95% are faster, 5% slower.</li>
+<li><strong>p99</strong>: the slowest 1% are slower than this.</li>
+<li><strong>p99.9</strong>: the slowest 1 in 1,000.</li>
+</ul>
+<p>Averages hide pain. If 99 requests take 10 ms and one takes 5 s, the average is about 60 ms and looks fine, yet one user waited 5 seconds.</p>
+
+<div class="callout key"><span class="lbl">Tail latency amplification</span><p>If one page load makes 50 backend calls, the chance at least one hits the slow 1% is 1 − 0.99<sup>50</sup> ≈ <strong>39%</strong>. A "rare" slow case becomes common for real users. That is why seniors watch p99, not the mean.</p></div>
+
+<div class="quiz" data-id="s-tail">
+  <p class="qq">A page fans out to 50 backend calls. Each call independently has a 1% chance of being slow. Roughly how often is the page load slow?</p>
+  <ol>
+    <li>About 1% of page loads</li>
+    <li>About 50% of page loads</li>
+    <li data-correct>About 39% of page loads</li>
+    <li>About 0.5% of page loads, because averaging smooths it out</li>
+  </ol>
+  <div class="why"><p>The page is fast only if all 50 calls are fast: 0.99<sup>50</sup> ≈ 0.61. So about 39% of loads hit at least one slow call. It is not simply 50 × 1% = 50%, because that double-counts loads with several slow calls; and it is certainly not 1%, which is the mistake averages lead you to.</p></div>
+</div>
+
+<h3>Vertical vs horizontal scaling</h3>
+<div class="tbl"><table><thead><tr><th></th><th>Vertical (scale up)</th><th>Horizontal (scale out)</th></tr></thead><tbody>
+<tr><td>What you do</td><td>Bigger machine: more CPU, RAM, faster disk</td><td>More machines of the same size</td></tr>
+<tr><td>Code changes</td><td>Usually none</td><td>App must be stateless, or state must be shared</td></tr>
+<tr><td>Limit</td><td>Largest machine you can buy</td><td>Coordination cost, shared bottlenecks</td></tr>
+<tr><td>Failure</td><td>One machine is a single point of failure</td><td>One dies, the others continue</td></tr>
+<tr><td>Cost curve</td><td>Gets expensive fast at the top end</td><td>Roughly linear, plus overhead</td></tr>
+<tr><td>Good for</td><td>Databases early on, quick wins</td><td>Stateless web/API servers, workers</td></tr>
+</tbody></table></div>
+<div class="callout tip"><span class="lbl">Rule of thumb</span><p>Scale up first when it's cheap; scale out when you must. One modern server with 64 cores and 512 GB of RAM handles a surprising amount of traffic. Many companies split too early and pay a big complexity bill for nothing.</p></div>
+
+<h3>Elasticity</h3>
+<p><strong>Elasticity</strong> is adding and removing resources automatically as load changes: 10 servers at 3 a.m., 200 during a sale. It saves money and absorbs spikes, but only if new servers start quickly and the app doesn't keep important data in one server's memory (chapter 5).</p>
+
+<div class="quiz" data-id="s-vert">
+  <p class="qq">Your Postgres primary is at 85% CPU on a mid-size instance and the team has never sharded anything. What is usually the sensible first move?</p>
+  <ol>
+    <li>Shard the database by user ID across four nodes</li>
+    <li data-correct>Move to a bigger instance (and fix slow queries) to buy time cheaply</li>
+    <li>Add ten more app servers so each one sends fewer queries</li>
+  </ol>
+  <div class="why"><p>Scaling up a database needs no code change and buys months, which is exactly what you want early on. Sharding is a large, mostly irreversible project; do it only when one node truly can't cope. Adding app servers does nothing for a database bottleneck and usually makes it worse by adding concurrent queries.</p></div>
+</div>
+
+<h3>What stops you from scaling</h3>
+<p>Systems rarely fail to scale evenly. They fail at one <strong>bottleneck</strong>, the narrowest part of the pipe:</p>
+<ul>
+<li><strong>The database.</strong> Many app servers, one database. By far the most common.</li>
+<li><strong>Shared locks.</strong> Everyone waits on one row, file or global counter.</li>
+<li><strong>Synchronous chains.</strong> A calls B calls C calls D; each adds latency and can fail.</li>
+<li><strong>Single-threaded parts.</strong> Heavy CPU work on a Node.js event loop blocks every other request on that process.</li>
+<li><strong>External limits.</strong> A payment provider allows 100 requests/s from your account.</li>
+<li><strong>People.</strong> 200 engineers, one codebase, one deploy pipeline.</li>
+</ul>
+<div class="grid2">
+<div><h4>Amdahl's Law</h4><p>If part of a job can't run in parallel, that part caps the speedup. With 10% serial work you can never go more than 10× faster, however many machines you add.</p></div>
+<div><h4>Universal Scalability Law</h4><p>Neil Gunther's extension: machines also have to talk to stay in agreement (coherency). That cost grows with every machine, so past a point adding machines makes the system <em>slower</em>. Adding DB connections past a limit and watching throughput fall is this law in action.</p></div>
+</div>
+
+<div class="quiz" data-id="s-amdahl">
+  <p class="qq">A batch job is 20% serial (one step can't be split). What is the best possible speedup from adding machines?</p>
+  <ol>
+    <li>Unlimited, if you add enough machines</li>
+    <li data-correct>5×</li>
+    <li>20×</li>
+    <li>80×</li>
+  </ol>
+  <div class="why"><p>Amdahl: max speedup = 1 / serial fraction = 1 / 0.2 = 5×. Even with infinite machines the parallel 80% shrinks to zero time and the serial 20% remains. The Universal Scalability Law says reality is worse still, because coordination costs grow as you add nodes.</p></div>
+</div>
+
+<p>Play with the queueing simulator below to see why "a bit more load" can be catastrophic near saturation. Push arrivals up with the workers fixed and watch latency curve sharply upward past about 70 to 80% utilisation.</p>
+<div class="widget" data-widget="queueing" data-title="Why the bottleneck explodes" data-rate="400" data-svc="20" data-workers="10"><p>Start at 400 requests/s, 20 ms each, 10 workers (80% busy). Then add 50 requests/s at a time, and then try adding workers instead.</p></div>
+
+<h3>Scalability has more than one direction</h3>
+<div class="tbl"><table><thead><tr><th>Dimension</th><th>Question</th><th>Example technique</th></tr></thead><tbody>
+<tr><td>Load</td><td>Can we serve 10× requests?</td><td>Load balancing, caching</td></tr>
+<tr><td>Data</td><td>Can we store 100× data?</td><td>Sharding, object storage, tiering</td></tr>
+<tr><td>Geography</td><td>Are far-away users fast?</td><td>CDN, multi-region</td></tr>
+<tr><td>Organization</td><td>Can 10× engineers ship safely?</td><td>Modular code, service boundaries, CI/CD</td></tr>
+<tr><td>Cost</td><td>Does cost grow slower than revenue?</td><td>Right-sizing, autoscaling, reserved capacity</td></tr>
+<tr><td>Operations</td><td>Can a small team run it?</td><td>Automation, observability, managed services</td></tr>
+</tbody></table></div>
+<p>A system that handles 10× traffic but needs 10× more people to run it is not really scalable.</p>
+
+<h3>Reliability and maintainability travel with it</h3>
+<p>Martin Kleppmann's <em>Designing Data-Intensive Applications</em> frames quality as three goals that pull against each other: <strong>reliability</strong> (correct even when things break), <strong>scalability</strong> (copes with growth) and <strong>maintainability</strong> (people can keep working on it). A cache helps scalability but adds stale data. Microservices help teams scale but add network failures. Keep all three in view.</p>
+
+<h3>Worked example: will one server be enough?</h3>
+<p>An order API for a food-supply platform. Product says: "We expect 2 million orders a month next year." (Numbers are illustrative.)</p>
+<details class="try"><summary>Try it yourself first: estimate peak reads and writes per second, then reveal</summary>
+<ol>
+<li><strong>Per second.</strong> A month is about 30 × 24 × 3,600 ≈ 2.6 million s. 2,000,000 ÷ 2,600,000 ≈ <strong>0.77 orders/s</strong> average.</li>
+<li><strong>Peak.</strong> Restaurants order mostly 9 a.m. to noon. Say 50% of daily orders land in those 3 hours. Daily ≈ 66,700, so 33,350 in 10,800 s ≈ 3.1/s. Times a safety factor of 3 → <strong>about 10 orders/s</strong>.</li>
+<li><strong>All requests, not just orders.</strong> Each order involves about 30 reads (catalog, prices, stock). Peak reads ≈ <strong>300/s</strong>, writes ≈ 10 to 20/s.</li>
+<li><strong>Compare with capacity.</strong> A Node.js or Go API server doing simple DB calls handles hundreds to a few thousand RPS. A well-indexed PostgreSQL or MySQL node handles thousands of simple indexed reads per second.</li>
+</ol>
+<p><strong>Conclusion:</strong> two app servers (for redundancy, not capacity) and one well-indexed database. No Kafka, no sharding, no 20 microservices. What you do need: indexes, connection pooling, monitoring, backups, and a plan for 10×.</p>
+<pre><code>def peak_rps(per_month, peak_share=0.5, peak_hours=3, safety=3, reads_per_write=30):
+    per_day = per_month / 30
+    peak_writes = per_day * peak_share / (peak_hours * 3600) * safety
+    return {"peak_writes_per_s": round(peak_writes, 1),
+            "peak_reads_per_s": round(peak_writes * reads_per_write, 1)}
+
+print(peak_rps(2_000_000))
+# {'peak_writes_per_s': 9.3, 'peak_reads_per_s': 277.8}</code></pre>
+<p>The same in TypeScript, as you might put it in a planning tool:</p>
+<pre><code>type Estimate = { peakWritesPerSec: number; peakReadsPerSec: number };
+
+function peakRps(perMonth: number, peakShare = 0.5, peakHours = 3,
+                 safety = 3, readsPerWrite = 30): Estimate {
+  const perDay = perMonth / 30;
+  const peakWrites = (perDay * peakShare) / (peakHours * 3600) * safety;
+  return { peakWritesPerSec: +peakWrites.toFixed(1),
+           peakReadsPerSec: +(peakWrites * readsPerWrite).toFixed(1) };
+}</code></pre>
+</details>
+
+<h3>Computing percentiles yourself</h3>
+<p>Monitoring tools do this with smarter structures (histograms), but you should know the basic idea: sort, then index.</p>
+<pre><code>func percentile(d []time.Duration, p float64) time.Duration {
+    s := append([]time.Duration(nil), d...)
+    sort.Slice(s, func(i, j int) bool { return s[i] &lt; s[j] })
+    idx := int(float64(len(s)-1) * p)
+    return s[idx]
+}
+
+// 990 samples at 10ms, 10 samples at 2s
+// p50:   10ms
+// p99:   10ms   (just below the tail!)
+// p99.9: 2s</code></pre>
+<div class="callout warn"><span class="lbl">Watch out</span><p>When exactly 1% of requests are terrible, p99 can still look perfect. That's why some teams also watch p99.9 and the maximum.</p></div>
+
+<h3>Tools compared: ways to add capacity</h3>
+<div class="tbl"><table><thead><tr><th>Option</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Bigger VM / bare metal</td><td>No code change; simple; great for databases</td><td>Hard ceiling; resize often needs downtime; single point of failure</td><td>Early on, or the bottleneck is a hard-to-split database</td></tr>
+<tr><td>More app instances behind a load balancer</td><td>Near-linear for stateless apps; adds redundancy</td><td>Needs stateless design; shifts load to the DB</td><td>Web/API tier is CPU- or connection-bound</td></tr>
+<tr><td>Managed autoscaling (AWS ASG, GCP MIG, Azure VMSS, Kubernetes HPA)</td><td>Follows demand; saves money</td><td>Needs good metrics; slow cold starts lag spikes</td><td>Traffic varies a lot over the day/week</td></tr>
+<tr><td>Serverless (Lambda, Cloud Functions/Cloud Run, Azure Functions)</td><td>Scales to zero and up fast; no servers</td><td>Cold starts; costly at steady load; time limits</td><td>Spiky or low-volume work, event handlers</td></tr>
+<tr><td>Caching (Redis, Memcached, CDN)</td><td>Huge read capacity cheaply</td><td>Staleness, invalidation complexity</td><td>Read-heavy data that can be slightly old</td></tr>
+<tr><td>Queues (RabbitMQ, Kafka, SQS, Pub/Sub, BullMQ)</td><td>Smooths spikes; decouples slow work</td><td>Eventual consistency; more moving parts</td><td>Work needn't finish before replying</td></tr>
+<tr><td>Read replicas</td><td>Spreads read load</td><td>Replication lag (stale reads)</td><td>Read-heavy DB, reads can be slightly old</td></tr>
+<tr><td>Sharding</td><td>Scales writes and storage</td><td>Very complex; cross-shard queries hard</td><td>One DB can't hold the data or the writes</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="s-ten-servers" data-title="We added 10 servers and nothing got faster">
+  <div class="step" data-step="start">
+    <p>Monday peak. Checkout p99 is 2.4 s against a 300 ms target. Someone already scaled the app tier from 4 to 14 instances 20 minutes ago. Latency got <em>worse</em>. App CPU is 25%. What do you look at first?</p>
+    <button data-go="more">Scale to 30 instances; 14 clearly wasn't enough</button>
+    <button data-go="deps">Open the per-dependency latency and saturation dashboards</button>
+    <button data-go="restart">Rolling-restart the app pods to clear bad state</button>
+  </div>
+  <div class="step" data-step="more" data-end="bad"><p>Database CPU goes from 100% to "pinned and queueing". Each new instance brought its own connection pool, so the DB now juggles even more concurrent queries and every one slows down. That's the Universal Scalability Law in production. Scaling without finding the bottleneck moved you the wrong way.</p></div>
+  <div class="step" data-step="restart" data-end="bad"><p>Fresh pods reconnect all at once, the DB gets a connection storm, and latency spikes further for two minutes. Nothing was wrong with app state; app CPU at 25% already told you the app tier wasn't the problem.</p></div>
+  <div class="step" data-step="deps">
+    <p>The dashboards show primary DB CPU at 100%, active connections at 420 (was 120), and <code>pg_stat_statements</code> shows one query, a product-stock lookup, using 70% of DB time. What now?</p>
+    <button data-go="shard">Start a sharding project; the DB has hit its limit</button>
+    <button data-go="fix">Scale the app tier back, cap DB connections, add the missing index for the stock query</button>
+    <button data-go="replica">Point all traffic at a read replica</button>
+  </div>
+  <div class="step" data-step="shard" data-end="meh"><p>Sharding takes months and you're mid-incident. The data shows one unindexed query, not a database that's outgrown its machine. You'll fix it eventually, but you've reached for the most expensive tool first.</p></div>
+  <div class="step" data-step="replica" data-end="meh"><p>Replicas help reads, but the same unindexed query is just as slow there, and checkout writes still need the primary. You've added replication lag for little gain. Better than nothing; not the fix.</p></div>
+  <div class="step" data-step="fix" data-end="good"><p>Back to 4 to 6 instances, connection cap through PgBouncer, and an index on the stock lookup. DB CPU falls to 35% and p99 returns to 180 ms. For good: per-dependency latency dashboards, a pooler that bounds total DB concurrency, and a rule that nobody scales a tier without first showing the graph that proves it's the bottleneck.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Added 10 servers, nothing got faster; DB CPU 100%</td><td>App tier wasn't the bottleneck; more servers sent more concurrent queries</td><td>Scale back, cap connections, index or cache top slow queries</td><td>Find the bottleneck with metrics first; per-dependency dashboards; PgBouncer/ProxySQL</td></tr>
+<tr><td>Average 80 ms, but checkout "hangs" for some users</td><td>p99 is 6 s from a slow query hit only by big customers with thousands of items</td><td>Timeout and smaller page size on that endpoint</td><td>Alert on p95/p99 per endpoint; segment latency by tenant or customer size</td></tr>
+<tr><td>Daily 9 a.m. spike gives 6 minutes of errors</td><td>Autoscaler used 5-minute average CPU; instances took 4 minutes to boot and warm</td><td>Raise the minimum instance count before the peak</td><td>Scheduled scaling; faster startup; scale on request rate or queue depth; target 50 to 60% CPU</td></tr>
+<tr><td>Every tenant slow at 2 p.m. daily</td><td>One tenant's export scans millions of rows on the shared primary</td><td>Throttle or pause the export</td><td>Reports on a replica or analytics DB; per-tenant rate limits; batch work via a queue with capped concurrency</td></tr>
+<tr><td>DB on the largest instance; write latency still climbing</td><td>Data and write rate outgrew one machine; indexes no longer fit in memory</td><td>Archive old data, drop unused indexes, move cold data</td><td>Plan partitioning/sharding before the wall, from growth forecasts</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<p>A junior asks "How do I make this scale?" A senior asks "<strong>Scale what, to what number, by when, and at what cost?</strong>"</p>
+<ol>
+<li>Which load parameter is actually growing: reads, writes, data, fan-out, tenants?</li>
+<li>What's the target? "5× current peak with p99 under 300 ms" is a target. "Make it scalable" isn't.</li>
+<li>Where is the bottleneck today? Show me the graph.</li>
+<li>What breaks first at 10×? Walk each component.</li>
+<li>What does it cost to build and run, in money and on-call pain?</li>
+<li>Can we buy time cheaply: bigger instance, an index, a cache?</li>
+<li>What do we lose: consistency, simplicity, debuggability?</li>
+<li>Can we undo it? Prefer reversible decisions.</li>
+</ol>
+<p>The most common mistake is <strong>premature distribution</strong>: building for Google scale with a thousand users. The second is the opposite: ignoring the growth curve until the database falls over on your biggest sales day. The skill is judging where you are on the curve.</p>
+</div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Scalability</div><div>Handling more load by adding resources, without a redesign and without users suffering. Not the same as speed.</div></div>
+  <div class="fc"><div>Load parameter</div><div>The number that's actually growing: RPS, read/write ratio, data size, fan-out, payload size. Always name it with a concrete target.</div></div>
+  <div class="fc"><div>Why p99, not average?</div><div>Averages hide the slow tail, and tail latency multiplies across fan-out: 50 calls at 1% slow means ~39% of pages are slow.</div></div>
+  <div class="fc"><div>Scale up vs out</div><div>Up first when cheap (no code change, but a ceiling and a SPOF). Out when you must (needs stateless apps and shared state).</div></div>
+  <div class="fc"><div>Amdahl's Law</div><div>The serial fraction caps speedup: 10% serial means at most 10× faster, regardless of machine count.</div></div>
+  <div class="fc"><div>Universal Scalability Law</div><div>Coordination (coherency) cost grows with nodes, so past a point more machines make things slower.</div></div>
+  <div class="fc"><div>Elasticity needs…</div><div>Fast startup and no important state kept in one server's memory.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>What is the difference between performance and scalability? Give an example of a fast system that doesn't scale.</summary><div class="a">
+<p><strong>Performance</strong> is how quickly the system serves one unit of work at a given load. <strong>Scalability</strong> is how that performance holds up as load grows and you add resources.</p>
+<p>Example: a single-node app that keeps sessions and a counter in process memory, backed by SQLite on local disk. One request takes 2 ms, which is very fast. But you can't add a second node (sessions and data live on one box), and writes serialise on one file lock, so at 10× traffic latency explodes. Another: an in-memory Node.js service doing CPU-heavy work on the event loop is quick for one user and collapses under concurrency.</p>
+<p>The trade-off: you often accept slightly worse single-request performance (a network hop to Redis for sessions) to gain the ability to scale out.</p>
+</div></details>
+<details class="q"><summary>Why is p99 latency more useful than average latency? Explain tail latency amplification with numbers.</summary><div class="a">
+<p>The average blends everyone into one number and hides the users who suffer. If 99 requests take 10 ms and one takes 5 s, the mean is about 60 ms and looks healthy, while one user waited 5 seconds.</p>
+<p>Amplification: real user actions fan out. If a page makes 50 backend calls and each has a 1% chance of hitting its p99 tail, the chance the page is fast is 0.99<sup>50</sup> ≈ 61%, so ~39% of page loads see at least one slow call. The backend's p99 becomes the user's median-ish experience.</p>
+<p>So: alert on p95/p99 per endpoint, segment by tenant, and at high fan-out also watch p99.9 and max. Mitigations include timeouts, hedged requests, and reducing fan-out.</p>
+</div></details>
+<details class="q"><summary>Compare vertical and horizontal scaling. When would you choose vertical scaling for a production system?</summary><div class="a">
+<p>Vertical: a bigger machine. No code change, simple, but there's a ceiling, cost rises steeply at the top, resizing may need downtime, and it's one point of failure. Horizontal: more machines. Roughly linear cost and built-in redundancy, but the app must be stateless (or share state) and shared dependencies become the bottleneck.</p>
+<p>Choose vertical when: it's a database or other stateful component that's hard to split; you're early and need a quick, reversible win; or the workload has a big serial portion that wouldn't parallelise anyway. A 64-core, 512 GB machine carries a lot. Pair it with a replica for failover so the SPOF concern is handled. Go horizontal for stateless web/API tiers and workers, and plan horizontal data scaling before you reach the largest instance size.</p>
+</div></details>
+<details class="q"><summary>Your API latency rises during peak hours. Walk me through how you would find the bottleneck.</summary><div class="a">
+<ol>
+<li><strong>Scope it.</strong> Which endpoints, which percentile, which tenants? Is it all traffic or a subset?</li>
+<li><strong>Correlate with load.</strong> Plot RPS against p99 per endpoint. Does latency rise smoothly with load (saturation) or jump at a moment (a deploy, a cron job, a tenant's export)?</li>
+<li><strong>Check saturation per resource</strong> (USE: utilisation, saturation, errors): app CPU, event-loop lag or thread-pool queue, connection pool wait time, DB CPU and active connections, disk IO, cache hit rate, network.</li>
+<li><strong>Break down request time.</strong> Distributed traces or per-dependency latency metrics show where time goes: DB, cache, a downstream service, a third party.</li>
+<li><strong>Drill in.</strong> If the DB: <code>pg_stat_statements</code> for top queries, lock waits, missing indexes. If pools: Little's Law to check sizing.</li>
+<li><strong>Fix the narrowest point</strong>, then re-measure, since the bottleneck moves.</li>
+</ol>
+<p>Key point: never scale a tier until a graph shows it's the bottleneck; scaling the app tier in front of a saturated DB makes things worse.</p>
+</div></details>
+<details class="q"><summary>Explain Amdahl's Law and the Universal Scalability Law in simple terms. Why can adding machines make things slower?</summary><div class="a">
+<p><strong>Amdahl:</strong> speedup is limited by the part of the work that can't be parallelised. Max speedup = 1 / serial fraction. With 10% serial, even infinite machines give at most 10×.</p>
+<p><strong>USL</strong> (Neil Gunther) adds a second penalty: coherency. Nodes must communicate to agree (locks, cache invalidation, replication, consensus). That cost grows faster than linearly with node count, so throughput rises, flattens, then <em>falls</em>.</p>
+<p>Concrete example: adding database connections. Past a point, more connections mean more lock contention, context switching and cache thrashing in the DB, so total throughput drops. The same happens when an app tier scales out in front of one database. The answer is to remove the shared contention point (pool and cap connections, partition data), not to add more nodes.</p>
+</div></details>
+<details class="q"><summary>Estimate the peak requests per second for an app with 5 million DAU, each making 20 requests a day, mostly in the evening.</summary><div class="a">
+<p>Daily requests = 5M × 20 = 100M. Average = 100M ÷ ~86,400 s ≈ <strong>~1,160 RPS</strong> (quick math: 100M ÷ 10<sup>5</sup> = 1,000).</p>
+<p>"Mostly in the evening": assume 50% of traffic in a 4-hour window. 50M ÷ 14,400 s ≈ 3,500 RPS. Add a burst factor of about 2 for minute-level spikes → <strong>~7,000 RPS peak</strong>, roughly 6× average.</p>
+<p>State assumptions and conclude: at ~1,000 to 5,000 RPS per API instance, that's a handful of instances plus N+1 redundancy, run at 50 to 70% utilisation. The read/write split then tells you whether caching or the database is the main concern. I'd validate the peak factor from real per-minute logs.</p>
+</div></details>
+<details class="q"><summary>What does "elasticity" require from an application?</summary><div class="a">
+<ul>
+<li><strong>Statelessness:</strong> no session or important data in one instance's memory or disk, so instances can be added and killed freely. State goes to Redis, a database or signed tokens.</li>
+<li><strong>Fast startup:</strong> small images, lazy loading, quick warm-up, so new capacity arrives before the spike ends.</li>
+<li><strong>Graceful shutdown:</strong> drain in-flight requests and stop taking new ones on scale-in.</li>
+<li><strong>Good scaling signals:</strong> request rate, queue depth or latency, not just slow CPU averages; plus scheduled scaling for known peaks and headroom (target 50 to 60% CPU).</li>
+<li><strong>Dependencies that can absorb it:</strong> scaling app instances must not blow through DB connection limits, so use a pooler.</li>
+</ul>
+</div></details>
+<details class="q"><summary>Name three dimensions of scalability other than request load.</summary><div class="a">
+<ul>
+<li><strong>Data:</strong> can we store 100× more? (sharding, object storage, tiering)</li>
+<li><strong>Geography:</strong> are distant users fast? (CDN, multi-region)</li>
+<li><strong>Organization:</strong> can 10× engineers ship safely? (modular code, service boundaries, CI/CD)</li>
+<li><strong>Cost:</strong> does cost grow slower than revenue? (right-sizing, autoscaling, reservations)</li>
+<li><strong>Operations:</strong> can a small team run it? (automation, observability, managed services)</li>
+</ul>
+<p>A system that serves 10× traffic but needs 10× the people to operate isn't really scalable.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 2 · DNS, TCP, HTTP and TLS</div>
+<section id="network" data-toc="DNS, TCP, HTTP, TLS"><h2>DNS, TCP, HTTP and TLS</h2>
+
+<h3>The idea</h3>
+<p>Every request passes through four layers before your code runs:</p>
+<ul>
+<li><strong>DNS</strong> turns <code>api.example.com</code> into an IP address.</li>
+<li><strong>TCP</strong> opens a reliable connection so bytes arrive complete and in order.</li>
+<li><strong>TLS</strong> encrypts that connection so nobody in the middle can read or change it.</li>
+<li><strong>HTTP</strong> is the conversation itself: <code>GET /orders/42</code>, <code>200 OK</code>.</li>
+</ul>
+<p>Each layer adds time, each can fail, and each has knobs that matter at scale: DNS caching, connection reuse, keep-alive, HTTP/2 multiplexing, TLS resumption. Understand these four and you can explain most "the site is slow" and "the site is down" mysteries.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span>
+<p><strong>DNS</strong> is the phone book: you know the company name and need the address. <strong>TCP</strong> is a phone call where both sides confirm "Can you hear me?" before talking, and ask "say that again?" when a sentence is lost. <strong>TLS</strong> is switching to a secret language after both show ID cards (certificates). <strong>HTTP</strong> is the actual request: "Order 42, please." Redialling for every sentence is slow, so you keep the line open (keep-alive), and with HTTP/2 you hold several conversations on one line.</p>
+</div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant B as Browser
+  participant R as DNS resolver
+  participant S as Server
+  B->>R: Where is api.example.com?
+  R-->>B: 203.0.113.10 (cached for TTL)
+  B->>S: TCP SYN
+  S-->>B: SYN-ACK
+  B->>S: ACK (1 round trip)
+  B->>S: TLS ClientHello
+  S-->>B: ServerHello + certificate + key share
+  B->>S: Finished (TLS 1.3, 1 round trip)
+  B->>S: HTTP GET /orders/42
+  S-->>B: 200 OK + JSON (connection kept open)
+</pre>
+
+<div class="order" data-id="n-https-order" data-title="A first HTTPS request">
+  <p>Put the steps of a brand-new HTTPS request to a server you've never visited in order.</p>
+  <ol>
+    <li>Browser asks the recursive resolver for the IP</li>
+    <li>Resolver walks root, then .com TLD, then the authoritative server</li>
+    <li>TCP three-way handshake: SYN, SYN-ACK, ACK</li>
+    <li>TLS handshake: ClientHello, ServerHello + certificate, Finished</li>
+    <li>HTTP request sent and response returned</li>
+    <li>Connection kept alive for the next request</li>
+  </ol>
+  <div class="why"><p>You need an address (DNS) before you can connect, a connection (TCP) before you can agree on encryption, and encryption (TLS) before you send HTTP. Each of TCP, TLS 1.3 and the request costs about one round trip, which is why reusing the open connection is so valuable.</p></div>
+</div>
+
+<h3>DNS: names to addresses</h3>
+<p>Your browser asks a <strong>recursive resolver</strong> (your ISP's, your company's, or a public one like 1.1.1.1 or 8.8.8.8). If it doesn't already know the answer, it walks the tree:</p>
+<ol>
+<li>Root server: "Who handles <code>.com</code>?"</li>
+<li><code>.com</code> TLD server: "Who handles <code>example.com</code>?"</li>
+<li>Authoritative server for <code>example.com</code>: "What is <code>api.example.com</code>?"</li>
+</ol>
+<p>The answer carries a <strong>TTL</strong> (time to live): how many seconds it may be cached. Browser, OS and resolver all cache. That's why DNS is usually fast, and why DNS changes take time to spread.</p>
+<div class="tbl"><table><thead><tr><th>Record</th><th>Meaning</th><th>Example use</th></tr></thead><tbody>
+<tr><td>A</td><td>Name → IPv4</td><td>api.example.com → 203.0.113.10</td></tr>
+<tr><td>AAAA</td><td>Name → IPv6</td><td>IPv6 clients</td></tr>
+<tr><td>CNAME</td><td>Name → another name (alias)</td><td>www → example.cdn-provider.net</td></tr>
+<tr><td>ALIAS / ANAME</td><td>CNAME-like at the zone apex (provider-specific)</td><td>example.com → load balancer</td></tr>
+<tr><td>MX</td><td>Mail servers</td><td>Email routing</td></tr>
+<tr><td>TXT</td><td>Free text</td><td>Domain verification, SPF, DKIM</td></tr>
+<tr><td>NS</td><td>Authoritative servers</td><td>Delegation</td></tr>
+<tr><td>SRV</td><td>Service host and port</td><td>Some internal service discovery</td></tr>
+</tbody></table></div>
+<p><strong>DNS at scale:</strong></p>
+<ul>
+<li><strong>TTL trade-off.</strong> Low TTLs (30 to 60 s) allow fast failover but cause more queries. High TTLs (hours) cut load but slow changes. Lower the TTL a day before a planned migration.</li>
+<li><strong>DNS load balancing.</strong> Return several IPs, or different IPs per user (GeoDNS, latency-based). Route 53, Cloud DNS, Azure DNS, Cloudflare and NS1 support weighted, latency, geolocation and health-checked failover policies.</li>
+<li><strong>DNS is a dependency.</strong> If your provider fails, users can't find healthy servers. The Dyn DDoS in October 2016 made many large sites unreachable for hours.</li>
+<li><strong>Clients cache badly.</strong> Old JVM settings and some mobile libraries cache far longer than the TTL, so some traffic keeps hitting the old address.</li>
+</ul>
+
+<div class="quiz" data-id="n-ttl">
+  <p class="qq">You'll move the API to a new load balancer next Tuesday. The A record has a 24-hour TTL. What should you do, and when?</p>
+  <ol>
+    <li>Change the record on Tuesday; set TTL to 60 s at the same time</li>
+    <li data-correct>Drop the TTL to ~60 s at least 24 hours before, switch on Tuesday, and keep the old LB serving until its traffic reaches zero</li>
+    <li>Nothing special; resolvers refresh within a few minutes anyway</li>
+  </ol>
+  <div class="why"><p>Resolvers that cached the old record keep it for up to the <em>old</em> TTL, so lowering the TTL at switch time is too late. Lower it at least one old-TTL period ahead. Even then some clients ignore TTLs, so leave the old endpoint up and watch its traffic before turning it off.</p></div>
+</div>
+
+<h3>TCP: a reliable byte stream</h3>
+<p>IP only promises "best effort": packets can be lost, duplicated or reordered. TCP builds a reliable, ordered stream on top:</p>
+<ul>
+<li><strong>Three-way handshake</strong> (SYN, SYN-ACK, ACK): one round trip (RTT) before data flows.</li>
+<li><strong>Sequence numbers and ACKs</strong> let the receiver reorder bytes and request lost ones.</li>
+<li><strong>Flow control</strong> (receive window) stops a fast sender drowning a slow receiver.</li>
+<li><strong>Congestion control</strong> stops senders overwhelming the network. New connections begin in <strong>slow start</strong> and ramp up, so a fresh connection is slow for its first few round trips. Another reason to reuse connections.</li>
+</ul>
+<div class="callout key"><span class="lbl">Physics wins</span><p>Light in fibre travels ~200,000 km/s. Mumbai ↔ Virginia (~13,000 km each way) can't be faster than ~130 ms round trip, and is often 180 to 250 ms in practice. No server tuning beats that. The only fixes are <strong>fewer round trips</strong> or <strong>servers closer to users</strong>.</p></div>
+<p><strong>Connection states that bite in production:</strong></p>
+<div class="tbl"><table><thead><tr><th>Problem</th><th>What happens</th><th>Fix</th></tr></thead><tbody>
+<tr><td>TIME_WAIT</td><td>The side that closes first holds the socket (commonly 60 s on Linux) to catch late packets. Thousands of short connections per second pile up.</td><td>Reuse connections (keep-alive, pools)</td></tr>
+<tr><td>Ephemeral port exhaustion</td><td>Each outgoing connection to the same IP:port needs a unique local port. Linux defaults give roughly 28,000 (<code>net.ipv4.ip_local_port_range</code>).</td><td>Pooling; widen the range as a safety margin</td></tr>
+<tr><td>SYN backlog / accept queue full</td><td>App accepts too slowly; the kernel queue fills and new connections are dropped or reset.</td><td>Accept faster, tune backlog, add capacity</td></tr>
+</tbody></table></div>
+<p><strong>UDP</strong> is the alternative: no handshake, ordering or retransmission. Used where speed beats reliability (DNS queries, video calls, games) and as the base for QUIC.</p>
+
+<div class="widget" data-widget="latency" data-title="Feel the round trips"><p>Switch on "if 1 ns were 1 s" and compare a same-datacenter round trip with a cross-world one. Then count how many of those a cold HTTPS request needs.</p></div>
+
+<h3>TLS: encryption and identity</h3>
+<p>TLS gives three things: <strong>confidentiality</strong> (nobody can read it), <strong>integrity</strong> (nobody can change it undetected) and <strong>authentication</strong> (the server proves its identity with a certificate signed by a trusted Certificate Authority).</p>
+<ul>
+<li><strong>TLS 1.3</strong> (RFC 8446, 2018): one round trip for a full handshake, plus 0-RTT resumption for repeat visitors. 0-RTT data can be replayed, so only use it for safe, idempotent requests.</li>
+<li><strong>TLS 1.2</strong>: two round trips. Use 1.2 as the minimum, prefer 1.3.</li>
+<li>The <strong>certificate</strong> holds the server name(s), public key and validity period. Expiry is a classic outage. Lifetimes are short (90 days for Let's Encrypt, and the CA/Browser Forum has approved further shortening), so automate: ACME clients like certbot, cert-manager in Kubernetes, or managed cloud certificates.</li>
+</ul>
+<p><strong>Where TLS ends</strong> is a design decision:</p>
+<div class="tbl"><table><thead><tr><th>Mode</th><th>How it works</th><th>Trade-off</th></tr></thead><tbody>
+<tr><td>Termination at the LB</td><td>LB decrypts, plain HTTP to apps on a private network</td><td>Simple; LB can route on HTTP. Traffic inside is unencrypted.</td></tr>
+<tr><td>Re-encryption</td><td>LB decrypts, inspects, opens new TLS to the backend</td><td>Needed for compliance or zero trust; more CPU and certs to manage</td></tr>
+<tr><td>Passthrough</td><td>LB forwards encrypted bytes at layer 4; backend does TLS</td><td>End-to-end encryption, but the LB can't route by URL</td></tr>
+<tr><td>mTLS</td><td>Both sides present certificates</td><td>Service-to-service identity in zero trust (chapter 48)</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="n-tls">
+  <p class="qq">You need the load balancer to route <code>/api/*</code> and <code>/static/*</code> to different backends, and compliance requires traffic to be encrypted all the way to the app servers. Which mode fits?</p>
+  <ol>
+    <li>TLS passthrough</li>
+    <li>TLS termination at the LB with plain HTTP to backends</li>
+    <li data-correct>TLS re-encryption</li>
+  </ol>
+  <div class="why"><p>Routing by path means the LB must see HTTP, so it has to decrypt; passthrough can't do that. Plain HTTP behind the LB breaks the encryption-everywhere requirement. Re-encryption decrypts to inspect, then opens a fresh TLS connection to the backend, satisfying both.</p></div>
+</div>
+
+<h3>HTTP: the conversation</h3>
+<p>A request has a method, path, headers and optional body. A response has a status code, headers and body.</p>
+<div class="tbl"><table><thead><tr><th>Method</th><th>Meaning</th><th>Safe?</th><th>Idempotent?</th></tr></thead><tbody>
+<tr><td>GET</td><td>Read</td><td>Yes</td><td>Yes</td></tr>
+<tr><td>HEAD</td><td>Headers only</td><td>Yes</td><td>Yes</td></tr>
+<tr><td>POST</td><td>Create / do an action</td><td>No</td><td>No (unless you add an idempotency key)</td></tr>
+<tr><td>PUT</td><td>Replace a resource</td><td>No</td><td>Yes</td></tr>
+<tr><td>PATCH</td><td>Partial update</td><td>No</td><td>Not necessarily</td></tr>
+<tr><td>DELETE</td><td>Remove</td><td>No</td><td>Yes</td></tr>
+</tbody></table></div>
+<p><strong>Idempotent</strong> means doing it twice has the same effect as once. That's what makes retries safe (chapters 27 and 29).</p>
+<p><strong>Status codes to know cold:</strong></p>
+<ul>
+<li><strong>2xx:</strong> 200 OK, 201 Created, 202 Accepted (queued for later), 204 No Content.</li>
+<li><strong>3xx:</strong> 301 permanent, 302/307 temporary, 304 Not Modified (use your cached copy).</li>
+<li><strong>4xx:</strong> 400 bad request, 401 not authenticated, 403 not allowed, 404 not found, 409 conflict, 422 validation failed, 429 too many requests.</li>
+<li><strong>5xx:</strong> 500 bug, <strong>502</strong> bad gateway (proxy got a bad answer from upstream), <strong>503</strong> unavailable (overloaded or no healthy backends), <strong>504</strong> gateway timeout (upstream too slow).</li>
+</ul>
+
+<div class="sort" data-id="n-5xx" data-title="502, 503 or 504?" data-bins="502|503|504">
+  <p>On call, the code tells you where to look first. Assign each situation to the status code the load balancer most likely returns.</p>
+  <ul>
+    <li data-bin="502">Backend closed an idle keep-alive connection just as the LB sent a request on it<span class="note">The proxy got a broken/invalid answer from upstream: bad gateway.</span></li>
+    <li data-bin="503">Every target in the pool is failing health checks<span class="note">No healthy backend to send to: service unavailable.</span></li>
+    <li data-bin="504">A slow database query makes the app take 70 s; LB timeout is 60 s<span class="note">Upstream accepted the request but answered too slowly: gateway timeout.</span></li>
+    <li data-bin="502">App process crashes mid-response and the connection resets<span class="note">The upstream response was malformed or cut off.</span></li>
+    <li data-bin="503">Service deliberately sheds load because it's overloaded<span class="note">503 signals "no capacity right now, try later".</span></li>
+    <li data-bin="504">A downstream third-party API hangs and the gateway gives up waiting<span class="note">Timeouts waiting on upstream are 504s.</span></li>
+  </ul>
+</div>
+
+<p><strong>HTTP versions:</strong></p>
+<div class="tbl"><table><thead><tr><th>Version</th><th>Transport</th><th>Key feature</th><th>Main limitation</th></tr></thead><tbody>
+<tr><td>HTTP/1.1</td><td>TCP</td><td>Keep-alive: reuse the connection</td><td>One request at a time per connection (head-of-line blocking); browsers open ~6 connections per host</td></tr>
+<tr><td>HTTP/2</td><td>TCP + TLS in practice</td><td>Many multiplexed streams on one connection; HPACK header compression</td><td>One lost TCP packet stalls all streams (TCP-level head-of-line blocking)</td></tr>
+<tr><td>HTTP/3</td><td>QUIC over UDP</td><td>Independent streams; faster handshakes; connection migration (Wi-Fi → mobile)</td><td>UDP blocked on some networks; more CPU; newer tooling</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="n-http3">
+  <p class="qq">Users on lossy mobile networks see HTTP/2 pages stall even though requests are multiplexed. What does HTTP/3 change that helps?</p>
+  <ol>
+    <li>It compresses headers, so fewer packets are lost</li>
+    <li data-correct>It runs streams over QUIC/UDP, so a lost packet only stalls its own stream</li>
+    <li>It opens six TCP connections per host, so one loss affects only one sixth</li>
+  </ol>
+  <div class="why"><p>HTTP/2 multiplexes over one TCP connection, and TCP delivers bytes strictly in order, so one lost packet blocks every stream behind it. QUIC handles loss per stream. Header compression already exists in HTTP/2 (HPACK), and six connections per host is the HTTP/1.1 workaround.</p></div>
+</div>
+
+<p><strong>Caching headers</strong> are a scaling tool you get almost free:</p>
+<ul>
+<li><code>Cache-Control: public, max-age=300</code>: browser and CDN may cache it for 5 minutes.</li>
+<li><code>Cache-Control: private, no-store</code>: never cache (personal data).</li>
+<li><code>ETag: "abc123"</code> + <code>If-None-Match</code>: the client asks "changed?" and gets a tiny 304 if not.</li>
+<li><code>Vary: Accept-Encoding</code>: keep separate copies for gzip and brotli.</li>
+</ul>
+<p>Compression (gzip, brotli) often shrinks JSON and HTML by 70 to 90%. It costs CPU, so many teams compress at the LB or CDN.</p>
+
+<h3>The cost of a request</h3>
+<div class="tbl"><table><thead><tr><th>Step</th><th>Cold cost</th></tr></thead><tbody>
+<tr><td>DNS lookup</td><td>0 to 100+ ms (0 if cached)</td></tr>
+<tr><td>TCP handshake</td><td>1 RTT</td></tr>
+<tr><td>TLS 1.3 handshake</td><td>1 RTT (TLS 1.2: 2 RTT)</td></tr>
+<tr><td>Request + response</td><td>1 RTT + server time + transfer</td></tr>
+</tbody></table></div>
+<p>At 150 ms RTT that's ~450 ms before your server does anything. A warm, reused connection costs just 1 RTT. Connection reuse, CDNs and edge TLS termination are among the cheapest performance wins there are.</p>
+
+<h3>Worked example: why is the app slow in Australia?</h3>
+<p>The API runs only in a European region. Sydney ↔ Frankfurt RTT is ~280 ms. The mobile app creates a new HTTP client per call (so a new connection each time), and a screen makes 6 sequential calls. (Numbers are illustrative.)</p>
+<details class="try"><summary>Try it yourself first: estimate the screen load time and rank the fixes by cost</summary>
+<p><strong>Per cold call:</strong> TCP 280 + TLS 1.2 560 + request 280 + server 40 ≈ <strong>1,160 ms</strong>. Six sequential calls ≈ <strong>7 s</strong>.</p>
+<ol>
+<li><strong>Reuse one HTTP client</strong> (pool). Each call becomes 280 + 40 = 320 ms; six ≈ 1.9 s.</li>
+<li><strong>Enable TLS 1.3</strong> at the LB. Saves a round trip on the first call.</li>
+<li><strong>Batch the six calls</strong> into one endpoint or a BFF (chapter 39): ≈ 320 ms plus more server work.</li>
+<li><strong>Terminate TLS at a nearby CDN edge</strong> (Cloudflare, CloudFront, Fastly, Akamai, Google Cloud CDN). Handshakes happen 10 ms away; the edge keeps warm connections to Frankfurt.</li>
+<li><strong>Deploy an Australian region.</strong> Most expensive, and brings data replication problems (chapter 68).</li>
+</ol>
+</details>
+<p>The client bug, and its fix, in Node.js:</p>
+<pre><code>// BAD: a new agent (and new TCP+TLS connection) for every call
+import https from "node:https";
+function getOrder(id) {
+  const agent = new https.Agent({ keepAlive: false });
+  return fetchJson(`https://api.example.com/orders/${id}`, { agent });
+}
+
+// GOOD: one shared agent with keep-alive and a bounded pool
+const sharedAgent = new https.Agent({ keepAlive: true, maxSockets: 50, keepAliveMsecs: 10_000 });
+function getOrderFast(id) {
+  return fetchJson(`https://api.example.com/orders/${id}`, { agent: sharedAgent });
+}</code></pre>
+<p>Python's version of the mistake is calling <code>requests.get()</code> in a hot loop. Use a <code>Session</code>:</p>
+<pre><code>import requests
+
+session = requests.Session()  # reuses TCP/TLS connections
+adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=50)
+session.mount("https://", adapter)
+
+def get_order(order_id: int) -&gt; dict:
+    r = session.get(f"https://api.example.com/orders/{order_id}", timeout=(2, 5))
+    r.raise_for_status()
+    return r.json()</code></pre>
+<p>Go's default <code>http.Client</code> pools connections, but only if you drain and close the body:</p>
+<pre><code>resp, err := client.Get(url)
+if err != nil { return err }
+defer resp.Body.Close()
+_, _ = io.Copy(io.Discard, resp.Body) // drain so the connection can be reused</code></pre>
+
+<h3>Commands you should know</h3>
+<pre><code>dig api.example.com +short      # what IP does DNS return?
+dig api.example.com +trace      # walk the DNS tree
+curl -w "dns=%{time_namelookup} connect=%{time_connect} tls=%{time_appconnect} ttfb=%{time_starttransfer} total=%{time_total}\n" \
+     -o /dev/null -s https://api.example.com/health
+openssl s_client -connect api.example.com:443 -servername api.example.com &lt;/dev/null 2&gt;/dev/null \
+     | openssl x509 -noout -dates -subject
+ss -s                           # socket summary: how many in TIME_WAIT?
+ss -tan state time-wait | wc -l</code></pre>
+<div class="callout tip"><span class="lbl">Tip</span><p>That <code>curl -w</code> line splits a slow request into DNS, connect, TLS and server time. It's one of the most useful debugging commands in this whole course.</p></div>
+
+<h3>Tools compared</h3>
+<h4>DNS providers</h4>
+<div class="tbl"><table><thead><tr><th>Provider</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>AWS Route 53</td><td>Health-checked failover; latency/geo/weighted routing; alias records to AWS LBs</td><td>Best features tied to AWS</td><td>You run mainly on AWS</td></tr>
+<tr><td>Google Cloud DNS</td><td>Simple; GCP integration; routing policies</td><td>Fewer traffic-steering features than specialists</td><td>You run on GCP</td></tr>
+<tr><td>Azure DNS / Traffic Manager</td><td>Azure integration; DNS-based routing via Traffic Manager</td><td>Split across two products</td><td>You run on Azure</td></tr>
+<tr><td>Cloudflare DNS</td><td>Very fast global anycast; free tier; pairs with CDN/WAF</td><td>Advanced load balancing is paid</td><td>Public sites wanting DNS + CDN + DDoS together</td></tr>
+<tr><td>NS1 / other managed DNS</td><td>Advanced traffic steering; common as a second provider</td><td>Extra vendor</td><td>Multi-provider DNS for resilience</td></tr>
+</tbody></table></div>
+<h4>Load balancer / edge TLS termination</h4>
+<div class="tbl"><table><thead><tr><th>Option</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Cloud LBs (AWS ALB/NLB, GCP Cloud LB, Azure App Gateway / Front Door)</td><td>Managed certs, autoscaling, no servers</td><td>Less tunable; vendor-specific</td><td>Default on a cloud</td></tr>
+<tr><td>Nginx</td><td>Mature, fast, huge ecosystem</td><td>Dynamic config needs reloads (or paid Plus)</td><td>Self-managed reverse proxy</td></tr>
+<tr><td>HAProxy</td><td>Very high performance, rich algorithms, great stats</td><td>Its own config language</td><td>High-throughput L4/L7 balancing</td></tr>
+<tr><td>Envoy</td><td>Dynamic config via APIs, HTTP/2, gRPC, observability; base of many meshes</td><td>More complex to run directly</td><td>Service mesh, gRPC-heavy systems</td></tr>
+<tr><td>CDN edge (Cloudflare, CloudFront, Fastly, Akamai)</td><td>TLS near users; caching; DDoS protection</td><td>Cost at high bandwidth; another layer to debug</td><td>Global users, static content, DDoS</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="n-random-502" data-title="Random 502s after enabling keep-alive">
+  <div class="step" data-step="start">
+    <p>Yesterday you enabled keep-alive between the AWS ALB and your Node.js service to cut latency. Today about 0.1% of requests return 502, scattered randomly across instances and endpoints. App logs show no errors for those requests. What's your first move?</p>
+    <button data-go="scale">Add more instances; it's probably overload</button>
+    <button data-go="timeouts">Compare idle timeouts: ALB vs the Node.js server</button>
+    <button data-go="disable">Turn keep-alive back off and close the ticket</button>
+  </div>
+  <div class="step" data-step="scale" data-end="bad"><p>CPU was at 30%; this isn't overload. A 502 with nothing in app logs means the LB got a broken answer from upstream, not that the app was busy. More instances just spread the same race across more hosts.</p></div>
+  <div class="step" data-step="disable" data-end="meh"><p>The 502s stop, but you're back to paying a TCP handshake per request and churning sockets into TIME_WAIT. You've hidden the bug rather than fixed it.</p></div>
+  <div class="step" data-step="timeouts">
+    <p>ALB idle timeout: 60 s. Node.js <code>server.keepAliveTimeout</code>: the default 5 s. What's happening, and what do you change?</p>
+    <button data-go="lbdown">Lower the ALB idle timeout to 4 s</button>
+    <button data-go="nodeup">Set Node keepAliveTimeout to 65 s and headersTimeout to 66 s</button>
+    <button data-go="retry">Make clients retry all 502s</button>
+  </div>
+  <div class="step" data-step="lbdown" data-end="meh"><p>It removes the race (the LB now closes first), but a 4 s idle timeout throws away most of the keep-alive benefit and can break slow-but-legitimate clients. It works; it isn't the clean fix.</p></div>
+  <div class="step" data-step="retry" data-end="bad"><p>Blind retries on 502 can duplicate non-idempotent POSTs, like charging a card twice. And the race is still there. Retries are a mitigation for idempotent calls, not the root fix.</p></div>
+  <div class="step" data-step="nodeup" data-end="good"><p>The backend closed idle connections after 5 s while the ALB thought they were good for 60 s, so occasionally the ALB sent a request on a socket the backend had just closed. With the backend's idle timeout above the LB's, the LB always closes first. Document the rule: idle timeouts go client &lt; LB &lt; backend, and test long idle periods in staging.</p>
+<pre><code>server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000; // must be larger than keepAliveTimeout</code></pre></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>"Your connection is not private"; clients fail with <code>certificate has expired</code>; ~100% HTTPS errors</td><td>Cert renewed by hand yearly; the person who did it left</td><td>Issue a new cert (cloud cert manager or ACME), deploy to LB, verify with <code>openssl s_client</code></td><td>Automate renewal; alert at 21 days to expiry; inventory every cert, including internal</td></tr>
+<tr><td>DNS move "didn't work": 5% still hits the old LB for hours</td><td>24-hour TTL; some resolvers ignore TTLs</td><td>Keep the old endpoint alive and forwarding</td><td>Lower TTL to ~60 s one old-TTL period ahead; watch old-endpoint traffic before shutdown</td></tr>
+<tr><td><code>EADDRNOTAVAIL</code> / "cannot assign requested address"; tens of thousands of TIME_WAIT sockets</td><td>New TCP connection per request; ephemeral ports exhausted</td><td>Restart the noisiest instances; scale out to spread connections</td><td>Connection pooling with keep-alive; widen <code>ip_local_port_range</code>; a sidecar/proxy with persistent upstream connections</td></tr>
+<tr><td>~0.1% random 502s through the LB</td><td>Backend keep-alive (Node default 5 s) shorter than LB idle (60 s)</td><td>Backend 65 s, LB 60 s</td><td>Document client &lt; LB &lt; backend for idle; test long idles in staging</td></tr>
+<tr><td>431 Request Header Fields Too Large / 400 from Nginx</td><td>Cookies grew: tracking cookies, or a big JWT in a cookie</td><td>Raise <code>large_client_header_buffers</code> temporarily</td><td>Keep tokens small; store session data server-side; audit cookies</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="n-ports">
+  <p class="qq">A service making 3,000 calls/s to one internal API starts failing with "cannot assign requested address". <code>ss -tan state time-wait | wc -l</code> shows 31,000. What's the real fix?</p>
+  <ol>
+    <li>Increase the internal API's thread pool</li>
+    <li>Lower the kernel's TIME_WAIT duration to 1 second</li>
+    <li data-correct>Use a pooled HTTP client with keep-alive so connections are reused</li>
+  </ol>
+  <div class="why"><p>Each new outgoing connection to the same IP:port needs a unique local port, and closed ones sit in TIME_WAIT for ~60 s. 3,000/s × 60 s far exceeds ~28,000 ephemeral ports. Reusing connections removes the churn. Shortening TIME_WAIT is risky (late packets can corrupt new connections) and the callee's thread pool isn't involved at all.</p></div>
+</div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li><strong>Count round trips, not CPU milliseconds.</strong> For user-facing latency the network usually dominates. Ask "how many sequential round trips does this screen need?"</li>
+<li><strong>Know where TLS terminates and why.</strong> It affects security, routing, observability and compliance.</li>
+<li><strong>Order your timeouts.</strong> Request timeouts: client &gt; LB &gt; backend. Idle keep-alive: backend &gt; LB. Mismatches cause mystery 502s and 504s.</li>
+<li><strong>DNS and certificates are production dependencies</strong>, with owners, monitoring and runbooks.</li>
+<li><strong>Choose the HTTP version per hop.</strong> HTTP/2 or 3 to clients; HTTP/1.1 or 2 inside depending on proxy support; gRPC needs HTTP/2 end to end.</li>
+</ul>
+<p>Design-review questions: Where is TLS terminated? What are the timeouts at each hop? Are clients reusing connections? What if DNS is slow or down? Which TTLs, and why? How do certificates renew?</p>
+</div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Cost of a cold HTTPS request</div><div>DNS + TCP (1 RTT) + TLS 1.3 (1 RTT) + request (1 RTT). A reused connection pays just 1 RTT.</div></div>
+  <div class="fc"><div>DNS TTL before a move</div><div>Lower it (e.g., to 60 s) at least one old-TTL period ahead, and keep the old endpoint alive until its traffic hits zero.</div></div>
+  <div class="fc"><div>502 vs 503 vs 504</div><div>502: bad answer from upstream. 503: no capacity or no healthy backend. 504: upstream too slow.</div></div>
+  <div class="fc"><div>TIME_WAIT and port exhaustion</div><div>Opening a connection per request burns ~28,000 ephemeral ports; closed sockets wait ~60 s. Fix with pooling and keep-alive.</div></div>
+  <div class="fc"><div>Idle timeout order</div><div>Client &lt; LB &lt; backend, so the LB never reuses a socket the backend just closed.</div></div>
+  <div class="fc"><div>TLS gives…</div><div>Confidentiality, integrity and authentication. TLS 1.3 = 1 RTT. Automate renewal and alert on expiry.</div></div>
+  <div class="fc"><div>HTTP/2 vs HTTP/3</div><div>HTTP/2 multiplexes over TCP but a lost packet stalls all streams; HTTP/3 uses QUIC over UDP so streams are independent.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Walk through everything that happens when you type a URL into a browser and press Enter.</summary><div class="a">
+<ol>
+<li><strong>Parse the URL</strong>; check HSTS (force HTTPS) and the browser cache. A fresh cached response may skip the network entirely.</li>
+<li><strong>DNS:</strong> browser cache, OS cache, then the recursive resolver, which may walk root → TLD → authoritative. Answer cached for its TTL. The answer may be a CDN edge via CNAME or GeoDNS.</li>
+<li><strong>TCP:</strong> SYN, SYN-ACK, ACK (1 RTT). Slow start limits early throughput.</li>
+<li><strong>TLS:</strong> ClientHello with SNI and ALPN (to negotiate HTTP/2), ServerHello + certificate, browser validates the chain and hostname, keys agreed (1 RTT in TLS 1.3). With HTTP/3 the transport and TLS handshakes are combined over QUIC.</li>
+<li><strong>HTTP request</strong> with headers, cookies, conditional headers like <code>If-None-Match</code>.</li>
+<li><strong>Server side:</strong> CDN edge may answer from cache; otherwise the LB terminates TLS, picks a backend, the app runs (cache, DB, downstream calls) and responds.</li>
+<li><strong>Response:</strong> status, caching headers, compressed body. Browser parses HTML and fetches CSS, JS and images, reusing the connection (multiplexed on HTTP/2), then renders.</li>
+</ol>
+<p>A strong answer adds where the time goes: at 150 ms RTT, ~450 ms of handshakes before server time on a cold connection, which is why CDNs and connection reuse matter.</p>
+</div></details>
+<details class="q"><summary>What is a DNS TTL? How would you choose it, and what do you do before a migration?</summary><div class="a">
+<p>The TTL is how many seconds resolvers and clients may cache a record. It's a trade-off: low TTLs (30 to 60 s) let you fail over or shift traffic quickly but mean more queries and more dependence on DNS being up; high TTLs (hours) reduce load and survive brief DNS outages but make changes slow.</p>
+<p>Pick low TTLs for records you may need to fail over (LB endpoints with health-checked routing) and higher ones for stable records (MX, verification TXT).</p>
+<p>Before a migration: lower the TTL at least one <em>old</em> TTL period ahead (a day ahead for a 24 h TTL), make the change, keep the old endpoint running and forwarding, monitor its traffic until it's zero (some clients ignore TTLs, like old JVMs), then decommission and raise the TTL again.</p>
+</div></details>
+<details class="q"><summary>Why is a new TCP connection slower than a reused one? Mention handshake and slow start.</summary><div class="a">
+<p>Three costs: (1) the <strong>three-way handshake</strong> is a full round trip before any data; (2) on HTTPS, the <strong>TLS handshake</strong> adds 1 RTT (TLS 1.3) or 2 (TLS 1.2), plus CPU for key exchange; (3) <strong>slow start</strong>: congestion control begins with a small window and grows it each round trip, so a new connection can't use full bandwidth for its first few RTTs.</p>
+<p>A reused connection has already paid all three and has a grown window, so a request costs about one RTT. Across 280 ms of RTT, that's ~1.1 s cold vs ~320 ms warm per call. Hence keep-alive, connection pools, HTTP/2 multiplexing and TLS session resumption. Side benefit: no socket churn into TIME_WAIT.</p>
+</div></details>
+<details class="q"><summary>Explain the difference between 502, 503 and 504. Where would you look first for each?</summary><div class="a">
+<ul>
+<li><strong>502 Bad Gateway:</strong> the proxy got an invalid or broken response from upstream: crashed process, connection reset, protocol mismatch, keep-alive race. Look at backend crash/restart logs, OOM kills, and keep-alive timeout ordering.</li>
+<li><strong>503 Service Unavailable:</strong> no capacity or no healthy backend: all targets failing health checks, deliberate load shedding, maintenance, or a dependency down. Look at the target group's health checks, recent deploys and readiness probes, and autoscaling.</li>
+<li><strong>504 Gateway Timeout:</strong> the upstream accepted the request but didn't answer within the proxy's timeout. Look at backend latency: slow queries, saturated pools, slow downstreams; and check that timeouts are ordered (client &gt; LB &gt; backend).</li>
+</ul>
+<p>Also check who generated it: LB logs versus app logs tell you whether the error came from the proxy or was passed through from the app.</p>
+</div></details>
+<details class="q"><summary>What does TLS give you? What is the difference between TLS termination, re-encryption and passthrough?</summary><div class="a">
+<p>TLS provides <strong>confidentiality</strong> (encryption), <strong>integrity</strong> (tamper detection) and <strong>authentication</strong> (the server proves identity with a CA-signed certificate; with mTLS the client does too).</p>
+<ul>
+<li><strong>Termination:</strong> the LB decrypts and sends plain HTTP to backends on a private network. Simple, offloads CPU, lets the LB route on paths and headers. Internal hop is unencrypted.</li>
+<li><strong>Re-encryption:</strong> LB decrypts, inspects and routes, then opens new TLS to the backend. Meets compliance or zero-trust rules while keeping L7 routing. Costs more CPU and backend certs.</li>
+<li><strong>Passthrough:</strong> LB forwards encrypted bytes at layer 4. True end-to-end encryption and the backend holds the keys, but the LB can't see URLs or headers, so no L7 routing, header injection or WAF at that layer.</li>
+</ul>
+</div></details>
+<details class="q"><summary>Compare HTTP/1.1, HTTP/2 and HTTP/3. What problem does each new version solve?</summary><div class="a">
+<p><strong>HTTP/1.1</strong> added keep-alive to reuse connections, but one connection handles one request at a time (head-of-line blocking), so browsers open ~6 connections per host.</p>
+<p><strong>HTTP/2</strong> solves that with multiplexing: many concurrent streams on one connection, plus HPACK header compression. But it runs on TCP, which delivers bytes strictly in order, so one lost packet stalls every stream (TCP head-of-line blocking).</p>
+<p><strong>HTTP/3</strong> runs on QUIC over UDP: streams are independent so loss only stalls the affected stream; transport and TLS handshakes are combined for faster setup; connections can migrate across networks (Wi-Fi to mobile). Costs: UDP blocked on some networks (so fall back), more CPU, younger tooling.</p>
+</div></details>
+<details class="q"><summary>A service fails with "cannot assign requested address" under load. What is going on and how do you fix it?</summary><div class="a">
+<p>That's <code>EADDRNOTAVAIL</code>: ephemeral port exhaustion. Each outgoing connection to the same destination IP:port needs a unique local port (Linux default range is roughly 28,000). The service opens a new connection per request and closes it; the closing side holds each socket in TIME_WAIT ~60 s. At a few hundred new connections per second you run out. Confirm with <code>ss -s</code> and <code>ss -tan state time-wait | wc -l</code>.</p>
+<p>Now: restart the worst instances and scale out to spread connections. For good: a shared, pooled HTTP client with keep-alive (and in Go, drain and close bodies so connections return to the pool); widen <code>net.ipv4.ip_local_port_range</code> as a margin; or put a sidecar/proxy with persistent upstream connections in front.</p>
+</div></details>
+<details class="q"><summary>Why must the backend keep-alive timeout be longer than the load balancer's idle timeout?</summary><div class="a">
+<p>The LB keeps a pool of idle connections to each backend and reuses them. If the backend closes idle connections sooner (Node.js defaults to 5 s) than the LB expects (60 s on an ALB), there's a race: the backend closes a socket at the same moment the LB sends a new request on it. The LB gets a reset and returns a 502, giving a small, random error rate with nothing in app logs.</p>
+<p>Set the backend idle timeout above the LB's (backend 65 s, LB 60 s) so the LB always closes first. In Node also set <code>headersTimeout</code> above <code>keepAliveTimeout</code>. The general rule for idle timeouts: client &lt; LB &lt; backend.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 3 · Numbers Every Engineer Should Know, and Estimation</div>
+<section id="estimation" data-toc="Numbers and estimation"><h2>Numbers every engineer should know, and estimation</h2>
+
+<h3>The idea</h3>
+<p>Good engineers can do a rough calculation on a napkin and know, within a factor of ten, whether a design will work. This is <strong>back-of-the-envelope estimation</strong>.</p>
+<p>It needs two things: a small set of <strong>reference numbers</strong> (memory read time, disk speed, what one server can do) and a <strong>simple method</strong> (per month → per second, multiply by sizes, add a safety factor).</p>
+<p>You don't need precision. You need the right <strong>order of magnitude</strong>: 10, 1,000 or 1,000,000? That decides whether you need one database or a hundred.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Catering a wedding: about 300 guests, about 250 g of food each, a big pot holds 10 kg, one cook runs 3 pots. 300 × 0.25 kg = 75 kg → about 8 pots → 3 cooks, plus 20% extra in case more people come. You never needed the exact chicken count to know it's 3 cooks, not 30.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TD
+  B["Business numbers: users, actions per day"] --> A[Average rate per second]
+  A --> P["Peak rate = average x peak factor"]
+  P --> BW["Bandwidth = rate x payload"]
+  P --> SV["Servers = peak / per-server capacity"]
+  P --> ST["Storage = writes x size x retention"]
+  ST --> M["Cache memory = hot fraction x data"]
+  BW & SV & M --> D[Cost and design decision]
+</pre>
+
+<h3>Latency reference numbers</h3>
+<p>Rounded figures from the list popularised by Jeff Dean and Peter Norvig and updated since. Exact values depend on hardware. <strong>Memorise ratios, not digits.</strong></p>
+<div class="tbl"><table><thead><tr><th>Operation</th><th>Approx. time</th><th>Think of it as</th></tr></thead><tbody>
+<tr><td>L1 cache reference</td><td>~1 ns</td><td>Instant</td></tr>
+<tr><td>Branch mispredict</td><td>~3 to 5 ns</td><td></td></tr>
+<tr><td>L2 cache reference</td><td>~4 to 7 ns</td><td></td></tr>
+<tr><td>Mutex lock/unlock (uncontended)</td><td>~20 to 25 ns</td><td></td></tr>
+<tr><td>Main memory reference</td><td>~100 ns</td><td>100× L1</td></tr>
+<tr><td>Send 1 KB over 10 Gbps</td><td>~1 µs</td><td></td></tr>
+<tr><td>Compress 1 KB (fast compressor)</td><td>~2 to 3 µs</td><td></td></tr>
+<tr><td>Read 1 MB sequentially from RAM</td><td>~3 to 10 µs</td><td></td></tr>
+<tr><td>Random 4 KB read from NVMe SSD</td><td>~20 to 100 µs</td><td>~1,000× RAM</td></tr>
+<tr><td>Read 1 MB sequentially from SSD</td><td>~50 to 200 µs</td><td></td></tr>
+<tr><td>Round trip within a data center</td><td>~0.5 ms (0.1 to 1 ms)</td><td></td></tr>
+<tr><td>Round trip, same region, different zone</td><td>~1 to 2 ms</td><td></td></tr>
+<tr><td>Read 1 MB sequentially from HDD</td><td>~1 to 5 ms</td><td></td></tr>
+<tr><td>HDD seek</td><td>~5 to 10 ms</td><td>Avoid in hot paths</td></tr>
+<tr><td>US East ↔ US West</td><td>~60 to 80 ms</td><td></td></tr>
+<tr><td>US ↔ Europe</td><td>~70 to 100 ms</td><td></td></tr>
+<tr><td>Europe ↔ India / Asia</td><td>~100 to 200 ms</td><td></td></tr>
+<tr><td>Across the world</td><td>~200 to 300 ms</td><td>Physics limit</td></tr>
+</tbody></table></div>
+<p><strong>Lessons:</strong></p>
+<ol>
+<li>RAM is ~1,000× faster than SSD random reads, and SSD is far faster than spinning disk. Keep hot data in memory.</li>
+<li>One in-datacenter round trip (~0.5 ms) costs as much as thousands of memory reads. Chatty services are slow.</li>
+<li>Cross-region round trips cost tens to hundreds of ms. Keep them out of the request path.</li>
+<li>Sequential beats random on every medium. Databases and logs are designed around this.</li>
+</ol>
+<div class="widget" data-widget="latency" data-title="The latency ladder"><p>Turn on "if 1 ns were 1 s". A RAM read becomes under 2 minutes; a cross-world round trip becomes years. That gap is why caches and data locality matter.</p></div>
+
+<div class="quiz" data-id="e-ratio">
+  <p class="qq">A request handler makes 40 sequential calls to another service in the same data center. Roughly what does that add, from network alone?</p>
+  <ol>
+    <li>About 40 µs; in-DC networking is basically free</li>
+    <li data-correct>About 20 ms (40 × ~0.5 ms)</li>
+    <li>About 4 s (40 × ~100 ms)</li>
+  </ol>
+  <div class="why"><p>An in-datacenter round trip is ~0.5 ms, so 40 sequential calls is ~20 ms before any work is done. That's huge compared with memory (each round trip costs as much as thousands of RAM reads). 100 ms is a cross-continent figure. Fix chatty designs with batching or parallel calls.</p></div>
+</div>
+
+<h3>Throughput and size reference numbers</h3>
+<div class="grid2">
+<div><h4>Throughput (order of magnitude)</h4>
+<div class="tbl"><table><tbody>
+<tr><td>Simple API server (Go/Java/Node, light DB work)</td><td>1,000 to 10,000 req/s per instance</td></tr>
+<tr><td>Relational DB, simple indexed point reads</td><td>10,000+/s on a good machine</td></tr>
+<tr><td>Relational DB, writes with fsync per txn</td><td>Thousands/s (batching raises it)</td></tr>
+<tr><td>Redis single instance, GET/SET</td><td>~100,000+ ops/s</td></tr>
+<tr><td>Kafka, per broker</td><td>Hundreds of MB/s with batching</td></tr>
+<tr><td>1 Gbps link</td><td>~125 MB/s</td></tr>
+<tr><td>10 Gbps link</td><td>~1.25 GB/s</td></tr>
+<tr><td>NVMe SSD sequential read</td><td>~2 to 7 GB/s</td></tr>
+</tbody></table></div></div>
+<div><h4>Data sizes</h4>
+<div class="tbl"><table><tbody>
+<tr><td>ASCII / Latin UTF-8 char</td><td>1 byte</td></tr>
+<tr><td>UUID binary / text</td><td>16 B / 36 B</td></tr>
+<tr><td>64-bit int, timestamp</td><td>8 B</td></tr>
+<tr><td>Typical JSON API record</td><td>0.5 to 5 KB</td></tr>
+<tr><td>Tweet-sized message + metadata</td><td>~1 KB</td></tr>
+<tr><td>Compressed phone photo</td><td>1 to 5 MB</td></tr>
+<tr><td>1 min of 1080p streaming video</td><td>~40 to 60 MB</td></tr>
+</tbody></table></div></div>
+</div>
+<p>Your own benchmarks always beat these numbers.</p>
+
+<h3>Powers and time facts</h3>
+<div class="tbl"><table><thead><tr><th>Power</th><th>Exact</th><th>Approx</th><th>Name</th></tr></thead><tbody>
+<tr><td>2<sup>10</sup></td><td>1,024</td><td>1 thousand</td><td>KB</td></tr>
+<tr><td>2<sup>20</sup></td><td>1,048,576</td><td>1 million</td><td>MB</td></tr>
+<tr><td>2<sup>30</sup></td><td>~1.07 billion</td><td>1 billion</td><td>GB</td></tr>
+<tr><td>2<sup>40</sup></td><td></td><td>1 trillion</td><td>TB</td></tr>
+<tr><td>2<sup>50</sup></td><td></td><td>1 quadrillion</td><td>PB</td></tr>
+</tbody></table></div>
+<div class="callout key"><span class="lbl">Time shortcuts</span><p>1 day = 86,400 s ≈ <strong>10<sup>5</sup> s</strong>. 1 month ≈ 2.6 million s. 1 year ≈ 31.5 million s ≈ 3 × 10<sup>7</sup> s. <strong>1 million requests/day ≈ 12/s</strong> average.</p></div>
+
+<h3>Availability numbers ("nines")</h3>
+<div class="tbl"><table><thead><tr><th>Availability</th><th>Down per year</th><th>Per month</th><th>Per day</th></tr></thead><tbody>
+<tr><td>99%</td><td>~3.65 days</td><td>~7.3 h</td><td>~14.4 min</td></tr>
+<tr><td>99.9%</td><td>~8.8 h</td><td>~43.8 min</td><td>~1.4 min</td></tr>
+<tr><td>99.95%</td><td>~4.4 h</td><td>~21.9 min</td><td>~43 s</td></tr>
+<tr><td>99.99%</td><td>~52.6 min</td><td>~4.4 min</td><td>~8.6 s</td></tr>
+<tr><td>99.999%</td><td>~5.3 min</td><td>~26 s</td><td>~0.86 s</td></tr>
+</tbody></table></div>
+<p><strong>Serial dependencies multiply.</strong> Three dependencies at 99.9% each give at best 0.999<sup>3</sup> ≈ 99.7%. <strong>Parallel redundancy helps:</strong> two independent replicas at 99% give 1 − 0.01<sup>2</sup> = 99.99%, if failures are truly independent (they often aren't).</p>
+<div class="widget" data-widget="nines" data-title="Nines and dependencies"><p>Pick 99.9% and add serial dependencies one by one. Watch how fast the composite drops below what a sales contract might promise.</p></div>
+
+<div class="quiz" data-id="e-nines">
+  <p class="qq">Your service needs four internal services and one vendor API on every request, each with a 99.9% SLA. Sales wants to promise 99.99%. What's your best-case availability?</p>
+  <ol>
+    <li>99.9%, the same as the weakest dependency</li>
+    <li data-correct>About 99.5%</li>
+    <li>99.99%, if your own code is solid</li>
+  </ol>
+  <div class="why"><p>Serial availability multiplies: 0.999<sup>5</sup> ≈ 0.995, which is ~44 hours of downtime a year, before counting your own failures. The weakest-link answer ignores that each dependency fails at different times. To do better, take dependencies off the critical path with caching, async processing and fallbacks.</p></div>
+</div>
+
+<h3>The estimation method</h3>
+<div class="order" data-id="e-method" data-title="The estimation method">
+  <p>Put the estimation steps in the order you'd do them in an interview or a design doc.</p>
+  <ol>
+    <li>Clarify scope: features, users, time horizon</li>
+    <li>Write down assumptions: DAU, actions per user, read/write ratio, sizes, retention</li>
+    <li>Compute average rates (per day ÷ ~10⁵)</li>
+    <li>Compute peak rates (× 2 to 10 peak factor)</li>
+    <li>Compute storage, bandwidth and cache memory</li>
+    <li>Compute servers: peak ÷ per-server capacity, plus redundancy and headroom</li>
+    <li>Sanity check against known systems, then state the decision</li>
+  </ol>
+  <div class="why"><p>Each step feeds the next: you can't size peaks without averages, or servers without peaks. Storage = writes/day × size × retention × replication. Bandwidth = requests/s × payload, ingress and egress separately. Cache memory often follows the 80/20 rule: cache the hot 20%. Servers: add N+1 or N+2 and run at 50 to 70%.</p></div>
+</div>
+
+<h3>Little's Law</h3>
+<div class="callout key"><span class="lbl">Worth tattooing on your arm</span><p><strong>L = λ × W</strong>. The average number of things in a system equals the arrival rate times the average time each spends there.</p></div>
+<ul>
+<li><strong>Concurrency needed:</strong> 500 req/s × 200 ms = <strong>100 in flight</strong>. You need at least 100 workers/threads/connections, plus headroom.</li>
+<li><strong>Connection pools:</strong> 1,000 req/s each holding a DB connection for 20 ms → ~<strong>20 connections</strong> busy on average.</li>
+<li><strong>Queue wait:</strong> 2,000 jobs queued, processing 100/s → a new job waits ~<strong>20 s</strong>.</li>
+</ul>
+<div class="callout warn"><span class="lbl">The classic jam</span><p>When a downstream slows down (W rises), in-flight requests (L) rise with it, pools fill, and the whole system jams, even though the arrival rate (λ) didn't change at all.</p></div>
+<pre><code>// Concurrency needed = arrival rate (per second) * latency (seconds), plus headroom.
+func requiredConcurrency(rps float64, latencyMs float64, headroom float64) int {
+    inFlight := rps * (latencyMs / 1000.0)
+    return int(inFlight*headroom + 0.999)
+}
+// requiredConcurrency(500, 200, 1.5) == 150</code></pre>
+
+<div class="quiz" data-id="e-little">
+  <p class="qq">Each app instance serves 800 req/s at peak, and each request holds a DB connection for 25 ms. The pool size is 10. What happens?</p>
+  <ol>
+    <li>Fine: 10 connections can each serve 100 requests per second</li>
+    <li data-correct>Requests queue for connections: you need ~20 busy connections on average</li>
+    <li>The database CPU will saturate first</li>
+  </ol>
+  <div class="why"><p>L = 800 × 0.025 = 20 connections busy on average, so a pool of 10 forces requests to wait on "acquire connection" timeouts, even with the DB at low CPU. Each connection can do 40 requests/s (1 / 25 ms), not 100. Size pools with Little's Law plus headroom, and use a pooler like PgBouncer so the total at the DB stays bounded.</p></div>
+</div>
+
+<div class="widget" data-widget="queueing" data-title="Little's Law in motion" data-rate="800" data-svc="25" data-workers="10"><p>This starts at the pool-sizing example: 800 req/s, 25 ms each, 10 workers. It's overloaded. Find the smallest worker count that keeps latency sane, then see what one slow downstream (raise service time to 50 ms) does.</p></div>
+
+<h3>Worked example: a photo-sharing feature</h3>
+<p>Assumptions (illustrative): 10M DAU; each views 50 photos/day and uploads 0.2/day; photos 2 MB plus a 50 KB thumbnail; 1 KB metadata; keep forever, plan 3 years; peak factor 3×.</p>
+<details class="try"><summary>Try it yourself first: writes/s, reads/s, storage, egress, cache size and API servers</summary>
+<div class="tbl"><table><thead><tr><th>Quantity</th><th>Working</th><th>Result</th></tr></thead><tbody>
+<tr><td>Uploads</td><td>10M × 0.2 = 2M/day ÷ 10<sup>5</sup></td><td>~20/s avg, 60/s peak</td></tr>
+<tr><td>Views</td><td>10M × 50 = 500M/day ÷ 10<sup>5</sup></td><td>~5,000/s avg, ~15,000/s peak</td></tr>
+<tr><td>Read:write</td><td>500M : 2M</td><td>~250:1, so read-heavy: caching and CDN matter most</td></tr>
+<tr><td>Photo storage</td><td>2M × 2.05 MB ≈ 4.1 TB/day</td><td>~1.5 PB/year, ~4.5 PB in 3 years (before replication)</td></tr>
+<tr><td>Metadata</td><td>2M × 1 KB = 2 GB/day</td><td>~2.2 TB in 3 years: fits a well-sized DB cluster</td></tr>
+<tr><td>Peak egress</td><td>15,000/s × (0.8 × 50 KB + 0.2 × 2 MB) = 15,000 × 440 KB</td><td>~6.6 GB/s: must be a CDN (dozens of 10 Gbps links otherwise)</td></tr>
+<tr><td>Metadata cache</td><td>20% of last week's 14M uploads × 1 KB</td><td>~2.8 GB: one Redis node</td></tr>
+<tr><td>API servers</td><td>15,000/s ÷ 2,000/s per instance at 60% CPU</td><td>8 + 2 for redundancy ≈ 10</td></tr>
+</tbody></table></div>
+<p><strong>What a senior would say:</strong> (1) this is an object storage + CDN problem first and a database problem second; photos go to S3, GCS or Azure Blob, not a database. (2) Metadata is small; one primary with replicas may last years. (3) The biggest cost lines are CDN egress and storage, so look at storage tiering for old photos.</p>
+</details>
+<p>The same thing as a reusable script:</p>
+<pre><code>from dataclasses import dataclass
+
+DAY = 86_400
+
+@dataclass
+class Assumptions:
+    dau: int
+    reads_per_user: float
+    writes_per_user: float
+    obj_bytes: int
+    meta_bytes: int
+    peak_factor: float = 3.0
+    years: int = 3
+
+def estimate(a: Assumptions) -&gt; dict:
+    writes_s = a.dau * a.writes_per_user / DAY
+    reads_s = a.dau * a.reads_per_user / DAY
+    storage_per_year = a.dau * a.writes_per_user * 365 * (a.obj_bytes + a.meta_bytes)
+    return {
+        "avg_writes_s": round(writes_s),
+        "peak_writes_s": round(writes_s * a.peak_factor),
+        "avg_reads_s": round(reads_s),
+        "peak_reads_s": round(reads_s * a.peak_factor),
+        "storage_TB_total": round(storage_per_year * a.years / 1e12, 1),
+    }
+
+print(estimate(Assumptions(10_000_000, 50, 0.2, 2_050_000, 1_000)))</code></pre>
+<div class="widget" data-widget="estimator" data-title="Run the photo estimate" data-dau="10" data-rpu="50" data-rw="250" data-size="2050000"><p>Preloaded with the photo example: 10M DAU, 50 requests per user, 250 reads per write, ~2 MB per write. Change DAU to 100M and see which number becomes the dominant term.</p></div>
+
+<h3>Tools compared: getting real numbers</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>What it does</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>k6</td><td>Scriptable load testing (JavaScript)</td><td>Developer-friendly, CI-friendly, good reports</td><td>Browser-level tests need extra modules</td><td>API load tests in CI</td></tr>
+<tr><td>Locust</td><td>Load testing in Python</td><td>Easy user behaviour; distributed mode</td><td>Lower raw throughput per machine than Go tools</td><td>Python teams, complex flows</td></tr>
+<tr><td>JMeter</td><td>GUI + CLI (Java)</td><td>Very mature, many protocols</td><td>Heavy; XML test plans</td><td>Legacy enterprise, many protocols</td></tr>
+<tr><td>Gatling</td><td>Scala/Java/Kotlin DSL</td><td>High performance, nice reports</td><td>DSL learning curve</td><td>JVM teams</td></tr>
+<tr><td>wrk / wrk2 / hey / vegeta</td><td>Simple HTTP benchmarking</td><td>Fast, simple CLI; wrk2/vegeta give constant rate</td><td>Limited scenarios</td><td>Quick single-endpoint checks</td></tr>
+<tr><td>pgbench / sysbench</td><td>Database benchmarking</td><td>Standard, comparable results</td><td>Synthetic workloads</td><td>Sizing DB hardware</td></tr>
+<tr><td>redis-benchmark</td><td>Redis throughput</td><td>Built in</td><td>Synthetic</td><td>Checking Redis capacity</td></tr>
+<tr><td>Cloud pricing calculators</td><td>Cost estimation</td><td>Official prices</td><td>Easy to forget egress and request charges</td><td>Every design doc</td></tr>
+</tbody></table></div>
+
+<div class="callout warn"><span class="lbl">Coordinated omission</span><p>Many load tools wait for a response before sending the next request. When the server slows, the tool quietly sends <em>fewer</em> requests, so the slow period is under-sampled and latency looks better than reality. Use constant-rate tools (wrk2, vegeta, k6 arrival-rate executors) when measuring latency.</p></div>
+
+<div class="quiz" data-id="e-co">
+  <p class="qq">A closed-loop load test with 50 virtual users reports p99 = 120 ms. During the test the server froze for 3 seconds. Why might the p99 be wrong?</p>
+  <ol>
+    <li>50 users is too few to produce a valid p99</li>
+    <li data-correct>During the freeze each user waited instead of sending, so the many requests real users would have sent were never measured</li>
+    <li>p99 ignores the slowest 1% by definition, so the freeze is excluded</li>
+  </ol>
+  <div class="why"><p>This is coordinated omission. In production, arrivals don't stop when the server stalls; thousands of requests would have queued and all suffered. A closed-loop tool records only 50 slow samples. Constant-rate tools keep sending on schedule and expose the real tail. p99 doesn't "exclude" anything; the slow samples simply weren't generated.</p></div>
+</div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="e-pool" data-title="Pool timeouts with an idle database">
+  <div class="step" data-step="start">
+    <p>Black Friday warm-up. Checkout logs fill with <code>timeout acquiring connection from pool</code>. The DB is at 20% CPU with plenty of spare connections. Each of 6 app instances has a pool of 10 and serves ~800 req/s at peak; DB time per request is ~25 ms. What do you do?</p>
+    <button data-go="db">Upgrade the database instance</button>
+    <button data-go="math">Do the Little's Law math for the pool</button>
+    <button data-go="huge">Set the pool to 500 per instance so it never runs out</button>
+  </div>
+  <div class="step" data-step="db" data-end="bad"><p>A bigger DB at 10% CPU doesn't help: the requests never reach it. They're waiting in the app for a free connection. Expensive and wrong.</p></div>
+  <div class="step" data-step="huge" data-end="bad"><p>6 × 500 = 3,000 connections hit Postgres. Each one costs memory and the DB thrashes on context switches and locks; throughput drops (the Universal Scalability Law again). You've swapped a pool bottleneck for a database meltdown.</p></div>
+  <div class="step" data-step="math">
+    <p>L = 800 × 0.025 = 20 connections busy per instance on average; the pool has 10. So you raise it. What's the right way?</p>
+    <button data-go="raise">Raise each pool to ~30 (20 + headroom); check total (6 × 30 = 180) against the DB limit; plan PgBouncer</button>
+    <button data-go="exact">Set it to exactly 20</button>
+  </div>
+  <div class="step" data-step="exact" data-end="meh"><p>20 is the <em>average</em>. Bursts and latency variance mean you'll still hit waits at the peak minute. Size for average plus headroom, as with servers.</p></div>
+  <div class="step" data-step="raise" data-end="good"><p>Waits disappear and the DB stays well inside its connection limit. For good: size pools with Little's Law in the design doc, put PgBouncer in front so total DB connections stay bounded however many instances autoscaling adds, and alert on pool wait time, not just DB CPU.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>DB disk grows 40 GB/day; full in a week</td><td>Audit table writes 5 rows × 2 KB per call; nobody estimated it before launch</td><td>Add disk; stop logging read-only calls; drop debug columns</td><td>Estimate storage for every new table in the design doc; move audit logs to object storage or an analytics DB with retention</td></tr>
+<tr><td>"Acquire connection" timeouts; DB at 20% CPU</td><td>Pool of 10; Little's Law says 800 × 25 ms = 20 needed</td><td>Raise pool carefully, watching total DB connections</td><td>Size pools with Little's Law; PgBouncer to bound totals</td></tr>
+<tr><td>Cloud bill doubles from egress</td><td>API returned 2 MB images inline; clients refreshed every 30 s</td><td>Return thumbnails/URLs; put images on a CDN</td><td>Include bandwidth and egress in estimates; per-endpoint payload metrics</td></tr>
+<tr><td>"Sized for 3× average" falls over Monday 9 a.m.</td><td>Bursty B2B traffic peaked at 12× average for minutes</td><td>Add capacity before the known peak; rate limit heavy endpoints</td><td>Measure real peak-to-average per minute from logs; design for it plus margin</td></tr>
+<tr><td>Contract promises 99.99%; reality can't</td><td>Five 99.9% dependencies: 0.999<sup>5</sup> ≈ 99.5%</td><td>Renegotiate; define what counts as downtime</td><td>Remove hard dependencies from the critical path; compute composite availability in design reviews</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li><strong>Estimates are for decisions, not decoration.</strong> End every estimate with "so we should…".</li>
+<li><strong>State assumptions loudly.</strong> A wrong assumption written down is easy to fix; a hidden one is dangerous.</li>
+<li><strong>Find the dominant term.</strong> In the photo example, bandwidth and storage dwarf API servers. Spend design effort there.</li>
+<li><strong>Know your own system's numbers:</strong> peak RPS, p99, DB size, monthly growth, cost per 1,000 requests. Seniors know them or know exactly where to look.</li>
+<li><strong>Use estimates to say no to complexity.</strong> "We need Kafka" becomes "we have 20 writes/s; a table and a worker are enough."</li>
+</ul>
+</div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>RAM vs SSD vs network</div><div>RAM ~100 ns; random SSD read ~20 to 100 µs (~1,000×); in-DC round trip ~0.5 ms; cross-region tens to hundreds of ms.</div></div>
+  <div class="fc"><div>1 day in seconds</div><div>86,400 ≈ 10⁵. So 1M requests/day ≈ 12/s average.</div></div>
+  <div class="fc"><div>Little's Law</div><div>L = λ × W. 500 req/s × 0.2 s = 100 in flight. Sizes thread pools, connection pools and queue waits.</div></div>
+  <div class="fc"><div>Composite availability</div><div>Serial dependencies multiply: 0.999³ ≈ 99.7%. Redundancy helps only if failures are independent.</div></div>
+  <div class="fc"><div>Estimation steps</div><div>Assumptions → average → peak → storage → bandwidth → memory → servers → sanity check → decision.</div></div>
+  <div class="fc"><div>Coordinated omission</div><div>Closed-loop load tools send less when the server is slow, hiding real latency. Use constant-rate tools.</div></div>
+  <div class="fc"><div>99.99% per month</div><div>About 4.4 minutes of downtime a month (~52.6 min/year).</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Roughly how much slower is a random SSD read than a RAM read? A cross-region round trip than a same-zone one?</summary><div class="a">
+<p>RAM reference ~100 ns; random 4 KB NVMe read ~20 to 100 µs, so roughly <strong>1,000×</strong> slower (200× to 1,000× depending on the drive).</p>
+<p>A same-zone / in-DC round trip is ~0.5 ms; cross-region is ~60 to 200+ ms, so about <strong>100× to 400×</strong> slower.</p>
+<p>The implication: keep hot data in memory, avoid chatty in-DC call chains, and keep cross-region calls out of the synchronous request path.</p>
+</div></details>
+<details class="q"><summary>Estimate storage for a chat app with 50M DAU, each sending 40 messages per day of 200 bytes, kept for 5 years.</summary><div class="a">
+<p>Messages/day = 50M × 40 = 2 billion. Raw bytes/day = 2B × 200 B = <strong>400 GB/day</strong>.</p>
+<p>Per year ≈ 400 GB × 365 ≈ 146 TB. Five years ≈ <strong>730 TB</strong> of message text.</p>
+<p>Adjustments I'd state: per-message metadata (IDs, timestamps, sender, conversation: maybe another 100 to 200 B) and indexes could roughly double it to ~1.5 PB; replication factor 3 takes it to ~2 to 4 PB raw disk. Compression can claw back a lot of that for text.</p>
+<p>Rate check: 2B/day ÷ 10<sup>5</sup> ≈ 20,000 writes/s average, ~60,000/s at a 3× peak. Conclusion: this is a write-heavy, partitioned store (e.g., Cassandra/ScyllaDB or sharded by conversation ID), with old messages tiered to cheaper storage.</p>
+</div></details>
+<details class="q"><summary>Explain Little's Law and use it to size a database connection pool.</summary><div class="a">
+<p>L = λ × W: average items in a system = arrival rate × average time in the system. It holds for any stable system regardless of distribution.</p>
+<p>Pool sizing: an instance serves 800 req/s and each request holds a connection for 25 ms. L = 800 × 0.025 = 20 connections busy on average. Add headroom for bursts and variance (say 1.5×) → ~30 per instance.</p>
+<p>Then check the other side: 6 instances × 30 = 180 total connections. Is that inside the DB's comfortable limit? If autoscaling can add many instances, put PgBouncer in front so total DB connections stay bounded. Also note the failure mode: if DB time rises to 100 ms, L jumps to 80 and the pool saturates even at the same traffic, so alert on pool wait time and use timeouts.</p>
+</div></details>
+<details class="q"><summary>Your service depends on three services at 99.9% each. What is the maximum availability you can offer? How can you do better?</summary><div class="a">
+<p>If all three are hard, serial dependencies: 0.999<sup>3</sup> ≈ <strong>99.7%</strong> at best (about 26 hours of downtime a year), before your own failures.</p>
+<p>To do better:</p>
+<ul>
+<li><strong>Remove them from the critical path:</strong> make some calls asynchronous through a queue (accept the order, process later).</li>
+<li><strong>Cache and serve stale</strong> data when a dependency is down.</li>
+<li><strong>Fallbacks and graceful degradation:</strong> hide recommendations rather than failing checkout.</li>
+<li><strong>Redundancy</strong> for a dependency: two independent providers or replicas, in parallel, which works only if failures are truly independent.</li>
+<li>Timeouts and circuit breakers so a slow dependency fails fast instead of consuming all your capacity.</li>
+</ul>
+</div></details>
+<details class="q"><summary>How do you choose a peak factor? How would you measure it?</summary><div class="a">
+<p>Peak factor = peak rate ÷ average rate. Typical ranges: 2× to 3× for smooth consumer traffic, much higher for bursty B2B (everyone starts at 9 a.m.), events, sales or push notifications.</p>
+<p>Measure it, don't guess: take request logs or metrics at <strong>per-minute (or finer) resolution</strong> over several weeks, compute the max (or p99) per-minute rate and divide by the average. Hourly data hides spikes; one incident saw a 12× peak for a few minutes when the system was sized for 3× from hourly averages.</p>
+<p>Also look for known events (campaigns, month-end, holidays), and design for the measured peak plus margin, with load shedding and rate limits for anything beyond.</p>
+</div></details>
+<details class="q"><summary>What is coordinated omission in load testing, and why does it matter?</summary><div class="a">
+<p>Most load generators are closed-loop: each virtual user sends a request, waits for the response, then sends the next. When the server slows or stalls, the generator automatically sends fewer requests, coordinating with the server's slowness. The slow period is under-sampled, so reported percentiles look far better than what real users, who keep arriving, would experience.</p>
+<p>It matters because you'll sign off on capacity and SLOs based on a lie about the tail. Fix: use constant-rate (open-loop) tools like wrk2, vegeta, or k6 arrival-rate executors, or tools that correct for it, and validate against production histograms.</p>
+</div></details>
+<details class="q"><summary>Estimate the bandwidth needed to serve 1 million concurrent video viewers at 5 Mbps each. What does that tell you about the design?</summary><div class="a">
+<p>1,000,000 × 5 Mbps = 5,000,000 Mbps = <strong>5 Tbps</strong> ≈ 625 GB/s.</p>
+<p>A 10 Gbps link carries 1.25 GB/s, so that's ~500 fully used 10 Gbps links, which you can't run from an origin. Implications:</p>
+<ul>
+<li>Delivery must be through <strong>CDNs</strong> (often several), with edge caching so origin sends each segment once per edge, not once per viewer.</li>
+<li><strong>Egress cost</strong> dominates the budget; negotiate CDN pricing and consider peering or ISP-embedded caches.</li>
+<li>Use <strong>adaptive bitrate</strong> streaming (HLS/DASH) and efficient codecs to cut per-viewer bandwidth.</li>
+<li>The dominant term is bandwidth, not compute, so design effort goes into distribution, not app servers.</li>
+</ul>
+</div></details>
+<details class="q"><summary>In a design, how do you decide which component deserves the most attention?</summary><div class="a">
+<p>Estimate every dimension (request rate, storage, bandwidth, memory, cost) and find the <strong>dominant term</strong>: the one that's largest, most expensive or closest to a hard limit. In the photo-sharing example, 6.6 GB/s of egress and petabytes of storage dwarf ~15,000 metadata reads/s, so the design centres on object storage, CDN and tiering, not API servers.</p>
+<p>Also weigh risk: the component that's hardest to change later (data model, partition key) or that sits on the critical path with the lowest availability deserves attention even if it's not the biggest number. Then say it: "so we should spend our effort on X, and keep Y simple."</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 4 · The Scale Cube</div>
+<section id="scale-cube" data-toc="The scale cube"><h2>The scale cube</h2>
+
+<h3>The idea</h3>
+<p>The <strong>Scale Cube</strong>, from Martin Abbott and Michael Fisher's <em>The Art of Scalability</em>, says there are three basic ways to scale:</p>
+<ul>
+<li><strong>X-axis: cloning.</strong> Run many identical copies behind a load balancer.</li>
+<li><strong>Y-axis: split by function.</strong> Break the system into services that each do one job (orders, payments, search).</li>
+<li><strong>Z-axis: split by data.</strong> Identical copies, but each handles only a slice of data or customers (A to M here, N to Z there).</li>
+</ul>
+<p>Real systems combine all three. Naming the axis you're moving along tells you the cost and the new problems you're signing up for.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A bank. <strong>X:</strong> a branch adds tellers; any teller serves any customer, but they share one vault and one ledger. <strong>Y:</strong> the bank splits into departments (loans, deposits, foreign exchange), each with specialists and its own records; some tasks need two departments. <strong>Z:</strong> regional branches, each identical in what it does but holding only its region's accounts; moving money between a northern and a southern customer now needs coordination.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TD
+  M[Monolith on one server] --> X["X: clone N times behind a LB"]
+  M --> Y["Y: split by function into services"]
+  M --> Z["Z: split by data (tenant, region, key)"]
+  X & Y & Z --> R["Real systems: services, each cloned, sharded where needed"]
+</pre>
+<p>Combining axes: the orders service (Y) runs as several copies (X) over data sharded by tenant (Z).</p>
+<pre class="mermaid">
+flowchart LR
+  LB[Load balancer] --> O1[Orders copy 1] & O2[Orders copy 2]
+  O1 & O2 --> S1[("Orders shard: tenants A-M")]
+  O1 & O2 --> S2[("Orders shard: tenants N-Z")]
+  P[Payments service]
+  C[Catalog service]
+</pre>
+
+<h3>X-axis: cloning</h3>
+<p>Run N identical copies; a load balancer spreads requests.</p>
+<ul>
+<li><strong>Requires:</strong> stateless app (any copy can serve any request) or shared session state in Redis, a database or a signed cookie (chapter 5). Shared resources must handle the combined load.</li>
+<li><strong>Benefits:</strong> simple; adds redundancy; near-linear scaling for compute.</li>
+<li><strong>Costs:</strong> every copy holds all the code and needs all the data; in-memory caches are duplicated. The shared database becomes the bottleneck: X-scaling the app tier just moves pressure to the data tier.</li>
+<li><strong>Read replicas</strong> are X-axis scaling for the database: full copies that serve reads.</li>
+<li><strong>Tools:</strong> load balancers, autoscaling groups, Kubernetes Deployments + HPA, read replicas.</li>
+</ul>
+
+<div class="quiz" data-id="c-x">
+  <p class="qq">You X-scale the API from 3 to 12 instances. Throughput barely moves and p99 gets worse. What's the most likely reason?</p>
+  <ol>
+    <li data-correct>The shared database is now the bottleneck and is getting four times the concurrent queries</li>
+    <li>The load balancer can't handle 12 targets</li>
+    <li>X-axis scaling only helps writes, not reads</li>
+  </ol>
+  <div class="why"><p>Cloning scales the compute tier, but every clone talks to the same database, so pressure moves there. Load balancers handle hundreds of targets easily. And X-axis cloning helps neither writes nor reads at the shared data tier; it helps request-processing compute.</p></div>
+</div>
+
+<h3>Y-axis: functional decomposition</h3>
+<p>Split by what the system does. Each service owns one business capability and its own data. Two common ways to cut: <strong>by noun</strong> (users, orders, products, invoices) or <strong>by verb</strong> (checkout, search, recommendation, notifications).</p>
+<div class="grid2">
+<div><h4>Benefits</h4><ul>
+<li>Each service scales on its own: search on 40 machines, profiles on 2.</li>
+<li>Fault isolation: broken recommendations needn't break checkout (if designed well).</li>
+<li>Teams own and deploy independently. Often the real reason companies split.</li>
+<li>Best data store per job: search in Elasticsearch, orders in PostgreSQL.</li>
+</ul></div>
+<div><h4>Costs</h4><ul>
+<li>Network calls replace function calls: slower, and they fail.</li>
+<li>No single DB transaction across functions, so you need sagas and the outbox (Part V).</li>
+<li>Harder debugging: you need distributed tracing (chapter 55).</li>
+<li>Operational overhead: many pipelines, dashboards, on-call rotations.</li>
+</ul></div>
+</div>
+<div class="callout warn"><span class="lbl">Watch out</span><p>Y-axis splitting is how you get from a monolith to microservices (chapter 8). It is the most expensive axis to get wrong.</p></div>
+
+<h3>Z-axis: data partitioning (sharding)</h3>
+<p>Identical code, but each request is routed to a copy based on whose data it is. Each copy holds only its part.</p>
+<p><strong>Common partition keys:</strong> customer/tenant ID (very common in B2B SaaS); geography (EU users on EU servers, which helps with data residency); hash of an ID (even spread); time (this month hot, old months cold).</p>
+<div class="grid2">
+<div><h4>Benefits</h4><ul>
+<li>Scales writes and data size, which X can't.</li>
+<li>Faults isolated per shard: smaller <strong>blast radius</strong>.</li>
+<li>Big customers can get dedicated shards.</li>
+<li>Caches work better: each copy caches only its slice.</li>
+</ul></div>
+<div><h4>Costs</h4><ul>
+<li>Routing logic: something must know which shard holds what.</li>
+<li>Cross-shard queries and transactions are hard ("total revenue across all customers").</li>
+<li>Rebalancing when a shard grows too big or hot.</li>
+<li>Hot shards: one giant customer can overload its shard.</li>
+</ul></div>
+</div>
+<p><strong>Cell-based architecture</strong> is a special form of Z: the entire stack (app servers, caches, databases) is copied into independent <strong>cells</strong>, each serving a subset of customers. AWS has written publicly about using cells to limit blast radius. If one cell fails, only its customers notice.</p>
+
+<div class="quiz" data-id="c-z">
+  <p class="qq">Which problem does Z-axis sharding solve that X-axis cloning cannot?</p>
+  <ol>
+    <li>Letting separate teams deploy independently</li>
+    <li data-correct>Write throughput and total data size beyond one database node</li>
+    <li>A single hot key or one giant customer overloading the system</li>
+  </ol>
+  <div class="why"><p>Clones all share the same data tier, so they can't spread writes or storage. Sharding gives each copy its own slice. Independent deploys are the Y-axis benefit. And sharding does <em>not</em> fix a single hot key or customer: all that load lands on one shard, which is why you plan dedicated shards for the biggest tenants.</p></div>
+</div>
+
+<h3>Comparing the axes</h3>
+<div class="tbl"><table><thead><tr><th></th><th>X (clone)</th><th>Y (split by function)</th><th>Z (split by data)</th></tr></thead><tbody>
+<tr><td>Scales</td><td>Request throughput (compute)</td><td>Teams, independent scaling, fault isolation</td><td>Writes, data size, blast radius</td></tr>
+<tr><td>Doesn't help with</td><td>Data size, writes on the shared DB</td><td>Load on one hot function</td><td>Load on one hot key or customer</td></tr>
+<tr><td>Code change</td><td>Small (make it stateless)</td><td>Large (new services, contracts)</td><td>Medium to large (routing, shard-aware queries)</td></tr>
+<tr><td>Main new problem</td><td>Bottleneck moves to the data tier</td><td>Distributed transactions, network failures</td><td>Cross-shard queries, rebalancing, hot shards</td></tr>
+<tr><td>When</td><td>First; almost always</td><td>When teams or functions need independence</td><td>When data or writes exceed one node, or you need isolation</td></tr>
+</tbody></table></div>
+
+<div class="sort" data-id="c-axis-sort" data-title="Which axis is this?" data-bins="X: clone|Y: function|Z: data">
+  <p>Assign each change to the scale-cube axis it moves along.</p>
+  <ul>
+    <li data-bin="X: clone">Run 8 identical API pods behind an ALB instead of 2<span class="note">Same code, same data, more copies: cloning.</span></li>
+    <li data-bin="X: clone">Add two Postgres read replicas<span class="note">Full copies of all data serving reads: X-axis for the database.</span></li>
+    <li data-bin="Y: function">Move OCR into its own worker service fed by a queue<span class="note">Splitting by what the work is: functional decomposition.</span></li>
+    <li data-bin="Y: function">Give search its own service backed by Elasticsearch<span class="note">A capability gets its own service and best-fit store.</span></li>
+    <li data-bin="Z: data">Put EU customers on EU-hosted servers<span class="note">Same code, different slice of users: partitioning by geography.</span></li>
+    <li data-bin="Z: data">Move the two biggest tenants to dedicated database shards<span class="note">Routing by whose data it is: Z-axis.</span></li>
+    <li data-bin="Z: data">Copy the whole stack into independent cells, each with a subset of customers<span class="note">Cell-based architecture is a form of Z-axis splitting.</span></li>
+  </ul>
+</div>
+
+<h3>The order most systems follow</h3>
+<ol>
+<li><strong>Scale up</strong> a single server.</li>
+<li><strong>X-axis</strong> for the app tier (stateless + load balancer), plus read replicas and caching.</li>
+<li><strong>Y-axis</strong> when the codebase or team gets too big, or one part needs very different scaling. Usually start by extracting the noisiest part (search, reports, notifications).</li>
+<li><strong>Z-axis</strong> for the parts whose data or writes outgrow one machine, often just one or two services, not all of them.</li>
+</ol>
+
+<h3>Worked example: an invoice-processing platform</h3>
+<p>A B2B platform processes supplier invoices for 2,000 restaurant groups: PDF upload → OCR → match to purchase orders → post to accounting. Today: one monolith on two servers, one PostgreSQL database (800 GB), 50,000 invoices/day, peak 5 invoices/s, OCR 8 s each. (Illustrative numbers.)</p>
+<details class="try"><summary>Try it yourself first: three problems below, name the axis and the fix for each</summary>
+<div class="tbl"><table><thead><tr><th>Problem</th><th>Axis</th><th>Fix</th></tr></thead><tbody>
+<tr><td>CPU-heavy OCR slows the web API</td><td><strong>Y</strong></td><td>Move OCR into its own worker service fed by a queue. The API returns <code>202 Accepted</code> fast. Little's Law: 5/s × 8 s = 40 concurrent jobs → ~40 worker processes at peak, plus headroom.</td></tr>
+<tr><td>Web API CPU at 80% at peak</td><td><strong>X</strong></td><td>4 API instances behind a load balancer instead of 2; sessions moved to Redis.</td></tr>
+<tr><td>DB grows 3 GB/day; the 10 largest customers cause most load; big-tenant queries scan millions of rows</td><td><strong>Z</strong></td><td>Partition by tenant. Option A: PostgreSQL declarative partitioning by tenant in one DB. Option B: largest tenants on their own shards, small tenants together; a routing table maps <code>tenant_id → shard</code>.</td></tr>
+</tbody></table></div>
+<p>Result: each axis solved a different bottleneck.</p>
+</details>
+<p>Tenant routing with a directory for big tenants and hashing for the rest:</p>
+<pre><code>import hashlib
+
+DEDICATED = {"tenant_bigchain": "db-shard-big-1", "tenant_megafoods": "db-shard-big-2"}
+SHARED_SHARDS = ["db-shard-0", "db-shard-1", "db-shard-2", "db-shard-3"]
+
+def shard_for(tenant_id: str) -&gt; str:
+    if tenant_id in DEDICATED:
+        return DEDICATED[tenant_id]
+    h = int(hashlib.sha1(tenant_id.encode()).hexdigest(), 16)
+    return SHARED_SHARDS[h % len(SHARED_SHARDS)]</code></pre>
+<pre><code>// Same idea in Java: route a request to the right DataSource
+public final class TenantRouter {
+    private final Map&lt;String, DataSource&gt; dedicated;
+    private final List&lt;DataSource&gt; shared;
+
+    public TenantRouter(Map&lt;String, DataSource&gt; dedicated, List&lt;DataSource&gt; shared) {
+        this.dedicated = dedicated; this.shared = shared;
+    }
+
+    public DataSource route(String tenantId) {
+        DataSource ds = dedicated.get(tenantId);
+        if (ds != null) return ds;
+        int idx = Math.floorMod(tenantId.hashCode(), shared.size());
+        return shared.get(idx);
+    }
+}</code></pre>
+<div class="callout warn"><span class="lbl">Watch out</span><p>Plain <code>hash % N</code> makes adding a shard painful: change N and almost every tenant moves. Consistent hashing (chapter 31) and directory-based sharding (chapter 21) fix this.</p></div>
+<div class="widget" data-widget="hashring" data-title="Mod-N vs consistent hashing"><p>Add one shard under mod-N and count how many keys move. Then do the same on the hash ring.</p></div>
+
+<div class="quiz" data-id="c-modn">
+  <p class="qq">You route tenants with <code>hash(tenant) % 4</code> and add a fifth shard. Roughly what fraction of tenants must move?</p>
+  <ol>
+    <li>About 20%, the new shard's fair share</li>
+    <li data-correct>About 80%</li>
+    <li>None; existing tenants stay put and only new ones use shard 5</li>
+  </ol>
+  <div class="why"><p>A key stays put only if hash % 4 equals hash % 5, which happens for about 1 in 5 keys, so ~80% move. That's a huge data migration. Consistent hashing moves only ~1/N of keys (the fair share, ~20%), and a directory lets you move tenants one at a time. Nothing automatically keeps old tenants in place under mod-N.</p></div>
+</div>
+
+<div class="widget" data-widget="shard" data-title="Hot shards from skew"><p>Turn up the skew so one tenant dominates. Compare hash, range and tenant sharding, and watch a single shard go hot.</p></div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Axis</th><th>Tool options</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>X</td><td>Cloud autoscaling groups (AWS ASG, GCP MIG, Azure VMSS)</td><td>Simple, VM-level</td><td>Slower to scale than containers</td><td>VM-based deployments</td></tr>
+<tr><td>X</td><td>Kubernetes Deployment + HPA</td><td>Fast, declarative, any cloud</td><td>Kubernetes complexity</td><td>Container platforms</td></tr>
+<tr><td>X</td><td>Serverless (Lambda, Cloud Run, Azure Functions/Container Apps)</td><td>Scales to zero and up automatically</td><td>Cold starts, limits</td><td>Spiky or event-driven loads</td></tr>
+<tr><td>Y</td><td>Service frameworks (Spring Boot, NestJS, Go kit, FastAPI) + API gateway</td><td>Clear boundaries</td><td>Distributed-system overhead</td><td>Independent teams/functions</td></tr>
+<tr><td>Y</td><td>Modular monolith (strict module boundaries)</td><td>Most Y benefits, none of the network costs</td><td>Still one deploy unit</td><td>Before splitting for real</td></tr>
+<tr><td>Z</td><td>Native partitioning (PostgreSQL, MySQL partitions)</td><td>Built in, transparent queries</td><td>Still one server's limits</td><td>Big tables on one node</td></tr>
+<tr><td>Z</td><td>Sharding middleware (Vitess for MySQL, Citus for PostgreSQL)</td><td>Transparent-ish sharding, resharding tools</td><td>Operational learning curve</td><td>Relational data beyond one node</td></tr>
+<tr><td>Z</td><td>Natively distributed DBs (Cassandra, DynamoDB, MongoDB sharding, CockroachDB, Spanner, YugabyteDB)</td><td>Sharding built in</td><td>Data-model limits; cost</td><td>You know you need horizontal write scale</td></tr>
+<tr><td>Z</td><td>Cell-based architecture (custom)</td><td>Strong blast-radius limits</td><td>Complex routing and deployment</td><td>Large multi-tenant platforms</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="c-hot-shard" data-title="Shard 3 is on fire">
+  <div class="step" data-step="start">
+    <p>Your SaaS shards tenants with <code>hash(tenant_id) % 8</code>. At 11:00, shard 3 is at 95% CPU; shards 0 to 2 and 4 to 7 sit at 20%. Every tenant on shard 3 sees slow pages. Per-tenant metrics show your largest customer (on shard 3) launched a promotion. First move?</p>
+    <button data-go="reshard">Change to % 16 to spread the load</button>
+    <button data-go="limit">Rate-limit that tenant's heavy endpoints and add read replicas for shard 3</button>
+    <button data-go="upsize">Do nothing; it will pass when the promotion ends</button>
+  </div>
+  <div class="step" data-step="reshard" data-end="bad"><p>Changing the modulus moves roughly half of all tenants across every shard in the middle of an incident: a massive live migration. And the hot tenant still lands on one shard, because hashing can't split a single tenant. You've made a bad day much worse.</p></div>
+  <div class="step" data-step="upsize" data-end="bad"><p>Every other tenant on shard 3 has a degraded day because of one neighbour, and the promotion runs until 6 p.m. Blast radius is a customer-facing promise; doing nothing breaks it.</p></div>
+  <div class="step" data-step="limit">
+    <p>Shard 3 drops to 70% and the other tenants recover. Now the permanent fix. What do you propose?</p>
+    <button data-go="dedicated">Directory-based routing: move the largest tenants to dedicated shards; monitor per-shard and per-tenant load</button>
+    <button data-go="bigger">Make every shard a bigger instance</button>
+    <button data-go="cross">Split that tenant's rows randomly across all shards</button>
+  </div>
+  <div class="step" data-step="bigger" data-end="meh"><p>It buys headroom, but you pay 8× for a problem on one shard, and the next big-customer promotion will hit the new ceiling. It doesn't address skew.</p></div>
+  <div class="step" data-step="cross" data-end="meh"><p>Spreading one tenant across shards fixes its hotness but turns every query for that tenant into a cross-shard scatter-gather and breaks per-tenant transactions. Possible for a truly huge tenant, but heavy machinery for this problem.</p></div>
+  <div class="step" data-step="dedicated" data-end="good"><p>A directory maps <code>tenant_id → shard</code>, with the biggest tenants on dedicated shards and the rest hashed. Big tenants can be moved one at a time, without touching anyone else, and their spikes stop hurting neighbours. Per-shard and per-tenant dashboards give early warning. There is always a biggest customer; now the design plans for it.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Users randomly logged out after going 1 → 3 app servers</td><td>Sessions in each server's memory</td><td>Sticky sessions at the LB</td><td>Sessions in Redis or signed stateless tokens; then remove sticky sessions (they hurt balancing and failover)</td></tr>
+<tr><td>Slow recommendations make checkout time out</td><td>After the Y split, checkout calls recommendations synchronously with no timeout</td><td>Short timeout + fallback (show no recommendations)</td><td>Classify dependencies critical vs optional; optional must never block critical paths (chapter 38)</td></tr>
+<tr><td>Shard 3 at 95% CPU, others at 20%</td><td>Largest customer, hashed to shard 3, ran a promotion</td><td>Rate-limit that tenant; read replicas for shard 3</td><td>Dedicated shards via a directory; per-shard and per-tenant monitoring</td></tr>
+<tr><td>"All tenants" finance report takes 40 min and slows every shard</td><td>Scatter-gather against every shard in business hours</td><td>Run at night, against replicas</td><td>CDC from all shards into an analytics DB (ClickHouse, BigQuery, Snowflake); report there</td></tr>
+<tr><td>Six engineers, 25 microservices; every feature touches five; deploys take a day</td><td>Y split done for fashion, not need</td><td>Freeze new services</td><td>Merge tightly coupled services into a modular monolith; split only on measured need ("distributed monolith", chapter 43)</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li><strong>Name the axis.</strong> "This is an X-axis change" or "this is Z" clarifies the problem you're solving and the new problems you're accepting.</li>
+<li><strong>X is cheap, Y is organizational, Z is about data.</strong> Use X freely, Y for team and fault isolation, Z only where data or writes demand it.</li>
+<li><strong>Choose the partition key with business input.</strong> The tenant, region or user boundary decides what's easy and what's hard, forever.</li>
+<li><strong>Plan for the hot partition.</strong> There is always a biggest customer.</li>
+<li><strong>Blast radius is a feature.</strong> Z-axis and cells let you say "an incident affects at most 5% of customers". That's a strong reliability story.</li>
+</ul>
+</div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>X-axis</div><div>Identical clones behind a load balancer. Scales compute; needs stateless apps; moves the bottleneck to the data tier.</div></div>
+  <div class="fc"><div>Y-axis</div><div>Split by function (noun or verb). Scales teams and isolates faults; adds network failures and distributed transactions.</div></div>
+  <div class="fc"><div>Z-axis</div><div>Split by data: tenant, region, hash or time. Scales writes and data size; adds routing, cross-shard queries and hot shards.</div></div>
+  <div class="fc"><div>Cell-based architecture</div><div>The whole stack copied into independent cells, each serving a subset of customers, to limit blast radius.</div></div>
+  <div class="fc"><div>Usual order</div><div>Scale up → X → Y (selectively) → Z (selectively). Every axis moves the bottleneck somewhere else.</div></div>
+  <div class="fc"><div>Danger of hash % N</div><div>Changing N moves almost every key. Use consistent hashing or a directory.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Explain the three axes of the Scale Cube with an example from an e-commerce site.</summary><div class="a">
+<ul>
+<li><strong>X (clone):</strong> run 10 identical copies of the storefront API behind a load balancer, sessions in Redis, plus read replicas for product queries. Handles more browse traffic.</li>
+<li><strong>Y (function):</strong> split into catalog, cart, checkout, payments, search and recommendations services. Search runs on Elasticsearch and scales separately; a recommendations outage doesn't stop checkout; teams deploy independently.</li>
+<li><strong>Z (data):</strong> shard orders by customer ID or region (EU orders in the EU for residency), so write throughput and storage grow beyond one database, and a shard failure hits only some customers.</li>
+</ul>
+<p>Each axis has a price: X moves load to the DB, Y brings distributed transactions and network failures, Z brings routing, cross-shard reporting and hot shards.</p>
+</div></details>
+<details class="q"><summary>Why does X-axis scaling of the app tier often expose the database as the bottleneck?</summary><div class="a">
+<p>Every clone needs all the data and talks to the same database. Doubling app instances doubles the potential concurrent queries and connections to one shared node. Once the DB saturates (CPU, IO, locks, connection count), adding clones adds contention instead of throughput, and the Universal Scalability Law says throughput can even drop.</p>
+<p>Mitigations in order: indexes and query fixes; a connection pooler (PgBouncer, ProxySQL) to cap concurrency; caching; read replicas (X-axis for the DB) for read-heavy load; then Z-axis partitioning when writes or data outgrow one node.</p>
+</div></details>
+<details class="q"><summary>What are the costs of Y-axis splitting? When is it worth it?</summary><div class="a">
+<p><strong>Costs:</strong> function calls become network calls (latency, partial failures, timeouts and retries); no single transaction across services, so sagas and outbox patterns; distributed tracing needed for debugging; more pipelines, dashboards and on-call rotations; contract versioning between teams. Get the boundaries wrong and you have a distributed monolith: every feature touches five services.</p>
+<p><strong>Worth it when:</strong> teams are blocked on each other in one codebase or deploy pipeline; one function has very different scaling or resource needs (CPU-heavy OCR, search); fault isolation matters (optional features must not take down checkout); or a part needs a different data store. A modular monolith with strict boundaries first is often the right stepping stone.</p>
+</div></details>
+<details class="q"><summary>How would you choose a partition key for a multi-tenant SaaS product?</summary><div class="a">
+<ol>
+<li><strong>Look at access patterns.</strong> In most B2B SaaS, almost every query is scoped to one tenant, so <code>tenant_id</code> keeps queries and transactions on a single shard.</li>
+<li><strong>Check the distribution.</strong> Tenants vary hugely in size. Hashing small tenants spreads them evenly; put the biggest on dedicated shards using a directory.</li>
+<li><strong>Consider compliance:</strong> data residency may force region as a first-level key (EU shard group), then tenant within it.</li>
+<li><strong>Plan the cross-tenant needs</strong> (billing, analytics, admin search): serve them from an analytics store fed by CDC, not scatter-gather.</li>
+<li><strong>Plan rebalancing:</strong> a directory or consistent hashing, not <code>hash % N</code>, so tenants can move one at a time.</li>
+</ol>
+<p>Get business input, because the key decides what's easy and hard forever.</p>
+</div></details>
+<details class="q"><summary>What is a cell-based architecture, and what problem does it solve?</summary><div class="a">
+<p>The entire stack (load balancers, app servers, caches, databases, queues) is copied into independent <strong>cells</strong>, each serving a fixed subset of customers. A thin routing layer maps each customer to a cell. Cells share as little as possible.</p>
+<p>It solves <strong>blast radius</strong>: a bad deploy, a poison message, a runaway tenant or an infrastructure failure affects only one cell's customers (say 5%), not everyone. It also gives a natural unit for scaling (add cells), for staged rollouts (deploy cell by cell) and for capacity testing. AWS has described using cells for this.</p>
+<p>Costs: a routing layer that must be very reliable, more infrastructure to operate, cross-cell operations and migrations of customers between cells, and some duplicated capacity.</p>
+</div></details>
+<details class="q"><summary>You have one customer that's 30% of your traffic. How does that affect your Z-axis design?</summary><div class="a">
+<p>Hashing that customer onto a shared shard guarantees a hot shard and makes them a noisy neighbour for everyone else on it. Instead:</p>
+<ul>
+<li>Use a <strong>directory</strong> so this customer gets a <strong>dedicated shard</strong> (or cell) sized for them, with its own replicas; everyone else is hashed across shared shards.</li>
+<li>If they outgrow even one dedicated node, shard <em>within</em> the tenant by a secondary key (account, region, time), accepting cross-shard queries for that tenant only.</li>
+<li>Add per-tenant rate limits and quotas so their spikes can't starve others, and per-tenant monitoring.</li>
+<li>Note the business risk: their outage is 30% of revenue, so their shard deserves stronger redundancy and careful, staged deploys.</li>
+</ul>
+</div></details>
+<details class="q"><summary>Give an example where combining all three axes is necessary.</summary><div class="a">
+<p>The invoice platform: OCR was CPU-heavy and slowed the web API, so it was split into a worker service behind a queue (<strong>Y</strong>), with ~40 workers sized by Little's Law. The web API was at 80% CPU at peak, so it was cloned to 4 instances behind a load balancer with sessions in Redis (<strong>X</strong>). The database grew 3 GB/day and the 10 largest tenants dominated load, so data was partitioned by tenant with big tenants on dedicated shards (<strong>Z</strong>).</p>
+<p>Any large e-commerce or SaaS platform looks like this: each service (Y) runs as many copies (X), and the services with large data or write volume are sharded (Z). One axis alone would just move the bottleneck.</p>
+</div></details>
+<details class="q"><summary>What are the risks of sharding by hash of tenant ID with hash % N?</summary><div class="a">
+<ul>
+<li><strong>Resharding is brutal:</strong> changing N remaps most keys (going 4 → 5 moves ~80%), forcing a huge data migration.</li>
+<li><strong>No control over placement:</strong> you can't move one big tenant to its own shard without an exception table.</li>
+<li><strong>Hot shards:</strong> hashing evens out tenant <em>counts</em>, not tenant <em>load</em>; one huge tenant makes its shard hot.</li>
+<li><strong>Hash choice matters:</strong> language-specific hashes (Java's <code>String.hashCode</code>) may differ across runtimes or versions; use a stable hash and <code>floorMod</code> to avoid negative indexes.</li>
+</ul>
+<p>Fixes: consistent hashing with virtual nodes (only ~1/N of keys move), or a directory (lookup table) that maps tenants to shards and lets you move them individually.</p>
+</div></details>
+</section>

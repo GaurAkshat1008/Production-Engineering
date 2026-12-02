@@ -1,0 +1,1361 @@
+<div class="callout key"><span class="lbl">In this phase</span><p>You will be able to threat model a feature with STRIDE, design authentication with sessions, JWTs, OAuth 2.0, OIDC and passkeys, build authorization and tenant isolation that hold in every layer, and recognise and fix each OWASP Top 10 risk in code review.</p></div>
+
+<div class="part-label">Chapter 44 · Threat Modeling</div>
+<section id="threat-modeling" data-toc="Threat modeling"><h2>Threat modeling</h2>
+
+<h3>The idea</h3>
+<p>Threat modeling is a structured habit of asking four questions before and while you build: <strong>What are we building? What can go wrong? What are we going to do about it? Did we do a good job?</strong> The four-question framing comes from Adam Shostack and is the one most teams use.</p>
+<p>In practice you draw how data moves through the system, mark the places where it crosses a <em>trust boundary</em> (internet into your API, your service out to a vendor), and walk a checklist such as STRIDE at each point. Then you rank what you found and pick mitigations.</p>
+<p>It is cheap: often one or two hours at a whiteboard. And it finds the flaws no scanner will catch, such as "any tenant can read another tenant's invoices by changing the ID in the URL".</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Before buying locks, a sensible homeowner walks around the house. Where can someone get in: doors, windows, the garage? What is valuable: jewellery, passports? Who has keys: family, the cleaner, a neighbour? What is likely (an open ground-floor window) and what is not (a tunnel)? Then they spend where it matters: a good lock on the back door and a safe for the passports, not a moat. Threat modeling is that walk-around for software.</p></div>
+
+<h3>How the parts connect</h3>
+<p>The running example is an invoice-upload feature for a restaurant platform: users upload supplier PDFs, a worker runs OCR through an external API, and results go to an invoices database and sometimes to the customer's ERP by webhook. The boxes are trust boundaries.</p>
+<pre class="mermaid">
+flowchart LR
+  subgraph NET["Untrusted: internet"]
+    U[Restaurant user browser]
+    X[Attacker]
+  end
+  subgraph EDGE["Boundary 1: edge"]
+    W["CDN / WAF"]
+  end
+  subgraph VPC["Boundary 2: our VPC"]
+    API[Invoice API] --> Q[Queue] --> OCR[OCR worker]
+    API --> DB[(Invoices DB)]
+  end
+  subgraph TP["Boundary 3: third parties"]
+    S3[Object storage]
+    EXT["External OCR / AI API"]
+    ERP[Customer ERP]
+  end
+  U --> W --> API
+  X -.-> W
+  U -- "upload via pre-signed URL" --> S3
+  OCR --> EXT
+  API -- webhook --> ERP
+</pre>
+
+<h3>When to threat model</h3>
+<ul>
+<li><strong>At design time</strong> for any feature touching auth, money, personal data, file uploads, external integrations or multi-tenancy.</li>
+<li><strong>When the architecture changes</strong>: a new third party, a new data store, a new public endpoint.</li>
+<li><strong>Periodically</strong> for critical systems.</li>
+<li><strong>After incidents</strong>: "what else could fail this way?"</li>
+</ul>
+<div class="callout tip"><span class="lbl">Tip</span><p>Light and frequent beats heavy and rare. Many teams simply add a "Threat model" section to the design-doc template.</p></div>
+
+<h3>Step 1: what are we building? Draw the data flow diagram</h3>
+<div class="tbl"><table><thead><tr><th>DFD element</th><th>Examples</th></tr></thead><tbody>
+<tr><td>External entities</td><td>Users, partner systems, attackers</td></tr>
+<tr><td>Processes</td><td>Services, functions, workers</td></tr>
+<tr><td>Data stores</td><td>Databases, buckets, caches, queues</td></tr>
+<tr><td>Data flows</td><td>Arrows for HTTP calls, messages, file transfers, labelled with what they carry</td></tr>
+<tr><td>Trust boundaries</td><td>Dashed boxes where the level of trust changes: internet ↔ edge, edge ↔ internal network, our account ↔ third party, tenant A ↔ tenant B, user role ↔ admin role</td></tr>
+</tbody></table></div>
+<p>Also write down the <strong>assets</strong> (what is valuable: invoices, bank details, credentials, the availability of ordering) and the <strong>actors</strong> (anonymous visitor, authenticated user, tenant admin, platform admin, support staff, partner system, insider).</p>
+<div class="callout key"><span class="lbl">Key idea</span><p>Most threats live where a data flow crosses a trust boundary. Spend your attention there first.</p></div>
+
+<div class="quiz" data-id="tm-boundary">
+  <p class="qq">Which of these is <em>not</em> a trust boundary in a typical multi-tenant SaaS?</p>
+  <ol>
+    <li>The edge where internet traffic enters your API</li>
+    <li>The line between tenant A's data and tenant B's data</li>
+    <li data-correct>Two functions inside the same service process calling each other</li>
+    <li>Your service calling an external OCR vendor</li>
+  </ol>
+  <div class="why"><p>A trust boundary is where the level of trust changes. Two functions in one process run with the same identity and privileges, so nothing changes between them. Tenant ↔ tenant is easy to miss because both sides are "authenticated users", but they must never see each other's data, so it is a boundary.</p></div>
+</div>
+
+<h3>Step 2: what can go wrong? STRIDE</h3>
+<p>STRIDE was created at Microsoft by Loren Kohnfelder and Praerit Garg in 1999. Each letter is a threat category, and each one breaks a specific security property.</p>
+<div class="tbl"><table><thead><tr><th>Threat</th><th>Violates</th><th>Question to ask</th><th>Web API example</th></tr></thead><tbody>
+<tr><td><strong>S</strong>poofing</td><td>Authentication</td><td>Can someone pretend to be someone or something else?</td><td>Forged JWT; webhook from a fake sender; DNS hijack</td></tr>
+<tr><td><strong>T</strong>ampering</td><td>Integrity</td><td>Can data be changed in transit or at rest?</td><td>Changing the amount in a request; editing an uploaded file after it was validated</td></tr>
+<tr><td><strong>R</strong>epudiation</td><td>Non-repudiation</td><td>Can someone deny an action and we can't prove otherwise?</td><td>Admin approves a payment and there is no audit log</td></tr>
+<tr><td><strong>I</strong>nformation disclosure</td><td>Confidentiality</td><td>Can data leak to the wrong party?</td><td>Tenant A reads tenant B's invoice (IDOR); secrets in logs; public bucket</td></tr>
+<tr><td><strong>D</strong>enial of service</td><td>Availability</td><td>Can someone make it unavailable?</td><td>Huge uploads; expensive search queries; zip bombs</td></tr>
+<tr><td><strong>E</strong>levation of privilege</td><td>Authorization</td><td>Can someone gain rights they shouldn't have?</td><td>Normal user calls an admin endpoint; container escape; SSRF to cloud metadata</td></tr>
+</tbody></table></div>
+<p>Walk every element and flow of the DFD and ask the six questions. A common shortcut, <strong>STRIDE-per-element</strong>:</p>
+<ul>
+<li>Processes: all six.</li>
+<li>Data stores: mostly T, R, I, D.</li>
+<li>Data flows: T, I, D.</li>
+<li>External entities: S and R.</li>
+</ul>
+
+<div class="sort" data-id="stride-sort" data-title="Which STRIDE category?" data-bins="Spoofing|Tampering|Repudiation|Disclosure">
+  <p>Put each threat in its STRIDE bin. (Denial of service and elevation of privilege get their own quiz below.)</p>
+  <ul>
+    <li data-bin="Spoofing">A webhook arrives claiming to be from your payment provider, but nobody checks its signature<span class="note">Pretending to be a trusted sender breaks authentication.</span></li>
+    <li data-bin="Spoofing">An API accepts a JWT signed with <code>alg: none</code><span class="note">An unsigned token lets anyone claim any identity.</span></li>
+    <li data-bin="Tampering">A client changes <code>"amount": 500</code> to <code>5</code> in the checkout request<span class="note">Modifying data in transit breaks integrity.</span></li>
+    <li data-bin="Tampering">A file is swapped in the bucket after the virus scan passed<span class="note">Changing data at rest after validation is tampering.</span></li>
+    <li data-bin="Repudiation">An approver says "I never approved that invoice" and there is no audit trail<span class="note">No proof of who did what: non-repudiation fails.</span></li>
+    <li data-bin="Disclosure">Stack traces with database passwords are returned in 500 responses<span class="note">Secrets leak to the wrong party: confidentiality.</span></li>
+    <li data-bin="Disclosure">Changing <code>/invoices/1041</code> to <code>/invoices/1042</code> shows another company's invoice<span class="note">IDOR leaks data across tenants.</span></li>
+  </ul>
+</div>
+
+<div class="quiz" data-id="tm-stride-de">
+  <p class="qq">An image importer fetches <code>http://169.254.169.254/</code> and hands an attacker the server's cloud credentials. Which STRIDE category fits best?</p>
+  <ol>
+    <li>Denial of service</li>
+    <li>Repudiation</li>
+    <li data-correct>Elevation of privilege</li>
+    <li>Tampering</li>
+  </ol>
+  <div class="why"><p>The attacker gains the server's own rights (its IAM role) that they were never granted: elevation of privilege. There is information disclosure too, but the damage comes from the new privileges. Denial of service would be something like a 4 GB upload that ties up every worker.</p></div>
+</div>
+
+<h4>Other approaches</h4>
+<div class="tbl"><table><thead><tr><th>Method</th><th>What it is</th></tr></thead><tbody>
+<tr><td>Attack trees (Bruce Schneier, 1999)</td><td>Root is the attacker's goal ("read another tenant's invoices"); children are ways to achieve it, recursively.</td></tr>
+<tr><td>LINDDUN</td><td>Privacy threats: linking, identifying, non-repudiation, detecting, data disclosure, unawareness, non-compliance.</td></tr>
+<tr><td>PASTA</td><td>Risk-centric, seven stages; for heavier processes.</td></tr>
+<tr><td>Kill chain / MITRE ATT&amp;CK</td><td>Catalogue of real attacker tactics and techniques; helps you think like an attacker and plan detection.</td></tr>
+<tr><td>Abuse cases / misuse stories</td><td>"As a malicious supplier, I want to upload a PDF that runs code on the OCR worker."</td></tr>
+<tr><td>Elevation of Privilege card game</td><td>Microsoft's card game that makes sessions engaging and teaches STRIDE.</td></tr>
+</tbody></table></div>
+
+<h3>Step 3: what will we do about it?</h3>
+<p>For each threat, pick one response:</p>
+<div class="tbl"><table><thead><tr><th>Response</th><th>Meaning</th><th>Example</th></tr></thead><tbody>
+<tr><td>Mitigate</td><td>Add a control</td><td>Authentication, authorization checks, input validation, encryption, rate limits, sandboxing</td></tr>
+<tr><td>Eliminate</td><td>Remove the feature or the data</td><td>Don't store card numbers at all; use the payment provider's tokenisation</td></tr>
+<tr><td>Transfer</td><td>Make someone else responsible</td><td>A managed service or insurance. Responsibility moves; the risk does not vanish.</td></tr>
+<tr><td>Accept</td><td>Document the risk and why</td><td>With a named owner and a review date</td></tr>
+</tbody></table></div>
+<p><strong>Rank</strong> so effort goes to the worst threats. The simple method works: <strong>likelihood × impact</strong> on a 1 to 3 or 1 to 5 scale, tied to business impact (breach, financial loss, fines, downtime). DREAD (Damage, Reproducibility, Exploitability, Affected users, Discoverability) is another scheme, but Microsoft itself moved away from it because the scores were too subjective.</p>
+
+<div class="quiz" data-id="tm-transfer">
+  <p class="qq">You move invoice OCR to a managed vendor and sign a contract. Which statement is true?</p>
+  <ol>
+    <li>The risk of invoice data leaking is now eliminated</li>
+    <li data-correct>You transferred some responsibility, but the risk to your customers still exists and needs controls such as a DPA and data minimisation</li>
+    <li>You accepted the risk, so it needs no owner</li>
+    <li>Transferring is the same as mitigating</li>
+  </ol>
+  <div class="why"><p>Transfer moves responsibility, not the risk itself. If the vendor leaks data, your customers are still harmed and you still answer to them. "Eliminate" would mean not sending the data at all. "Accept" still needs an owner and a review date.</p></div>
+</div>
+
+<h3>Step 4: did we do a good job?</h3>
+<ul>
+<li>Every high-risk threat has a mitigation, a ticket and an owner.</li>
+<li>Mitigations are tested: authorization unit tests, security tests, penetration tests, abuse-case tests in CI.</li>
+<li>The model is revisited when the design changes.</li>
+<li>Artifacts live next to the code: <code>threatmodel.yaml</code>, OWASP pytm, Threagile.</li>
+</ul>
+
+<h3>High-value threats to always check</h3>
+<ol>
+<li><strong>Broken object-level authorization (IDOR)</strong>: can a user reach an object by changing its ID? The top risk in the OWASP API Security Top 10.</li>
+<li><strong>Tenant isolation</strong>: is every query scoped by tenant? Caches keyed by tenant? Background jobs carrying tenant context?</li>
+<li><strong>SSRF</strong>: does any feature fetch a user-supplied URL (webhooks, image import, PDF renderers)?</li>
+<li><strong>File upload abuse</strong>: malware, oversized files, polyglot files, path traversal in filenames, parser bugs in OCR or image libraries.</li>
+<li><strong>Secrets exposure</strong>: in logs, error messages, client bundles, CI output, repositories.</li>
+<li><strong>Admin and support tooling</strong>: often the weakest part. Powerful, less tested, sometimes exposed.</li>
+<li><strong>Third-party compromise</strong>: what if the OCR vendor or an npm package turns malicious?</li>
+<li><strong>Business-logic abuse</strong>: negative quantities, coupon stacking, replayed approvals, race conditions on balances.</li>
+</ol>
+
+<div class="quiz" data-id="tm-scanner">
+  <p class="qq">Why does threat modeling find problems that SAST and dependency scanners miss?</p>
+  <ol>
+    <li>Because scanners don't support modern languages</li>
+    <li>Because threat modeling runs in production</li>
+    <li data-correct>Because many serious flaws are design and business-logic gaps, such as a missing tenant check, which look like perfectly valid code</li>
+  </ol>
+  <div class="why"><p>A query <code>SELECT * FROM invoices WHERE id = $1</code> is parameterised and has no known-bad pattern, so a scanner is happy. Only a human asking "who is allowed to read this?" sees that the tenant filter is missing. Scanners find library and pattern bugs; humans find design flaws.</p></div>
+</div>
+
+<h3>Worked example: threat model for invoice upload and OCR</h3>
+<p>Illustrative, using the diagram above.</p>
+<p><strong>Assets:</strong> invoice PDFs (supplier bank details and prices, confidential per tenant), extracted data, the OCR API key, availability of invoice processing.<br><strong>Actors:</strong> restaurant users (authenticated, tenant-scoped), supplier users (limited portal), platform support staff, anonymous attackers, a compromised third party.</p>
+<details class="try"><summary>Try it yourself first: list threats for the API, the upload, the OCR worker, the webhook and approvals, then reveal</summary>
+<div class="tbl"><table><thead><tr><th>#</th><th>Element / flow</th><th>STRIDE</th><th>Threat</th><th>L / I</th><th>Mitigation</th></tr></thead><tbody>
+<tr><td>1</td><td>API <code>GET /invoices/{id}</code></td><td>I, E</td><td>IDOR: user changes the ID to read another tenant's invoice</td><td>High / High</td><td>Check <code>WHERE tenant_id = :caller_tenant AND id = :id</code>; random UUIDs as defence in depth; automated two-tenant tests</td></tr>
+<tr><td>2</td><td>Pre-signed upload URL</td><td>T, E</td><td>Client uploads to an arbitrary key and overwrites another tenant's file</td><td>Med / High</td><td>Server chooses the key (including tenant ID); URL scoped to that exact key; short expiry; content-type constraint</td></tr>
+<tr><td>3</td><td>Uploaded file → OCR worker</td><td>E, D</td><td>Malicious PDF exploits the parser; decompression bomb</td><td>Med / High</td><td>Validate magic bytes and size; scan; sandboxed container (network only to OCR API, read-only FS, seccomp, non-root); resource limits</td></tr>
+<tr><td>4</td><td>Worker → external OCR API</td><td>I</td><td>Vendor retains or leaks invoice data</td><td>Med / Med</td><td>DPA with vendor; data minimisation; region choice; retention limits in contract; per-tenant opt-out</td></tr>
+<tr><td>5</td><td>OCR API key</td><td>I, S</td><td>Key leaked in logs or repo; attacker burns quota or reads data</td><td>Med / Med</td><td>Secrets manager; rotation; least-privilege key; log redaction; secret scanning</td></tr>
+<tr><td>6</td><td>Webhook to customer ERP</td><td>S, I</td><td>SSRF: tenant sets the ERP URL to an internal service</td><td>Med / High</td><td>URL allowlist rules; block private IP ranges after DNS resolution; egress proxy; no redirects</td></tr>
+<tr><td>7</td><td>Approvals</td><td>R</td><td>Approver denies approving a fraudulent invoice</td><td>Med / Med</td><td>Immutable audit log (who, what, when, from where); signed events; retention</td></tr>
+<tr><td>8</td><td>Upload endpoint</td><td>D</td><td>Flood of uploads exhausts the OCR budget</td><td>Med / Med</td><td>Per-tenant rate limits and quotas; queue with concurrency limits; cost alerts</td></tr>
+<tr><td>9</td><td>Support admin panel</td><td>E, I</td><td>Staff browse any tenant's data without reason</td><td>Low / High</td><td>Just-in-time access with approval; access logging; customer-visible access logs; MFA</td></tr>
+<tr><td>10</td><td>Bank details change</td><td>T, S</td><td>Attacker or malicious supplier changes the bank account to redirect payments</td><td>Med / High</td><td>Out-of-band verification (penny drop plus confirmation to the previous contact); cooling-off period; alerts</td></tr>
+</tbody></table></div>
+<p><strong>Action items:</strong> cross-tenant authorization test suite (row 1), upload key policy (2), sandboxed OCR worker (3), egress proxy and SSRF filter (6), audit log service (7), bank-change verification workflow (10). <strong>Accepted risk:</strong> vendor processing (4), covered by a DPA and reviewed yearly.</p>
+</details>
+
+<h4>The single most important mitigation, as code</h4>
+<p>Every data access goes through a repository that <em>requires</em> tenant context (TypeScript):</p>
+<pre><code>export class InvoiceRepo {
+  constructor(private db: Db) {}
+  async getById(ctx: { tenantId: string; userId: string }, id: string) {
+    const row = await this.db.oneOrNone(
+      "SELECT * FROM invoices WHERE tenant_id = $1 AND id = $2", [ctx.tenantId, id]);
+    if (!row) throw new NotFound();   // same answer for "doesn't exist" and "not yours"
+    return row;
+  }
+}</code></pre>
+<p>A cross-tenant test that runs in CI (pytest):</p>
+<pre><code>def test_user_cannot_read_other_tenants_invoice(client, tenant_a_user, tenant_b_invoice):
+    r = client.get(f"/v1/invoices/{tenant_b_invoice.id}", headers=auth(tenant_a_user))
+    assert r.status_code == 404</code></pre>
+<p>An SSRF guard for user-supplied URLs (Go). It checks the resolved IPs, then connects to the vetted IP rather than the hostname, so a DNS rebind between check and use can't sneak in:</p>
+<pre><code>func safeDial(ctx context.Context, network, addr string) (net.Conn, error) {
+    host, port, _ := net.SplitHostPort(addr)
+    ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+    if err != nil { return nil, err }
+    for _, ip := range ips {
+        if ip.IP.IsLoopback() || ip.IP.IsPrivate() || ip.IP.IsLinkLocalUnicast() || ip.IP.IsUnspecified() {
+            return nil, fmt.Errorf("blocked address %s", ip.IP)
+        }
+    }
+    return (&amp;net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network,
+        net.JoinHostPort(ips[0].IP.String(), port))
+}
+var webhookClient = &amp;http.Client{
+    Transport:     &amp;http.Transport{DialContext: safeDial},
+    CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+    Timeout:       8 * time.Second,
+}</code></pre>
+<p>Threat model as code with OWASP pytm, so it lives in the repo and is reviewed like code:</p>
+<pre><code>from pytm import TM, Actor, Server, Datastore, Dataflow, Boundary
+tm = TM("Invoice upload"); tm.description = "Upload, OCR and approval of supplier invoices"
+internet, vpc = Boundary("Internet"), Boundary("VPC")
+user = Actor("Restaurant user"); user.inBoundary = internet
+api = Server("Invoice API"); api.inBoundary = vpc
+db = Datastore("Invoices DB"); db.inBoundary = vpc; db.isEncrypted = True
+Dataflow(user, api, "GET /invoices/{id}").protocol = "HTTPS"
+Dataflow(api, db, "SQL query scoped by tenant")
+tm.process()   # generates DFDs and a threat report from built-in rules</code></pre>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Type</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Whiteboard / Miro / draw.io</td><td>Diagramming</td><td>Fast, collaborative, zero setup</td><td>No automation</td><td>Most sessions</td></tr>
+<tr><td>Microsoft Threat Modeling Tool</td><td>Desktop DFD + STRIDE</td><td>Generates threats from diagrams</td><td>Windows-only, Azure-centric templates</td><td>Microsoft shops</td></tr>
+<tr><td>OWASP Threat Dragon</td><td>Open-source web/desktop</td><td>Free, STRIDE/LINDDUN, JSON models in git</td><td>Basic automation</td><td>Free, versioned models</td></tr>
+<tr><td>OWASP pytm / Threagile</td><td>Threat model as code</td><td>Version control, CI, generated reports</td><td>Learning curve; rule coverage varies</td><td>Engineering-heavy teams</td></tr>
+<tr><td>IriusRisk / ThreatModeler / SD Elements</td><td>Commercial platforms</td><td>Threat and control libraries, compliance mapping, workflows</td><td>Cost, process weight</td><td>Large organisations, compliance needs</td></tr>
+<tr><td>MITRE ATT&amp;CK</td><td>Knowledge base</td><td>Real attacker techniques</td><td>Not a modeling tool</td><td>Enriching threat lists, detection planning</td></tr>
+<tr><td>Elevation of Privilege cards</td><td>Workshop aid</td><td>Engaging, teaches STRIDE</td><td>Not documentation</td><td>Training, team sessions</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="tm-ssrf" data-title="Cloud credentials used from an unknown IP">
+  <div class="step" data-step="start">
+    <p>09:40. Your cloud security alert fires: the IAM role of the <code>image-importer</code> service is making <code>s3:ListBuckets</code> calls from an IP outside your network. Importer access logs show requests to <code>http://169.254.169.254/latest/meta-data/iam/security-credentials/</code> triggered by "import image from URL". What do you do first?</p>
+    <button data-go="rotate">Disable the import feature, rotate the role's credentials and block metadata access from the importer</button>
+    <button data-go="waf">Add a WAF rule blocking the string <code>169.254.169.254</code> in request bodies</button>
+    <button data-go="watch">Keep watching to learn what the attacker is after before acting</button>
+  </div>
+  <div class="step" data-step="waf" data-end="bad"><p>The attacker switches to a hostname that resolves to that address, a redirect from their own server, or another encoding of the IP. String matching on input can't stop SSRF, and meanwhile the stolen credentials are still valid. Contain first: kill the feature and rotate.</p></div>
+  <div class="step" data-step="watch" data-end="bad"><p>Every minute the stolen temporary credentials stay valid, data can be listed and copied. Observing an active credential theft is not a plan; containment comes first, and the logs will still be there for the investigation.</p></div>
+  <div class="step" data-step="rotate">
+    <p>The feature is off, credentials rotated, and the attacker's calls now fail. Root cause: the importer fetched any URL from inside the VPC and the instance used IMDSv1, which returns credentials to a plain GET. What is the lasting fix?</p>
+    <button data-go="good">Enforce IMDSv2, route the importer through an egress proxy with an allowlist, use an SSRF-safe client that blocks private ranges after DNS resolution and disables redirects, and add "fetch a URL" to the threat model checklist</button>
+    <button data-go="regex">Validate the URL with a regex that rejects private IP addresses, then re-enable</button>
+    <button data-go="drop">Remove the feature permanently</button>
+  </div>
+  <div class="step" data-step="good" data-end="good"><p>Defence in depth: IMDSv2 needs a session token obtained with a PUT, which most SSRF paths can't do; the egress proxy limits where the importer can go at all; the safe client checks the IP it actually connects to; and the checklist stops the next "fetch a URL" feature from repeating this. Also review CloudTrail for what the credentials touched and follow your breach process.</p></div>
+  <div class="step" data-step="regex" data-end="meh"><p>Better than nothing, but a regex on the URL string checks the name, not the IP you end up connecting to. DNS rebinding, redirects and alternate IP encodings get past it. Check after resolution, connect to the vetted IP, and add network-level controls.</p></div>
+  <div class="step" data-step="drop" data-end="meh"><p>Eliminating the feature is a legitimate response, and it does remove this path. But product will want it back, and other features (webhooks, PDF renderers) have the same shape. Without platform fixes like IMDSv2 and an egress proxy, the next one repeats the incident.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Incident</th><th>What you see</th><th>Why</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>IDOR across tenants</td><td>A researcher reports that incrementing an invoice ID returns other companies' invoices</td><td>Endpoint fetched by ID only; the tenant check lived in the UI</td><td>Deploy a server-side tenant check; review logs for exploitation; follow breach-notification duties (ch 51)</td><td>Mandatory tenant-scoped data layer; automated cross-tenant tests on every endpoint; object-level authz in the checklist</td></tr>
+<tr><td>SSRF via image import</td><td>Cloud credentials used from an unknown IP; requests to <code>169.254.169.254</code></td><td>Importer fetched any URL from inside the VPC; IMDSv1 returned credentials</td><td>Rotate credentials; block metadata; disable the feature</td><td>IMDSv2; egress proxy with allowlists; SSRF-safe client; threat model every URL fetch</td></tr>
+<tr><td>Malicious file crashes OCR</td><td>OCR workers repeatedly OOMKilled; backlog grows</td><td>Crafted PDF with huge embedded images (decompression bomb)</td><td>Quarantine the file; skip it via the DLQ</td><td>Size and page-count limits before processing; resource limits; sandboxing; per-tenant concurrency limits</td></tr>
+<tr><td>Support tool snooping</td><td>Audit finds an agent viewed a celebrity restaurant group's data with no ticket</td><td>Support panel had permanent read access to all tenants</td><td>Revoke access; HR and legal process</td><td>Just-in-time, ticket-linked access with expiry; access logs visible to security and customers; quarterly review</td></tr>
+<tr><td>Bank detail change fraud</td><td>Supplier never paid; bank account changed a week earlier</td><td>Supplier account phished; bank details editable without verification</td><td>Freeze payments to the new account; contact the bank; recover funds</td><td>MFA for suppliers; out-of-band verification with cooling-off; alerts to previous contacts; threat model financial-change flows</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Make threat modeling a normal part of design, not a security-team ceremony. Fifteen minutes on a DFD with STRIDE catches the worst issues.</li>
+<li>Focus on trust boundaries and business logic. Scanners find library bugs; humans find design flaws.</li>
+<li>Prioritise by business impact and track mitigations like any other engineering work.</li>
+<li>Turn mitigations into guardrails and tests (tenant-scoped repositories, SSRF-safe clients, upload policies) so they can't regress.</li>
+<li>Include the unglamorous parts: admin tools, support access, CI/CD, third-party integrations.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>The four questions</div><div>What are we building? What can go wrong? What will we do about it? Did we do a good job?</div></div>
+  <div class="fc"><div>Trust boundary</div><div>A place where the level of trust changes: internet to edge, our VPC to a vendor, tenant A to tenant B, user to admin. Most threats live where flows cross one.</div></div>
+  <div class="fc"><div>STRIDE</div><div>Spoofing, Tampering, Repudiation, Information disclosure, Denial of service, Elevation of privilege. Each breaks one property: authn, integrity, non-repudiation, confidentiality, availability, authz.</div></div>
+  <div class="fc"><div>Ranking threats</div><div>Likelihood × impact on a small scale, tied to business harm. DREAD exists but is subjective.</div></div>
+  <div class="fc"><div>Four responses</div><div>Mitigate (add a control), eliminate (drop the feature or data), transfer (move responsibility, not risk), accept (documented, owned, reviewed).</div></div>
+  <div class="fc"><div>Always check</div><div>IDOR, tenant isolation, SSRF, file uploads, secrets exposure, admin and support tools, third-party compromise, business-logic abuse.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>What is threat modeling, and when would you do it?</summary><div class="a">
+<p>A structured way to find design-level security problems by answering four questions: what are we building, what can go wrong, what will we do about it, and did we do a good job. Concretely: draw a data flow diagram, mark trust boundaries, enumerate threats per element with STRIDE, rank by likelihood × impact, and assign mitigations with owners and tests.</p>
+<p>When: at design time for anything touching auth, money, personal data, uploads, integrations or multi-tenancy; when the architecture changes; periodically for critical systems; and after incidents. Keep it light (a design-doc section, an hour at a whiteboard) so it happens often.</p>
+</div></details>
+<details class="q"><summary>Explain each letter of STRIDE with an example from a web API.</summary><div class="a">
+<ul>
+<li><strong>Spoofing</strong> (authentication): a forged or unverified JWT; a webhook from a fake sender.</li>
+<li><strong>Tampering</strong> (integrity): changing the price or amount in a request body; altering an uploaded file after validation.</li>
+<li><strong>Repudiation</strong>: an admin approves a refund and denies it later; there is no audit log to prove it.</li>
+<li><strong>Information disclosure</strong> (confidentiality): IDOR returning another tenant's record; secrets in logs; a public bucket.</li>
+<li><strong>Denial of service</strong> (availability): unbounded page sizes, huge uploads, expensive search queries.</li>
+<li><strong>Elevation of privilege</strong> (authorization): a normal user calling <code>/admin/export</code>; SSRF reaching cloud metadata credentials.</li>
+</ul>
+<p>Tip: mention STRIDE-per-element (processes get all six; stores T, R, I, D; flows T, I, D; external entities S, R).</p>
+</div></details>
+<details class="q"><summary>What is a trust boundary? Give three examples in a typical SaaS system.</summary><div class="a">
+<p>A line where the level of trust changes, so data crossing it must be authenticated, validated or authorized. Examples: (1) internet → your edge/API; (2) your service → a third-party API or bucket (and back: their responses aren't trustworthy either); (3) tenant A ↔ tenant B within shared infrastructure; also user ↔ admin roles, and edge ↔ internal network. Most threats cluster where flows cross these lines, so that is where you look first.</p>
+</div></details>
+<details class="q"><summary>How do you prioritise the threats you find?</summary><div class="a">
+<p>Score likelihood × impact on a simple 1 to 3 or 1 to 5 scale, and express impact in business terms: data breach, financial loss, regulatory fines, downtime. Fix high/high items before shipping; schedule medium ones with owners; formally accept low ones with a review date. I avoid elaborate schemes like DREAD because the scores are subjective and invite debate rather than action. Then track mitigations as normal tickets and turn the important ones into tests so they can't regress.</p>
+</div></details>
+<details class="q"><summary>Threat model a feature that lets users import a product image from a URL.</summary><div class="a">
+<p><strong>DFD:</strong> user → API (URL) → fetcher worker → arbitrary internet host; fetched bytes → image processing → object storage → CDN. Boundaries: internet/API, our VPC/arbitrary external hosts, tenant/tenant in storage.</p>
+<ul>
+<li><strong>SSRF (E, I):</strong> URL points at <code>169.254.169.254</code>, <code>localhost</code> or internal services. Mitigate: SSRF-safe client that resolves DNS, blocks private/loopback/link-local ranges and connects to the vetted IP; no redirects (or re-check each hop); egress proxy with allowlist; IMDSv2; don't return raw responses or detailed errors.</li>
+<li><strong>DoS:</strong> huge or slow responses, decompression bombs. Mitigate: size caps, timeouts, pixel limits, resource-limited workers, per-tenant quotas.</li>
+<li><strong>Malicious content (E):</strong> image-parser exploits, polyglots. Mitigate: validate magic bytes, re-encode images, sandboxed worker.</li>
+<li><strong>Tampering / disclosure in storage:</strong> server chooses the object key with a tenant prefix.</li>
+<li><strong>Abuse:</strong> using us as a proxy to scan or attack others. Mitigate: rate limits, logging.</li>
+</ul>
+</div></details>
+<details class="q"><summary>How would you ensure tenant isolation is never broken by a new endpoint?</summary><div class="a">
+<p>Make the safe path the only path. Tenant ID comes from the verified token, never from the client. All data access goes through repositories that require a tenant context, so an unscoped query is hard to write. Add PostgreSQL row-level security (forced, with a non-owner app role) as a second layer. In CI, run automated two-tenant tests against every route (enumerate routes, try tenant A's credentials on tenant B's objects, expect 404), and add lint or SAST rules flagging raw queries without a tenant predicate. Extend the same discipline to caches, queues, search and storage, and keep object-level authorization on the threat-model checklist.</p>
+</div></details>
+<details class="q"><summary>What's the difference between mitigating, transferring and accepting a risk?</summary><div class="a">
+<p><strong>Mitigate:</strong> add a control that reduces likelihood or impact (auth checks, validation, encryption, rate limits). <strong>Transfer:</strong> shift responsibility to another party, through a managed service, contract or insurance; the risk still exists and can still hurt you and your users. <strong>Accept:</strong> consciously live with it, documented, with an owner, a reason and a review date. A fourth option, <strong>eliminate</strong>, removes the feature or data entirely (for example, never storing card numbers).</p>
+</div></details>
+<details class="q"><summary>Why are admin and support tools often high-risk?</summary><div class="a">
+<p>They are the most powerful surfaces (cross-tenant read, impersonation, refunds, exports) yet get the least attention: built quickly, less tested, sometimes exposed on the internet, and often granting permanent broad access. Insiders or a compromised staff account can abuse them, and they are rarely threat modeled. Fixes: just-in-time, ticket-linked access with expiry; MFA (ideally phishing-resistant); full access logging visible to security and customers; separate deployment or network; least-privilege roles; quarterly reviews.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 45 · Authentication: Sessions, JWT, OAuth 2.0, OIDC, SSO and Passkeys</div>
+<section id="authentication" data-toc="Authentication"><h2>Authentication: sessions, JWT, OAuth, OIDC and passkeys</h2>
+
+<h3>The idea</h3>
+<p>Authentication answers <strong>"who are you?"</strong>: proving a user, device or service is who it claims to be. (Authorization, "what may you do?", is the next chapter.)</p>
+<p>The user proves identity once, with a password, a passkey, a one-time code or by signing in through another identity provider. The system then issues something that stands for that proof on later requests: a <strong>session ID</strong> stored server-side, or a <strong>signed token</strong> such as a JWT.</p>
+<p>Around that core sit four standards. <strong>OAuth 2.0</strong> lets an application get limited access on a user's behalf. <strong>OpenID Connect (OIDC)</strong> builds sign-in on top of OAuth. <strong>SSO</strong> lets one login work across many apps. <strong>Passkeys</strong> replace passwords with phishing-resistant public-key cryptography.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span>
+<ul>
+<li>At a conference entrance you show your passport: <strong>authentication with a credential</strong>.</li>
+<li>You get a wristband so you don't show the passport at every door. A <strong>session</strong> is a wristband with a number staff check against a list at the desk: it can be cancelled instantly. A <strong>JWT</strong> is a laminated badge with your name, role and expiry printed on it and a hologram: any door can check the hologram without calling the desk, but a lost badge works until it expires.</li>
+<li><strong>OAuth</strong> is the valet key: it starts the car and opens the boot, not the glovebox. Limited, revocable access for a third party.</li>
+<li><strong>SSO</strong> is the pass that also gets you into partner events across town.</li>
+<li><strong>Passkeys</strong> are a fingerprint scan that only works at this conference's real doors. A fake door captures nothing useful.</li>
+</ul></div>
+
+<h3>How the parts connect</h3>
+<p>The OIDC authorization code flow with PKCE, using a backend-for-frontend (BFF) that holds the tokens so the browser never sees them:</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant B as Browser
+  participant A as App (BFF)
+  participant I as Identity provider
+  participant R as Resource API
+  B->>A: Open app, not signed in
+  A->>B: Redirect to IdP /authorize (state, nonce, PKCE challenge)
+  B->>I: User signs in (password + MFA or passkey)
+  I->>B: Redirect back with code + state
+  B->>A: code + state
+  A->>I: POST /token (code + PKCE verifier + client auth)
+  I->>A: ID token + access token + refresh token
+  A->>B: Validate ID token, set session cookie
+  B->>A: Request with session cookie
+  A->>R: Call with Bearer access token
+  R->>R: Verify signature via cached JWKS, aud, exp, scopes
+</pre>
+
+<h3>Proving identity: factors</h3>
+<div class="tbl"><table><thead><tr><th>Factor</th><th>Examples</th></tr></thead><tbody>
+<tr><td>Something you know</td><td>Password, PIN</td></tr>
+<tr><td>Something you have</td><td>Phone (TOTP app, push), security key, passkey on a device</td></tr>
+<tr><td>Something you are</td><td>Fingerprint, face. Usually unlocks a device-bound key; the biometric is not sent to the server.</td></tr>
+</tbody></table></div>
+<p><strong>MFA</strong> combines factors. Not all MFA is equal: <strong>phishing-resistant MFA</strong> (FIDO2/WebAuthn security keys and passkeys) is far stronger than SMS codes (vulnerable to SIM swaps and phishing) or TOTP (can be phished in real time by a proxy site).</p>
+
+<h3>Passwords done right, if you must store them</h3>
+<ul>
+<li>Hash with a <strong>slow, salted password hash</strong>: Argon2id (OWASP's first choice), scrypt or bcrypt; PBKDF2 when FIPS compliance demands it. Never plain SHA-256, never reversible encryption.</li>
+<li>Follow <strong>NIST SP 800-63B</strong>: allow long passwords (minimum 8, encourage 15+), check against breached-password lists, don't force periodic rotation without cause, no arbitrary composition rules.</li>
+<li>Rate limit login per account and per IP; use a generic "invalid credentials" message.</li>
+<li>Better still, delegate to an identity provider so you store no passwords at all.</li>
+</ul>
+<pre><code>// Argon2id in Go (golang.org/x/crypto/argon2); tune to a few hundred ms on your hardware
+salt := make([]byte, 16)
+_, _ = rand.Read(salt)
+hash := argon2.IDKey([]byte(password), salt, 2, 19*1024, 1, 32) // time=2, memory=19 MiB, threads=1
+// store algorithm, params, salt and hash together:
+// $argon2id$v=19$m=19456,t=2,p=1$&lt;salt&gt;$&lt;hash&gt;</code></pre>
+
+<div class="quiz" data-id="auth-hash">
+  <p class="qq">Why is SHA-256 a bad choice for hashing passwords, even with a salt?</p>
+  <ol>
+    <li>SHA-256 has known collisions</li>
+    <li data-correct>It is designed to be fast, so an attacker with a stolen database can try billions of guesses per second on GPUs</li>
+    <li>It can be decrypted with the salt</li>
+    <li>It produces hashes that are too long to store</li>
+  </ol>
+  <div class="why"><p>Hashes are one-way; the threat is offline guessing. General-purpose hashes are built for speed, which helps the attacker. Argon2id, scrypt and bcrypt are deliberately slow and (for Argon2id and scrypt) memory-hard, so each guess costs real time and RAM. The salt stops precomputed tables but doesn't slow guessing.</p></div>
+</div>
+
+<h3>Sessions (stateful)</h3>
+<ol>
+<li>After login, generate a long random session ID: at least 128 bits of entropy.</li>
+<li>Store session data server-side (Redis or a DB) keyed by that ID.</li>
+<li>Send the ID in a cookie with <code>HttpOnly</code> (no JavaScript access), <code>Secure</code> (HTTPS only), <code>SameSite=Lax</code> or <code>Strict</code> (CSRF protection), a sensible <code>Path</code> and an expiry.</li>
+<li>On logout, delete the server-side session: revocation is instant.</li>
+<li>Rotate the session ID after login and privilege changes, which prevents <strong>session fixation</strong> (an attacker planting a known ID before you log in).</li>
+<li>Enforce an idle timeout and an absolute timeout.</li>
+</ol>
+<p><strong>CSRF</strong> (cross-site request forgery): browsers attach cookies automatically, so a malicious site can make the victim's browser send a state-changing request. Defences: SameSite cookies, anti-CSRF tokens on forms, checking <code>Origin</code>/<code>Referer</code>, and requiring a custom header on API calls.</p>
+<pre><code>// Express BFF session cookie
+app.use(session({
+  store: new RedisStore({ client: redis }),
+  name: "__Host-sid",                 // __Host- prefix: Secure, no Domain, Path=/
+  secret: process.env.SESSION_SECRET!,
+  resave: false, saveUninitialized: false,
+  cookie: { httpOnly: true, secure: true, sameSite: "lax", maxAge: 8 * 3600 * 1000 },
+}));
+app.post("/login/callback", async (req, res) =&gt; {
+  const tokens = await oidc.exchangeCode(req);   // validates state, nonce, PKCE
+  req.session.regenerate(() =&gt; {                 // rotate session id after login
+    req.session.user = { sub: tokens.claims.sub, tenant: tokens.claims.tenant_id };
+    req.session.tokens = tokens;                 // kept server-side only
+    res.redirect("/");
+  });
+});</code></pre>
+
+<div class="quiz" data-id="auth-cookie">
+  <p class="qq">Which cookie flag stops an XSS payload from reading the session ID with <code>document.cookie</code>?</p>
+  <ol>
+    <li><code>Secure</code></li>
+    <li><code>SameSite=Strict</code></li>
+    <li data-correct><code>HttpOnly</code></li>
+    <li><code>Path=/</code></li>
+  </ol>
+  <div class="why"><p><code>HttpOnly</code> hides the cookie from JavaScript. <code>Secure</code> keeps it off plain HTTP and <code>SameSite</code> limits cross-site sending (CSRF), but neither stops script on your own page from reading it. Note that XSS can still <em>use</em> the session by making requests from the page; HttpOnly only stops theft of the value.</p></div>
+</div>
+
+<h3>JWT (JSON Web Token, RFC 7519)</h3>
+<p>A JWT is three base64url parts: <code>header.payload.signature</code>.</p>
+<ul>
+<li><strong>Header:</strong> the algorithm <code>alg</code> (RS256, ES256, EdDSA, HS256) and key ID <code>kid</code>.</li>
+<li><strong>Payload (claims):</strong> <code>iss</code> issuer, <code>sub</code> subject (user ID), <code>aud</code> audience (which API it's for), <code>exp</code> expiry, <code>iat</code> issued-at, <code>nbf</code> not-before, <code>jti</code> unique ID, plus custom claims such as tenant, roles, scopes.</li>
+<li><strong>Signature:</strong> proves the holder of the key issued it and nobody changed it.</li>
+</ul>
+<div class="callout warn"><span class="lbl">Watch out</span><p>JWTs are <strong>signed, not encrypted</strong> (unless you use JWE). Anyone holding one can read the payload. Never put secrets or sensitive personal data in it.</p></div>
+
+<div class="widget" data-widget="jwt" data-title="Decode a JWT and spot the red flags"><p>Edit the sample: delete the <code>aud</code> claim, set <code>alg</code> to <code>none</code> or <code>HS256</code>, or move <code>exp</code> into the past, and watch which warnings appear. Decoding is not verifying.</p></div>
+
+<h4>Validating a JWT correctly</h4>
+<ol>
+<li>Parse the header. Reject <code>alg: none</code> and any algorithm you don't expect: <strong>pin the allowed list</strong>.</li>
+<li>Fetch the public key by <code>kid</code> from the issuer's JWKS endpoint. Cache it, and refetch on an unknown <code>kid</code>.</li>
+<li>Verify the signature.</li>
+<li>Check <code>iss</code> equals the expected issuer exactly.</li>
+<li>Check <code>aud</code> includes your API.</li>
+<li>Check <code>exp</code> and <code>nbf</code>, with a small clock-skew tolerance.</li>
+<li>Check the scopes or roles this endpoint needs.</li>
+</ol>
+<div class="tbl"><table><thead><tr><th>Classic mistake</th><th>Why it hurts</th></tr></thead><tbody>
+<tr><td>Accepting <code>alg: none</code></td><td>Unsigned tokens pass as valid; anyone can mint one</td></tr>
+<tr><td>Algorithm confusion</td><td>Verifying an RS256 token with the public key used as an HS256 secret; the public key is public, so attackers can sign</td></tr>
+<tr><td>Not checking <code>aud</code></td><td>A token issued for API A is accepted by API B</td></tr>
+<tr><td>Very long expiry</td><td>A stolen token is useful for days</td></tr>
+<tr><td>Tokens in <code>localStorage</code></td><td>Any XSS can read and exfiltrate them</td></tr>
+<tr><td>JWTs as server sessions with no revocation plan</td><td>Logout and "kick this user" don't actually work</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="auth-aud">
+  <p class="qq">A token minted for the low-privilege <code>reporting-api</code> is accepted by <code>admin-api</code>. Both verify signature and expiry. What check is missing?</p>
+  <ol>
+    <li>The <code>iat</code> claim</li>
+    <li data-correct>The <code>aud</code> (audience) claim</li>
+    <li>The <code>kid</code> header</li>
+    <li>The <code>jti</code> claim</li>
+  </ol>
+  <div class="why"><p>Both APIs trust the same issuer, so the signature is valid everywhere. Only the audience check says "this token was meant for <em>me</em>". <code>kid</code> just selects the key; <code>jti</code> helps with deny-lists; neither scopes the token to an API.</p></div>
+</div>
+
+<h4>Revocation</h4>
+<p>A JWT is valid until <code>exp</code>. So keep <strong>access tokens short</strong> (5 to 15 minutes) and use <strong>refresh tokens</strong> (longer-lived, stored securely, rotated on every use with reuse detection) to get new ones. For immediate revocation of risky sessions, keep a <strong>deny-list</strong> of <code>jti</code>s or session IDs checked at the gateway, or use opaque tokens with <strong>introspection</strong> (RFC 7662).</p>
+
+<h4>Sessions vs JWT</h4>
+<div class="tbl"><table><thead><tr><th></th><th>Server-side session</th><th>JWT access token</th></tr></thead><tbody>
+<tr><td>Revocation</td><td>Instant (delete it)</td><td>At expiry, unless deny-list or introspection</td></tr>
+<tr><td>Lookup per request</td><td>Yes, in the session store</td><td>No, local signature check</td></tr>
+<tr><td>Size</td><td>Small cookie</td><td>Larger (carries claims)</td></tr>
+<tr><td>Cross-service use</td><td>Needs a shared store or gateway</td><td>Natural: any service with the JWKS can verify</td></tr>
+<tr><td>Best for</td><td>First-party browser apps</td><td>APIs, service-to-service, mobile</td></tr>
+</tbody></table></div>
+<div class="callout key"><span class="lbl">Key idea</span><p>A strong pattern for browser apps: the browser holds only an HttpOnly session cookie with a BFF, and the BFF holds the OAuth tokens server-side and calls APIs with them (the "token handler" pattern). Tokens never touch JavaScript.</p></div>
+
+<h3>OAuth 2.0 (RFC 6749): delegated authorization</h3>
+<p><strong>Roles:</strong> resource owner (the user), client (the app), authorization server (issues tokens), resource server (the API).</p>
+<div class="tbl"><table><thead><tr><th>Grant</th><th>Use</th></tr></thead><tbody>
+<tr><td>Authorization code + PKCE (RFC 7636)</td><td>The standard for web apps, SPAs and mobile. PKCE stops an intercepted code from being redeemed. Required for public clients, recommended for all.</td></tr>
+<tr><td>Client credentials</td><td>Machine to machine: a service authenticates as itself.</td></tr>
+<tr><td>Device authorization (RFC 8628)</td><td>TVs and CLIs: "go to this URL and enter code ABCD".</td></tr>
+<tr><td>Refresh token</td><td>Swap a refresh token for a new access token.</td></tr>
+<tr><td>Implicit, resource owner password (deprecated)</td><td>Removed in the OAuth 2.1 draft; see the OAuth 2.0 Security Best Current Practice, RFC 9700.</td></tr>
+</tbody></table></div>
+<p>Important parameters: <code>scope</code> (what access), <code>state</code> (CSRF protection for the redirect), exact <code>redirect_uri</code> matching, and <code>audience</code>/resource indicators.</p>
+<p><strong>How PKCE works:</strong> before redirecting, the client invents a random <code>code_verifier</code> and sends only its hash, the <code>code_challenge</code>, to <code>/authorize</code>. When it redeems the code at <code>/token</code> it must present the original verifier. Someone who intercepts the code (a malicious app on the same phone registered for the redirect scheme, a leaked log) doesn't have the verifier, so the code is useless to them.</p>
+
+<div class="order" data-id="pkce-order" data-title="Authorization code + PKCE, step by step">
+  <p>Put the steps of an OIDC sign-in with PKCE in order.</p>
+  <ol>
+    <li>Client generates a random code_verifier and its SHA-256 code_challenge, plus state and nonce</li>
+    <li>Browser is redirected to the IdP /authorize with client_id, redirect_uri, scope=openid, state, nonce and code_challenge</li>
+    <li>User authenticates at the IdP (password + MFA, or passkey)</li>
+    <li>IdP redirects back to the exact redirect_uri with an authorization code and the same state</li>
+    <li>Client checks state, then POSTs the code + code_verifier (+ client auth) to /token</li>
+    <li>IdP checks the verifier hashes to the challenge and returns ID, access and refresh tokens</li>
+    <li>Client validates the ID token (signature, iss, aud, exp, nonce) and creates a session</li>
+  </ol>
+  <div class="why"><p>The challenge goes out first and the verifier only at the back-channel token exchange, so an intercepted code alone can't be redeemed. <code>state</code> is checked on the way back to stop login CSRF, and <code>nonce</code> inside the ID token binds the token to this specific login, preventing replay.</p></div>
+</div>
+
+<div class="callout warn"><span class="lbl">Watch out</span><p><strong>OAuth alone is not authentication.</strong> An access token says "the bearer may call this API", not "this user is logged into your app". Use OIDC for sign-in.</p></div>
+
+<h3>OpenID Connect (OIDC)</h3>
+<ul>
+<li><strong>ID token:</strong> a JWT with claims about the authenticated user (<code>sub</code>, <code>email</code>, <code>name</code>, <code>auth_time</code>, <code>acr</code>/<code>amr</code> for how strongly they authenticated). It is meant for the <em>client</em>, not for calling APIs.</li>
+<li><strong>UserInfo</strong> endpoint for more claims.</li>
+<li><strong>Discovery</strong> (<code>/.well-known/openid-configuration</code>) and <strong>JWKS</strong> endpoints, so clients configure themselves.</li>
+<li><code>nonce</code> binds the ID token to the login request (replay protection).</li>
+</ul>
+
+<div class="quiz" data-id="auth-oidc">
+  <p class="qq">Your SPA sends the OIDC <strong>ID token</strong> as a Bearer token to your orders API. What's wrong?</p>
+  <ol>
+    <li>Nothing; ID tokens and access tokens are interchangeable JWTs</li>
+    <li data-correct>The ID token's audience is the client app; APIs should accept access tokens issued for them</li>
+    <li>ID tokens are encrypted, so the API can't read them</li>
+  </ol>
+  <div class="why"><p>Both may be JWTs, but they have different jobs. The ID token tells the client who logged in, and its <code>aud</code> is the client ID. The access token is scoped (audience, scopes) for an API. An API that accepts ID tokens is ignoring audience, which is exactly the "token for A accepted by B" mistake.</p></div>
+</div>
+
+<h3>SSO and federation</h3>
+<ul>
+<li><strong>SSO:</strong> log in once at an identity provider (IdP), use many apps (service providers).</li>
+<li><strong>Protocols:</strong> OIDC (modern, JSON/REST) and SAML 2.0 (XML, common in enterprises). B2B customers often require SSO with their own IdP: Okta, Microsoft Entra ID, Google Workspace, Ping, OneLogin.</li>
+<li><strong>SCIM 2.0</strong> (RFC 7643/7644) automates provisioning and deprovisioning from the customer's directory, so leavers lose access promptly.</li>
+<li><strong>Just-in-time provisioning</strong> creates the account at first SSO login.</li>
+<li><strong>Multi-tenant SaaS:</strong> map each tenant to its IdP (by email domain or a tenant-specific login URL) and enforce SSO for tenants that require it.</li>
+</ul>
+
+<h3>Passkeys (WebAuthn / FIDO2)</h3>
+<ul>
+<li>The device creates a <strong>key pair per site</strong>. The private key never leaves the device (or the user's synced keychain); the site stores only the public key.</li>
+<li>Login: the server sends a challenge; the authenticator signs it after local verification (biometric or PIN); the server checks it with the stored public key.</li>
+<li><strong>Phishing-resistant:</strong> the browser binds the credential to the site's origin (relying party ID). A look-alike domain can't get a valid signature.</li>
+<li><strong>No shared secret</strong> sits in your database to leak.</li>
+<li>Synced passkeys (iCloud Keychain, Google Password Manager, password managers) solve device loss; device-bound hardware keys are stronger for high-security roles.</li>
+<li>Plan <strong>account recovery</strong> carefully: it is often the weakest link.</li>
+</ul>
+
+<h3>Service-to-service authentication</h3>
+<ul>
+<li>mTLS with workload identities (service mesh, SPIFFE/SPIRE); see chapter 48.</li>
+<li>OAuth client credentials with short-lived tokens.</li>
+<li>Cloud workload identity: AWS IAM roles for service accounts / Pod Identity, GCP Workload Identity, Azure Managed Identities. No long-lived keys.</li>
+<li>Signed requests (HMAC, like AWS SigV4) for some APIs.</li>
+<li>Avoid static API keys shared between services; if you must, keep them in a secrets manager and rotate them.</li>
+</ul>
+
+<h3>Worked example: OIDC login and API token validation</h3>
+<p><strong>Requirements (illustrative):</strong> a web app for restaurant staff; enterprise tenants want SSO with their IdP; APIs used by the web app and a mobile app; access tokens live 10 minutes, refresh tokens rotate; logout must revoke within a minute.</p>
+<details class="try"><summary>Try it yourself first: sketch the design for web, mobile, the APIs and fast logout, then reveal</summary>
+<ul>
+<li><strong>IdP</strong> (managed, or self-hosted Keycloak): login, MFA, passkeys, federation to tenant IdPs over SAML/OIDC, and SCIM.</li>
+<li><strong>Web:</strong> the BFF runs the code flow with PKCE and keeps tokens server-side; the browser gets an <code>HttpOnly; Secure; SameSite=Lax</code> session cookie.</li>
+<li><strong>Mobile:</strong> code flow with PKCE through the system browser (RFC 8252, OAuth for Native Apps); refresh token in the OS keychain.</li>
+<li><strong>APIs:</strong> validate access tokens locally with a cached JWKS; the gateway checks a small Redis deny-list of revoked session IDs (the <code>sid</code> claim) for fast logout. Ten-minute tokens bound the worst case; the deny-list covers the "within a minute" requirement.</li>
+</ul>
+</details>
+<p>API validation in Node.js with <code>jose</code>:</p>
+<pre><code>import { createRemoteJWKSet, jwtVerify } from "jose";
+const ISSUER = "https://login.acme.example/realms/prod";
+const JWKS = createRemoteJWKSet(new URL(`${ISSUER}/protocol/openid-connect/certs`)); // caches keys
+
+export async function requireAuth(req, res, next) {
+  const token = req.get("authorization")?.replace(/^Bearer /, "");
+  if (!token) return res.status(401).end();
+  try {
+    const { payload } = await jwtVerify(token, JWKS, {
+      issuer: ISSUER, audience: "orders-api", algorithms: ["RS256", "ES256"], clockTolerance: 30 });
+    if (await redis.sismember("revoked-sessions", String(payload.sid))) return res.status(401).end();
+    req.auth = { userId: String(payload.sub), tenantId: String(payload.tenant_id),
+                 scopes: String(payload.scope ?? "").split(" ") };
+    next();
+  } catch { res.status(401).end(); }
+}</code></pre>
+<p>Python (FastAPI with PyJWT):</p>
+<pre><code>import jwt
+from jwt import PyJWKClient
+jwks = PyJWKClient("https://login.acme.example/realms/prod/protocol/openid-connect/certs", cache_keys=True)
+
+def verify(token: str) -&gt; dict:
+    key = jwks.get_signing_key_from_jwt(token).key
+    return jwt.decode(token, key, algorithms=["RS256", "ES256"], audience="orders-api",
+                      issuer="https://login.acme.example/realms/prod", leeway=30)</code></pre>
+<p>Spring Security resource server, configuration only (discovery and JWKS are automatic):</p>
+<pre><code>spring:
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: https://login.acme.example/realms/prod
+          audiences: orders-api</code></pre>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Option</th><th>Type</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Auth0 (Okta)</td><td>Managed CIAM</td><td>Rich features, SDKs, enterprise SSO connections, passkeys</td><td>Cost at scale</td><td>Fast time to market, B2B/B2C</td></tr>
+<tr><td>Okta Workforce / Microsoft Entra ID</td><td>Enterprise IdP</td><td>Employee SSO, conditional access</td><td>Workforce-focused</td><td>Internal apps</td></tr>
+<tr><td>Amazon Cognito</td><td>Managed CIAM</td><td>AWS integration, cheap at moderate scale</td><td>Customisation limits, UX</td><td>AWS-centric apps</td></tr>
+<tr><td>Firebase Auth / Identity Platform</td><td>Managed</td><td>Easy for mobile and web</td><td>Fewer enterprise features</td><td>Consumer apps</td></tr>
+<tr><td>Keycloak</td><td>Open-source IdP</td><td>Full OIDC/SAML, federation, self-hosted</td><td>You run it (HA, upgrades, DB)</td><td>Self-hosting, data residency, cost control</td></tr>
+<tr><td>Ory, Authentik, Zitadel, SuperTokens</td><td>Open source / managed</td><td>Modern APIs, flexible</td><td>Smaller ecosystems</td><td>Custom flows</td></tr>
+<tr><td>Clerk, Stytch, WorkOS, FusionAuth, Descope</td><td>Developer-focused managed</td><td>Fast integration; WorkOS focuses on B2B SSO/SCIM</td><td>Vendor lock-in</td><td>B2B SaaS needing enterprise SSO quickly</td></tr>
+<tr><td>Libraries: jose, PyJWT/Authlib, Nimbus/Spring Security, go-oidc/golang-jwt</td><td>Validation and client libs</td><td>Standard implementations</td><td>You assemble the flows</td><td>Validating tokens, building clients</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="auth-xss-tokens" data-title="Tokens stolen from the browser">
+  <div class="step" data-step="start">
+    <p>Your API logs show valid calls for 40 customer accounts coming from IPs in a country none of them operate in. All requests carry valid, unexpired access tokens. Last week a rich-text "notes" field shipped. The SPA keeps access and refresh tokens in <code>localStorage</code>. What first?</p>
+    <button data-go="revoke">Fix or disable the notes rendering, revoke all refresh tokens and force re-login</button>
+    <button data-go="rotate-keys">Rotate the IdP's signing keys only</button>
+    <button data-go="block-ip">Block the attacker's IP range at the WAF</button>
+  </div>
+  <div class="step" data-step="rotate-keys" data-end="meh"><p>Rotating signing keys does invalidate existing access tokens, but the refresh tokens were stolen too, and the XSS is still live, so the attacker simply steals fresh tokens on the next page view. Close the hole and revoke refresh tokens.</p></div>
+  <div class="step" data-step="block-ip" data-end="bad"><p>The attacker changes IPs in minutes (cloud hosts, residential proxies), and the stored XSS keeps harvesting tokens. IP blocks are a speed bump, not containment.</p></div>
+  <div class="step" data-step="revoke">
+    <p>The payload is removed, refresh tokens revoked, everyone re-logs in. The postmortem asks: how do we stop a future XSS from turning into token theft?</p>
+    <button data-go="bff">Move to a BFF/token-handler: tokens server-side, an HttpOnly session cookie in the browser; add a strict CSP; short access tokens; refresh rotation with reuse detection</button>
+    <button data-go="session-storage">Move tokens from localStorage to sessionStorage</button>
+    <button data-go="encrypt">Encrypt the tokens in localStorage with a key in the JS bundle</button>
+  </div>
+  <div class="step" data-step="bff" data-end="good"><p>With the BFF pattern, JavaScript never holds a token, so XSS can't exfiltrate one for use elsewhere (it can still act within the page, which CSP and output encoding reduce). Short-lived access tokens and refresh rotation with reuse detection limit any token that does leak: if a stolen refresh token is used, the reuse is detected and the whole family is revoked.</p></div>
+  <div class="step" data-step="session-storage" data-end="bad"><p>sessionStorage is just as readable by script on the same origin. XSS reads it exactly the same way.</p></div>
+  <div class="step" data-step="encrypt" data-end="bad"><p>The key ships in the same bundle the attacker's script runs next to. The script can call your own decrypt function. This is obscurity, not protection.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Incident</th><th>What you see</th><th>Why</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>JWT accepted by the wrong API</td><td>A reporting-API token can call the admin API</td><td>APIs checked signature and expiry, not <code>aud</code></td><td>Deploy audience checks; revoke affected sessions</td><td>Shared validation middleware with mandatory <code>iss</code>, <code>aud</code>, <code>alg</code> allowlist; tests with wrong-audience tokens</td></tr>
+<tr><td>Key rotation broke all logins</td><td>Every API call returns 401 right after the IdP rotated keys</td><td>JWKS cached forever; no refetch on unknown <code>kid</code></td><td>Restart services to refresh keys</td><td>JWKS cache with a TTL plus rate-limited refetch on unknown <code>kid</code>; IdP publishes new keys before using them</td></tr>
+<tr><td>Tokens stolen via XSS</td><td>Victims' tokens used from foreign IPs</td><td>XSS in a rich-text field; tokens in <code>localStorage</code></td><td>Fix XSS; revoke refresh tokens; force re-login</td><td>BFF with HttpOnly cookies; CSP; short tokens; refresh rotation with reuse detection</td></tr>
+<tr><td>Ex-employee still has access</td><td>A fired employee used the app days later</td><td>Disabled at their IdP, but your 30-day session stayed valid; no SCIM</td><td>Revoke the user's sessions and tokens</td><td>SCIM deprovisioning that revokes sessions; shorter sessions for enterprise tenants; periodic re-validation with the IdP</td></tr>
+<tr><td>Credential stuffing wave</td><td>Login failures jump 50×; some takeovers</td><td>Username/password pairs leaked from other sites replayed</td><td>Rate limit by IP and account; challenge suspicious logins; force resets</td><td>MFA/passkeys; breached-password checks; bot detection; new device/location alerts (ch 83)</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Don't build an identity provider unless identity is your product. Use a managed IdP or a mature open-source one.</li>
+<li>Put token validation in one shared library or middleware with strict checks, and test the failure cases (wrong <code>aud</code>, <code>alg: none</code>, expired, unknown <code>kid</code>).</li>
+<li>Keep tokens away from JavaScript in browser apps (BFF + HttpOnly cookies); short access tokens; rotating refresh tokens.</li>
+<li>Design revocation and deprovisioning explicitly: logout, password reset, employee offboarding, a compromised device.</li>
+<li>Push for phishing-resistant MFA and passkeys, especially for admins and finance roles.</li>
+<li>Replace long-lived secrets between services with workload identity.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Session vs JWT</div><div>A session is looked up server-side and revokes instantly. A JWT verifies locally but lives until <code>exp</code>, so keep it short.</div></div>
+  <div class="fc"><div>JWT validation checklist</div><div>Pin <code>alg</code>, key by <code>kid</code> from JWKS, verify signature, exact <code>iss</code>, <code>aud</code> includes you, <code>exp</code>/<code>nbf</code> with skew, then scopes.</div></div>
+  <div class="fc"><div>PKCE</div><div>Client sends a hash of a random verifier with the authorize request and the verifier with the token request, so an intercepted code can't be redeemed.</div></div>
+  <div class="fc"><div>OAuth vs OIDC</div><div>OAuth delegates API access with access tokens. OIDC adds sign-in: an ID token (for the client), UserInfo, discovery and nonce.</div></div>
+  <div class="fc"><div>Token handler (BFF)</div><div>The browser holds only an HttpOnly session cookie; the backend holds the OAuth tokens and calls APIs. XSS can't steal tokens.</div></div>
+  <div class="fc"><div>SCIM</div><div>Standard API for the customer's directory to create and remove users in your app, so leavers lose access fast.</div></div>
+  <div class="fc"><div>Passkeys</div><div>Per-site key pairs; the browser binds them to the real origin, so phishing sites get nothing, and your DB holds only public keys.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Compare server-side sessions and JWTs. When would you use each?</summary><div class="a">
+<p><strong>Sessions:</strong> a random ID in a cookie, data in Redis or a DB. Instant revocation, small cookie, but a store lookup per request and a shared store for multiple services. Best for first-party browser apps.</p>
+<p><strong>JWTs:</strong> self-contained signed claims, verified locally with the issuer's public key; no lookup, natural across services and for mobile and service-to-service. But they live until expiry, are larger, and readable by anyone.</p>
+<p>In practice I combine them: a BFF with an HttpOnly session cookie for the browser, and short-lived JWT access tokens (5 to 15 min) between the BFF and APIs, with refresh rotation and a small deny-list for urgent revocation.</p>
+</div></details>
+<details class="q"><summary>List every check you perform when validating a JWT.</summary><div class="a">
+<ol>
+<li>Parse the header; reject <code>alg: none</code> and any algorithm not on a pinned allowlist (prevents algorithm confusion).</li>
+<li>Look up the key by <code>kid</code> from the issuer's JWKS (cached, with refetch on unknown <code>kid</code>, rate limited).</li>
+<li>Verify the signature.</li>
+<li><code>iss</code> exactly equals the expected issuer.</li>
+<li><code>aud</code> contains this API.</li>
+<li><code>exp</code> in the future and <code>nbf</code> in the past, with small leeway (about 30 s).</li>
+<li>Required scopes/roles for this endpoint; then optionally a deny-list check on <code>jti</code> or <code>sid</code>.</li>
+</ol>
+<p>And use a mature library in one shared middleware rather than hand-parsing.</p>
+</div></details>
+<details class="q"><summary>Walk through the OAuth 2.0 authorization code flow with PKCE. What does PKCE protect against?</summary><div class="a">
+<p>The client creates a random <code>code_verifier</code> and its SHA-256 <code>code_challenge</code>, plus <code>state</code> (and <code>nonce</code> for OIDC). It redirects the browser to <code>/authorize</code> with client_id, exact redirect_uri, scope, state and challenge. The user authenticates; the IdP redirects back with a short-lived code and the state. The client checks state, then calls <code>/token</code> on the back channel with the code and the verifier (plus client authentication if confidential). The IdP checks the verifier matches the challenge and returns tokens.</p>
+<p>PKCE protects against <strong>authorization code interception</strong>: a malicious app registered for the same redirect scheme, a leaked URL in logs or referrers. Without the verifier the code is worthless. It also lets public clients (SPAs, mobile) use the code flow safely without a client secret.</p>
+</div></details>
+<details class="q"><summary>What's the difference between OAuth 2.0 and OpenID Connect?</summary><div class="a">
+<p>OAuth 2.0 is <strong>delegated authorization</strong>: it gives a client an access token to call an API on a user's behalf. It says nothing standard about who the user is. OIDC is an <strong>identity layer</strong> on top: it adds the ID token (a JWT about the authenticated user, with <code>sub</code>, <code>auth_time</code>, <code>acr</code>/<code>amr</code>, audience = the client), the UserInfo endpoint, discovery and JWKS, and <code>nonce</code> for replay protection. Use OIDC to log users in; use OAuth access tokens to call APIs.</p>
+</div></details>
+<details class="q"><summary>How do you revoke access when using JWTs?</summary><div class="a">
+<p>Layered: short access-token lifetimes (5 to 15 minutes) bound the window. Refresh tokens are stored server-side (or securely), rotated on each use, and revocable; reuse of an old refresh token signals theft and revokes the whole family. For immediate cut-off (logout, compromised account, offboarding) keep a small deny-list of <code>jti</code> or <code>sid</code> values in Redis checked at the gateway, with entries expiring when the token would. For high-risk APIs use opaque tokens with introspection (RFC 7662). And wire SCIM deprovisioning and password resets to all of this.</p>
+</div></details>
+<details class="q"><summary>Where should a single-page app store tokens, and why?</summary><div class="a">
+<p>Ideally, nowhere in the browser. Use a BFF/token-handler: the backend does the code flow, keeps tokens server-side, and gives the browser an <code>HttpOnly; Secure; SameSite</code> session cookie. <code>localStorage</code> and <code>sessionStorage</code> are readable by any script on the origin, so one XSS bug exfiltrates long-lived refresh tokens. If a BFF is impossible, keep access tokens in memory only, make them short-lived, and use refresh-token rotation with reuse detection, plus a strict CSP.</p>
+</div></details>
+<details class="q"><summary>How do passkeys prevent phishing?</summary><div class="a">
+<p>A passkey is a per-site key pair scoped to the relying party ID (the domain). During login the browser, not the user, decides which credential to use, and it only offers one whose RP ID matches the actual origin. The signature also covers the origin. So on <code>acme-login.example</code> the real site's passkey isn't available, and even a relayed challenge produces a signature the real server rejects. There's no code or password for the user to type into a fake page, and no shared secret in your database to steal.</p>
+</div></details>
+<details class="q"><summary>How should services authenticate to each other without long-lived secrets?</summary><div class="a">
+<p>Use platform-issued, short-lived workload identities. Options: mTLS with automatically rotated certificates from a service mesh or SPIFFE/SPIRE; cloud workload identity (AWS IRSA/Pod Identity, GCP Workload Identity, Azure Managed Identity) that exchanges the workload's identity for short-lived credentials; OAuth client credentials where the client authenticates with a signed assertion or its workload identity and gets 5 to 15 minute tokens. Add authorization on top (which service may call which endpoint). If a static key is unavoidable, store it in a secrets manager, scope it tightly and rotate it automatically.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 46 · Authorization and Multi-Tenancy</div>
+<section id="authorization" data-toc="Authorization and tenancy"><h2>Authorization and multi-tenancy</h2>
+
+<h3>The idea</h3>
+<p>Authorization decides what an authenticated identity may do. "Can Priya approve this invoice?" "Can this API key read tenant 812's orders?"</p>
+<p>It is the security control most often broken in real systems, because it is spread across every endpoint and every query. One forgotten check is a breach.</p>
+<p>The common models are <strong>RBAC</strong> (permissions through roles), <strong>ABAC</strong> (rules over attributes of user, resource and context) and <strong>ReBAC</strong> (permissions from relationships, as in Google's Zanzibar). <strong>Multi-tenancy</strong> means one system serves many customers whose data must stay strictly apart. Tenant isolation is a special, critical case of authorization that must hold in every layer: API, database, cache, queue, search index, logs and backups.</p>
+<div class="callout key"><span class="lbl">Key idea</span><p>Senior engineers build authorization as one central, testable capability, not as <code>if</code> statements scattered across handlers.</p></div>
+
+<div class="callout analogy"><span class="lbl">Analogy</span>
+<ul>
+<li>Your badge proves who you are: authentication.</li>
+<li><strong>RBAC:</strong> the badge carries roles such as "employee", "finance", "facilities". Finance can enter the accounts room.</li>
+<li><strong>ABAC:</strong> rules use attributes. "Finance staff may enter the accounts room on weekdays, 8 a.m. to 8 p.m., if they're in the Mumbai office."</li>
+<li><strong>ReBAC:</strong> "you may enter a meeting room if you organised or were invited to a meeting booked there." Permission follows relationships.</li>
+<li><strong>Multi-tenancy:</strong> several companies share the building. Each floor must be closed to the others, even though they share lifts, reception and cleaners. A cleaner with keys to every floor is a big risk, just like a support tool with access to every tenant.</li>
+</ul></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TB
+  R["Request + identity: user, tenant, roles"] --> G["API gateway: authenticated, scope, tenant present"]
+  G --> H[Service handler]
+  H --> PEP["Policy enforcement point in code"]
+  PEP -- "can user X do A on R?" --> PDP["Policy decision point: OPA, Cedar, OpenFGA, SpiceDB"]
+  PDP -- "allow or deny + reason" --> PEP
+  PDP --> PD["Policy data: roles, relationships, attributes"]
+  PEP --> AUD[Audit log of sensitive decisions]
+  H --> DB[("DB: tenant-scoped queries + row-level security")]
+</pre>
+<p>Enforcement points ask a decision point; the database adds tenant isolation as defence in depth.</p>
+
+<h3>Where authorization fails</h3>
+<p>The OWASP API Security Top 10 (2023) puts three authorization problems near the top, and the web Top 10 (2021) ranks <strong>Broken Access Control</strong> first.</p>
+<div class="tbl"><table><thead><tr><th>Risk</th><th>What it means</th><th>Example</th></tr></thead><tbody>
+<tr><td>API1 Broken Object Level Authorization (BOLA / IDOR)</td><td>Accessing objects by ID without an ownership check</td><td><code>GET /invoices/1042</code> returns another tenant's invoice</td></tr>
+<tr><td>API3 Broken Object Property Level Authorization</td><td>Reading or writing fields you shouldn't</td><td>Mass assignment of <code>role=admin</code>; responses exposing internal fields</td></tr>
+<tr><td>API5 Broken Function Level Authorization</td><td>Calling admin functions as a normal user</td><td><code>POST /admin/tenants/9/export</code> works for anyone logged in</td></tr>
+</tbody></table></div>
+<p>These are design and consistency problems, not library bugs. No dependency upgrade fixes them.</p>
+
+<h3>Authorization models</h3>
+<div class="tbl"><table><thead><tr><th>Model</th><th>How it decides</th><th>Strength</th><th>Weakness</th></tr></thead><tbody>
+<tr><td>RBAC</td><td>Users get roles; roles grant permissions such as <code>invoice:approve</code></td><td>Simple to understand and audit; maps to job functions</td><td>Role explosion when context matters: "approver for outlet 12 only", "approve under ₹50,000"</td></tr>
+<tr><td>ABAC</td><td>Attributes of subject (department, tenant), resource (owner, outlet, amount, status), action and environment (time, IP, device posture)</td><td>Expressive: "managers approve their own outlets' invoices up to their limit"</td><td>Harder to answer "who can access X?"; policy complexity</td></tr>
+<tr><td>ReBAC</td><td>A graph: user → member of → team → editor of → folder → parent of → document</td><td>Natural for sharing, organisations and hierarchies</td><td>Another service and data to keep in sync</td></tr>
+<tr><td>ACLs</td><td>A per-resource list of who can do what</td><td>Fine for simple cases</td><td>Hard to manage at scale</td></tr>
+</tbody></table></div>
+<p><strong>Zanzibar</strong> (USENIX ATC 2019) is Google's global ReBAC system. It stores relationship tuples such as <code>doc:readme#viewer@user:alice</code> and evaluates permissions by graph traversal, with consistency tokens called "zookies" so a check is never older than the change it depends on. Open-source descendants: OpenFGA, SpiceDB, Permify, Ory Keto.</p>
+<p>Most real systems mix models: RBAC for coarse capabilities, ABAC or ReBAC for resource-level decisions.</p>
+
+<div class="sort" data-id="authz-model" data-title="RBAC, ABAC or ReBAC?" data-bins="RBAC|ABAC|ReBAC">
+  <p>Which model fits each rule most naturally?</p>
+  <ul>
+    <li data-bin="RBAC">Only users with the "finance" role can see the payouts page<span class="note">A capability tied to a job function: a role.</span></li>
+    <li data-bin="RBAC">Tenant admins can invite users<span class="note">Coarse capability granted by role.</span></li>
+    <li data-bin="ABAC">Approvers may approve invoices for their outlets up to their approval limit<span class="note">Depends on attributes: outlet, amount, limit.</span></li>
+    <li data-bin="ABAC">Admin actions are only allowed from a managed device during business hours<span class="note">Environment attributes: device posture and time.</span></li>
+    <li data-bin="ReBAC">Anyone in a team that a folder is shared with can view documents inside it<span class="note">Permission follows a chain of relationships.</span></li>
+    <li data-bin="ReBAC">An outlet manager can view every report attached to their outlet<span class="note">Derived from manager-of-outlet and report-belongs-to-outlet relations.</span></li>
+  </ul>
+</div>
+
+<h3>Enforcement and decision points</h3>
+<ul>
+<li><strong>PEP</strong> (policy enforcement point): where the check happens: middleware, handler, data layer.</li>
+<li><strong>PDP</strong> (policy decision point): what decides: a library or service evaluating policies.</li>
+<li><strong>PIP</strong> (policy information point): where extra attributes come from: directory, database.</li>
+</ul>
+<div class="tbl"><table><thead><tr><th>Option</th><th>Examples</th><th>Trade-off</th></tr></thead><tbody>
+<tr><td>In-code checks</td><td>Helper functions, Spring <code>@PreAuthorize</code>, CASL (JS), Pundit (Ruby)</td><td>Simple; logic scatters</td></tr>
+<tr><td>Embedded policy engines</td><td>OPA (Rego) as library or sidecar; Cedar (AWS, used by Amazon Verified Permissions); Casbin</td><td>Central, versioned, testable policies</td></tr>
+<tr><td>Authorization services</td><td>OpenFGA, SpiceDB, Permit.io, Oso Cloud, Amazon Verified Permissions</td><td>Central API for checks and for "list what this user can see"; another dependency</td></tr>
+</tbody></table></div>
+
+<h3>The "list" problem</h3>
+<p>Checking <code>can(user, view, invoice:9)</code> is easy. Listing <em>every</em> invoice a user may view, efficiently, is the hard part, and it shapes your architecture:</p>
+<ul>
+<li><strong>Translate policy into a DB filter</strong>: <code>WHERE tenant_id = ? AND outlet_id IN (...)</code>. The common approach for tenant and role rules.</li>
+<li><strong>Ask the authz service for IDs</strong>: OpenFGA <code>ListObjects</code>, SpiceDB <code>LookupResources</code>. Good for sharing graphs, but the list can be large.</li>
+<li><strong>Partial evaluation</strong> into query conditions: OPA partial evaluation, Oso data filtering, Cedar partial evaluation in some integrations.</li>
+</ul>
+
+<div class="quiz" data-id="authz-list">
+  <p class="qq">Your app uses per-object checks: it loads 10,000 invoices and calls <code>can(user, view, invoice)</code> on each one to build a page of 20. What's the better approach for tenant-and-outlet rules?</p>
+  <ol>
+    <li>Cache each decision for an hour</li>
+    <li data-correct>Turn the policy into a query filter, e.g. <code>WHERE tenant_id = $1 AND outlet_id = ANY($2)</code>, and paginate in the database</li>
+    <li>Run the checks in parallel threads</li>
+    <li>Skip the checks for list endpoints since the UI already filters</li>
+  </ol>
+  <div class="why"><p>Filtering in the database scales and paginates correctly. Caching or parallelising still loads everything and breaks pagination. Skipping server-side checks because the UI filters is exactly how BOLA happens.</p></div>
+</div>
+
+<h3>Principles</h3>
+<ol>
+<li><strong>Deny by default.</strong> No rule, no access.</li>
+<li><strong>Check on the server, every time.</strong> Hiding a button is not authorization.</li>
+<li><strong>Check the object, not just the endpoint.</strong> Not "can approve invoices" but "can approve <em>this</em> invoice".</li>
+<li><strong>Least privilege</strong> for users, services, API keys and database roles.</li>
+<li><strong>Separation of duties</strong> for risky actions: the creator of a payment can't approve it.</li>
+<li><strong>Allowlist writable fields</strong>: no mass assignment.</li>
+<li><strong>Audit sensitive decisions</strong>: who, what, when, allowed or denied, and why.</li>
+<li><strong>Test authorization explicitly</strong>: unit tests for policies, integration tests per endpoint across roles and tenants.</li>
+</ol>
+
+<div class="quiz" data-id="authz-mass">
+  <p class="qq"><code>PATCH /users/me</code> binds the whole JSON body onto the user entity. A user sends <code>{"name":"Ana","role":"tenant_admin"}</code> and becomes an admin. Which fix addresses the root cause?</p>
+  <ol>
+    <li>Hide the role field in the frontend form</li>
+    <li>Add a WAF rule blocking the word "role"</li>
+    <li data-correct>Bind to an explicit request DTO that only contains the fields users may change</li>
+    <li>Log every role change</li>
+  </ol>
+  <div class="why"><p>This is mass assignment (OWASP API3). An allowlisted DTO, such as <code>record UpdateSupplierRequest(String name, String gstin, String contactEmail)</code> in Java, makes it impossible for the client to set <code>role</code> or <code>tenant_id</code>. Logging helps detect it; hiding the field or WAF string matching doesn't stop a direct API call.</p></div>
+</div>
+
+<h3>Multi-tenancy models</h3>
+<div class="tbl"><table><thead><tr><th>Model</th><th>Description</th><th>Isolation</th><th>Cost / ops</th><th>Typical use</th></tr></thead><tbody>
+<tr><td>Pool (shared everything)</td><td>All tenants in the same tables with a <code>tenant_id</code> column</td><td>Logical: must be enforced everywhere</td><td>Cheapest; one schema to migrate</td><td>SMB SaaS, many small tenants</td></tr>
+<tr><td>Bridge</td><td>Schema or database per tenant on shared servers</td><td>Stronger</td><td>Many schemas to migrate; connection management</td><td>Mid-size tenants, compliance needs</td></tr>
+<tr><td>Silo</td><td>Dedicated stack per tenant (DB, maybe compute)</td><td>Strongest</td><td>Expensive; per-tenant deployments</td><td>Large enterprise or regulated tenants</td></tr>
+<tr><td>Hybrid / tiered</td><td>Pool for small tenants, silo for large or premium</td><td>Per tier</td><td>Complexity of supporting both</td><td>Most mature SaaS</td></tr>
+</tbody></table></div>
+<p>These terms come from AWS's SaaS architecture guidance.</p>
+
+<h3>Enforcing tenant isolation in every layer</h3>
+<div class="tbl"><table><thead><tr><th>Layer</th><th>Rule</th></tr></thead><tbody>
+<tr><td>Identity</td><td>Tenant ID comes from the verified token or session, never a client-controlled parameter. If the URL contains it, it must match the token.</td></tr>
+<tr><td>Application</td><td>A request-scoped tenant context; repositories require it; no "global" queries outside admin paths.</td></tr>
+<tr><td>Database</td><td>Every table has <code>tenant_id</code>; composite indexes start with it; PostgreSQL Row-Level Security as defence in depth; separate schemas or DBs for higher tiers.</td></tr>
+<tr><td>Caches</td><td>Keys include the tenant ID.</td></tr>
+<tr><td>Search indexes</td><td>Tenant filter in every query (or an index per large tenant). Never rely on the client to add it.</td></tr>
+<tr><td>Queues and jobs</td><td>Messages carry the tenant ID; workers set tenant context before processing.</td></tr>
+<tr><td>Object storage</td><td>Tenant prefixes; IAM policies or pre-signed URLs scoped by prefix.</td></tr>
+<tr><td>Analytics</td><td>Row-level access policies in the warehouse; customer-facing analytics always filtered server-side.</td></tr>
+<tr><td>Logs and traces</td><td>Tenant ID as a field for debugging, but never leak one tenant's data into another's exports.</td></tr>
+<tr><td>Noisy neighbours</td><td>Per-tenant rate limits, quotas and concurrency limits; tier isolation.</td></tr>
+<tr><td>Encryption</td><td>Optional per-tenant keys (customer-managed keys for enterprise tenants).</td></tr>
+</tbody></table></div>
+
+<div class="widget" data-widget="shard" data-title="Tenant placement and the hot shard"><p>Try tenant-based placement with a skewed workload: one big tenant lands on one shard. This is the cost side of the pool model, and why large tenants often graduate to bridge or silo.</p></div>
+
+<h3>Worked example: invoice approval with RLS and a policy engine</h3>
+<p><strong>Rules (illustrative):</strong></p>
+<ol>
+<li>Users only ever see their own tenant's data.</li>
+<li>Roles: <code>viewer</code>, <code>clerk</code> (create and edit drafts), <code>approver</code>, <code>tenant_admin</code>.</li>
+<li>Approvers may approve only invoices for outlets they're assigned to, up to their approval limit.</li>
+<li>The creator of an invoice can't approve it (separation of duties).</li>
+<li>Platform support may view a tenant's data only with an active, ticket-linked access grant.</li>
+</ol>
+<details class="try"><summary>Try it yourself first: where would you enforce rule 1, and how would you express rules 2 to 4? Then reveal</summary>
+<p><strong>Rule 1 at the database</strong>, as defence in depth, with PostgreSQL RLS:</p>
+<pre><code>ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invoices FORCE ROW LEVEL SECURITY;      -- applies to the table owner too
+
+CREATE POLICY tenant_isolation ON invoices
+  USING (tenant_id = current_setting('app.tenant_id')::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id')::uuid);
+
+-- The app role is NOT a superuser and has no BYPASSRLS. Per request:
+BEGIN;
+SET LOCAL app.tenant_id = 'b3c1...';                -- from the verified token
+SELECT * FROM invoices WHERE id = $1;               -- RLS adds the tenant predicate
+COMMIT;</code></pre>
+<p>With a connection pooler in transaction mode, always use <code>SET LOCAL</code> inside the transaction so the setting can never leak to the next request on that connection.</p>
+<p><strong>Rules 2 to 4 in Cedar:</strong></p>
+<pre><code>permit (principal, action == Action::"approve", resource)
+when {
+  principal.tenant == resource.tenant &amp;&amp;
+  principal.roles.contains("approver") &amp;&amp;
+  principal.outlets.contains(resource.outlet) &amp;&amp;
+  resource.amount &lt;= principal.approvalLimit &amp;&amp;
+  resource.createdBy != principal
+};
+
+forbid (principal, action, resource)
+unless { principal.tenant == resource.tenant };</code></pre>
+<p><strong>The same rule in OPA/Rego:</strong></p>
+<pre><code>package invoices.authz
+import rego.v1
+
+default allow := false
+
+allow if {
+  input.action == "approve"
+  input.user.tenant == input.invoice.tenant
+  "approver" in input.user.roles
+  input.invoice.outlet in input.user.outlets
+  input.invoice.amount &lt;= input.user.approval_limit
+  input.invoice.created_by != input.user.id
+}</code></pre>
+<p>A policy test (a Python harness calling OPA's REST API):</p>
+<pre><code>def test_creator_cannot_approve(opa):
+    decision = opa.check("invoices/authz/allow", {
+        "action": "approve",
+        "user": {"id": "u1", "tenant": "t1", "roles": ["approver"], "outlets": ["o1"], "approval_limit": 100000},
+        "invoice": {"tenant": "t1", "outlet": "o1", "amount": 5000, "created_by": "u1"}})
+    assert decision is False</code></pre>
+<p><strong>The enforcement point</strong> (TypeScript): tenant-scoped fetch (404 if not visible), policy check, audit, then act.</p>
+<pre><code>app.post("/v1/invoices/:id/approve", requireAuth, async (req, res) =&gt; {
+  const inv = await invoices.getById(req.auth, req.params.id);   // tenant-scoped
+  const ok = await authz.isAllowed({ principal: req.auth, action: "approve", resource: toEntity(inv) });
+  await audit.record({ actor: req.auth.userId, action: "invoice.approve", resource: inv.id, allowed: ok });
+  if (!ok) return res.status(403).json({ title: "Not allowed to approve this invoice" });
+  await invoices.approve(req.auth, inv.id);
+  res.status(204).end();
+});</code></pre>
+<p><strong>Rule 5</strong> is a just-in-time grant: support requests access against a ticket, it is approved and expires, and every view is logged.</p>
+</details>
+<p>A ReBAC example with OpenFGA, for sharing reports with outlets and teams:</p>
+<pre><code>model
+  schema 1.1
+type user
+type team
+  relations
+    define member: [user]
+type outlet
+  relations
+    define manager: [user, team#member]
+type report
+  relations
+    define outlet: [outlet]
+    define viewer: [user, team#member] or manager from outlet
+
+// Check: can user:priya view report:spend-oct?
+resp, _ := fga.Check(ctx).Body(client.ClientCheckRequest{
+    User: "user:priya", Relation: "viewer", Object: "report:spend-oct"}).Execute()
+allowed := resp.GetAllowed()</code></pre>
+
+<div class="quiz" data-id="authz-rls">
+  <p class="qq">You enabled RLS on <code>invoices</code>, yet a nightly analytics job exported every tenant's rows. The job connects as the table owner. Why?</p>
+  <ol>
+    <li>RLS only applies to <code>UPDATE</code> statements</li>
+    <li data-correct>Table owners bypass RLS unless <code>FORCE ROW LEVEL SECURITY</code> is set (and superusers or <code>BYPASSRLS</code> roles always bypass it)</li>
+    <li><code>SET LOCAL</code> was missing, so RLS was disabled</li>
+  </ol>
+  <div class="why"><p>By default the owner is exempt from its own table's policies. Fix with <code>FORCE ROW LEVEL SECURITY</code> and separate roles for the app, migrations and analytics. A missing <code>SET LOCAL</code> would make <code>current_setting</code> fail or match nothing, not reveal everything.</p></div>
+</div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Model</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>In-code + framework (Spring Security, CASL, Pundit, Django permissions)</td><td>RBAC/ABAC</td><td>Simple, no extra infra</td><td>Logic scatters; hard to audit</td><td>Small apps, simple rules</td></tr>
+<tr><td>OPA (Rego)</td><td>ABAC, general policy</td><td>Works for APIs, Kubernetes admission, Terraform; partial evaluation</td><td>Rego learning curve; you supply the data</td><td>Policy-as-code across infra and apps</td></tr>
+<tr><td>Cedar / Amazon Verified Permissions</td><td>RBAC + ABAC</td><td>Readable, analysable language with formal verification tooling</td><td>Younger ecosystem</td><td>Application authz with clear policies</td></tr>
+<tr><td>Casbin</td><td>ACL/RBAC/ABAC via model files</td><td>Many languages, lightweight</td><td>Model config gets complex</td><td>Embedded library in polyglot stacks</td></tr>
+<tr><td>OpenFGA / SpiceDB / Permify / Ory Keto</td><td>ReBAC (Zanzibar-style)</td><td>Sharing graphs, list queries, consistency tokens</td><td>Another service; relationship data sync</td><td>Collaboration, hierarchies, sharing</td></tr>
+<tr><td>Oso / Permit.io / Aserto</td><td>Managed authz</td><td>Developer tooling, data filtering, UIs</td><td>Vendor dependency</td><td>Teams wanting managed authz</td></tr>
+<tr><td>PostgreSQL RLS / warehouse row policies</td><td>Data layer</td><td>Defence in depth enforced by the DB</td><td>Policy debugging; performance of complex policies</td><td>Multi-tenant pooled databases</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="authz-tenant-leak" data-title="One tenant gets another's weekly summary">
+  <div class="step" data-step="start">
+    <p>Monday 08:15. Support gets a message from the owner of "Spice Route Restaurants": their weekly spend summary email shows another company's suppliers and totals. The summary job ran at 06:00 for 3,400 tenants. What do you do first?</p>
+    <button data-go="stop">Stop the summary job, keep its logs, and start the breach process with security and legal</button>
+    <button data-go="rerun">Re-run the job for all tenants so everyone gets a correct email</button>
+    <button data-go="apologise">Reply to the customer with an apology and investigate during the sprint</button>
+  </div>
+  <div class="step" data-step="rerun" data-end="bad"><p>You don't know the cause yet, so the rerun may leak data a second time, to more tenants. You also overwrite the evidence you need to tell who saw what. Stop, preserve, then investigate.</p></div>
+  <div class="step" data-step="apologise" data-end="bad"><p>This is a cross-tenant data disclosure. It may carry regulatory notification deadlines (GDPR's 72 hours to the regulator, contractual windows with customers). It needs incident handling now, not a sprint ticket.</p></div>
+  <div class="step" data-step="stop">
+    <p>The job is stopped. Logs show the worker processes jobs for many tenants in a loop, and a module-level <code>currentTenant</code> variable set by job N was still in place when job N+1 ran a query whose tenant lookup failed silently. Which permanent fix do you lead with?</p>
+    <button data-go="fix">Set tenant context explicitly per job and clear it after; run the worker's DB session under RLS with <code>SET LOCAL app.tenant_id</code>; add tests that interleave tenants</button>
+    <button data-go="single">Run one worker process per tenant</button>
+    <button data-go="review">Ask reviewers to look out for global variables</button>
+  </div>
+  <div class="step" data-step="fix" data-end="good"><p>Explicit, scoped context removes the stale state, and RLS means that even if the context is wrong or missing, the database returns nothing rather than someone else's rows. Interleaved-tenant tests catch regressions. Then notify affected tenants as your breach process requires and record the timeline.</p></div>
+  <div class="step" data-step="single" data-end="meh"><p>It removes this bug, but 3,400 processes is expensive and the same shared-state mistake can appear in caches, search or queues. Fix the pattern with explicit context and database-level enforcement instead.</p></div>
+  <div class="step" data-step="review" data-end="bad"><p>Humans miss things in review; that's how this shipped. Isolation needs guardrails that fail closed (RLS, required tenant context) and tests, not vigilance.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Incident</th><th>What you see</th><th>Why</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Background job leaks across tenants</td><td>A tenant receives another tenant's weekly summary</td><td>Worker reused a cached "current tenant" from the previous job</td><td>Stop the job; notify affected tenants per breach process</td><td>Explicit per-job tenant context, cleared after; RLS in the worker's DB session; interleaved-tenant tests</td></tr>
+<tr><td>Mass assignment escalation</td><td>A user changed their own role to <code>tenant_admin</code></td><td><code>PATCH /users/me</code> bound the whole body, including <code>role</code></td><td>Revert roles; audit for others</td><td>Explicit request DTOs; property-level authorization checks</td></tr>
+<tr><td>Admin endpoint missing a check</td><td>Scan finds <code>/internal/tenants/:id/export</code> callable by any logged-in user</td><td>Route added without middleware; "nobody knows the URL"</td><td>Add checks; review logs</td><td>Deny-by-default routing (every route declares a policy); tests over routes × roles; separate admin deployment or network</td></tr>
+<tr><td>RLS bypassed</td><td>An analytics job exported all tenants into one tenant's report</td><td>Owner role bypasses RLS without <code>FORCE</code></td><td>Revoke; rerun correctly</td><td><code>FORCE ROW LEVEL SECURITY</code>; separate roles for app, migrations, analytics; least privilege</td></tr>
+<tr><td>Authz service outage</td><td>Every request fails with 500</td><td>Synchronous remote check per request, no cache or fallback</td><td>Scale or restore the service</td><td>PDP as sidecar or library with local policy and data; brief decision caching; deny-by-default for sensitive actions, graceful reads; HA</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Authorization is a product-wide capability. Centralise policies, standardise enforcement, make it testable and auditable.</li>
+<li>Tenant isolation must hold in every layer, with defence in depth: app checks + RLS + key design + tests.</li>
+<li>Pick the model by the shape of the domain: RBAC for job functions, ABAC for contextual rules, ReBAC for sharing and hierarchies. Mix deliberately.</li>
+<li>Solve the listing problem early (query filters or list APIs); it drives the architecture.</li>
+<li>Treat support and admin access as privileged operations with just-in-time grants and audit.</li>
+<li>Plan tenancy tiers (pool, bridge, silo) as a business and cost decision, with a migration path for tenants who grow.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>BOLA / IDOR</div><div>Accessing an object by ID without checking the caller may see it. Prevent with tenant-scoped repositories, object-level policy checks and cross-tenant tests.</div></div>
+  <div class="fc"><div>RBAC vs ABAC vs ReBAC</div><div>Roles for job functions; attributes for contextual rules (amount, outlet, time); relationships for sharing and hierarchies.</div></div>
+  <div class="fc"><div>PEP / PDP / PIP</div><div>Enforcement point asks; decision point decides; information point supplies extra attributes.</div></div>
+  <div class="fc"><div>The list problem</div><div>"Which objects can this user see?" Solve with DB filters, ListObjects/LookupResources, or partial evaluation.</div></div>
+  <div class="fc"><div>Pool, bridge, silo</div><div>Shared tables with tenant_id; schema or DB per tenant on shared servers; dedicated stack per tenant. Cost falls as isolation weakens.</div></div>
+  <div class="fc"><div>RLS pitfalls</div><div>Owners bypass without FORCE; superusers and BYPASSRLS always bypass; use SET LOCAL with transaction-mode poolers.</div></div>
+  <div class="fc"><div>Mass assignment</div><div>Binding a request body straight onto an entity lets clients set role or tenant. Use allowlisted DTOs.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>What's the difference between authentication and authorization?</summary><div class="a">
+<p>Authentication establishes <strong>who</strong> the caller is (password, passkey, SSO, token validation). Authorization decides <strong>what</strong> that identity may do with a given resource and action. Authentication happens once per session or token; authorization happens on every request and every object. A request can be fully authenticated and still unauthorized, which is why IDOR is so common: the token is valid, but nobody checked that this user may see invoice 1042. Errors map to 401 (not authenticated) and 403 or 404 (not allowed).</p>
+</div></details>
+<details class="q"><summary>Compare RBAC, ABAC and ReBAC with examples.</summary><div class="a">
+<p><strong>RBAC:</strong> roles grant permissions. "Finance can view payouts." Easy to audit, but explodes into many roles when context matters.</p>
+<p><strong>ABAC:</strong> rules over attributes of subject, resource, action and environment. "Approvers may approve invoices for their outlets up to their limit, from a managed device." Expressive, harder to answer "who can access X?".</p>
+<p><strong>ReBAC:</strong> permissions derived from relationships in a graph (Zanzibar). "Members of a team that a folder is shared with can view its documents." Great for sharing and hierarchies, needs a relationship store kept in sync.</p>
+<p>Real systems mix them: RBAC for coarse capabilities, ABAC/ReBAC for resource-level decisions.</p>
+</div></details>
+<details class="q"><summary>What is Broken Object Level Authorization, and how do you prevent it systematically?</summary><div class="a">
+<p>BOLA (IDOR) is accessing an object by its identifier without verifying the caller may access that specific object, e.g. changing <code>/invoices/1041</code> to <code>/1042</code>. It's OWASP API1.</p>
+<p>Prevent it structurally: tenant and user come from the verified token; all reads go through repositories that require that context and filter by it; a policy check on the specific object for actions; return 404 for "not yours" so existence isn't leaked; RLS as a backstop; random UUIDs as defence in depth (not a fix); automated tests that try every route with another tenant's IDs; deny-by-default routing.</p>
+</div></details>
+<details class="q"><summary>How would you implement "approvers can approve invoices for their outlets up to their limit, but not their own invoices"?</summary><div class="a">
+<p>This is ABAC. Fetch the invoice through a tenant-scoped repository (404 if not visible). Build the principal (tenant, roles, assigned outlets, approval limit, id) and resource (tenant, outlet, amount, createdBy) and ask a PDP, e.g. a Cedar or Rego policy: same tenant AND has approver role AND invoice outlet in user's outlets AND amount ≤ limit AND createdBy ≠ user. Default deny. Return 403 with a clear message if denied, audit every decision, then approve. Unit-test the policy, especially the separation-of-duties case and boundary amounts. For list views ("invoices I can approve"), translate to a query filter on tenant, outlet, amount and created_by.</p>
+</div></details>
+<details class="q"><summary>Compare pool, bridge and silo multi-tenancy models.</summary><div class="a">
+<p><strong>Pool:</strong> all tenants share tables with a <code>tenant_id</code>; cheapest and simplest to operate and migrate, but isolation is purely logical and must be enforced everywhere; noisy neighbours are a risk.</p>
+<p><strong>Bridge:</strong> schema or DB per tenant on shared servers; stronger isolation and easier per-tenant restore, but many schemas to migrate and more connections.</p>
+<p><strong>Silo:</strong> a dedicated stack per tenant; strongest isolation, per-tenant keys and regions, but expensive and slower to roll out changes.</p>
+<p>Most mature SaaS go hybrid: pool for small tenants, bridge or silo for large or regulated ones, with a migration path between tiers.</p>
+</div></details>
+<details class="q"><summary>How does PostgreSQL row-level security help, and what are its pitfalls?</summary><div class="a">
+<p>RLS attaches a predicate to every query on a table, e.g. <code>tenant_id = current_setting('app.tenant_id')::uuid</code>, with <code>WITH CHECK</code> for writes. Even if application code forgets a <code>WHERE</code>, the database won't return or accept other tenants' rows: defence in depth.</p>
+<p>Pitfalls: table owners bypass unless <code>FORCE ROW LEVEL SECURITY</code>; superusers and <code>BYPASSRLS</code> roles always bypass, so use separate least-privilege roles for app, migrations and analytics; with transaction-mode poolers you must <code>SET LOCAL</code> per transaction or context leaks between requests; complex policies can hurt performance (index on <code>tenant_id</code>); and debugging "why no rows?" is harder.</p>
+</div></details>
+<details class="q"><summary>How do you efficiently list all resources a user can access in a ReBAC system?</summary><div class="a">
+<p>Options: (1) ask the authorization service for the IDs (OpenFGA <code>ListObjects</code>, SpiceDB <code>LookupResources</code>), then fetch those from the DB; fine for moderate result sizes. (2) Combine coarse filters in SQL (tenant, type) with the ID list to keep it small. (3) Partial evaluation or data filtering that turns the policy into query conditions. (4) For very large sets, materialise or denormalise access (e.g. an ACL table or index field updated on relationship changes) and accept eventual consistency, using consistency tokens where freshness matters. Pagination and sort must happen after filtering, so design for it early.</p>
+</div></details>
+<details class="q"><summary>How would you design support staff access to customer data?</summary><div class="a">
+<p>No standing access. Support requests a just-in-time grant tied to a ticket, scoped to one tenant (ideally read-only and to specific data), approved by a second person or the customer, and expiring automatically (hours, not weeks). Every access is logged with the ticket ID and made visible to security and, ideally, to the customer. Require phishing-resistant MFA, run the tool on a separate origin or network, mask sensitive fields by default, review grants quarterly, and alert on unusual patterns. Impersonation, if offered, is clearly flagged and audited.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 47 · The OWASP Top 10</div>
+<section id="owasp" data-toc="OWASP Top 10"><h2>The OWASP Top 10</h2>
+
+<h3>The idea</h3>
+<p>The OWASP Top 10 is an awareness document from the Open Worldwide Application Security Project. It lists the most critical categories of web application risk, built from data contributed by many organisations plus community surveys.</p>
+<p>It is not a complete security standard; that is <strong>OWASP ASVS</strong> (Application Security Verification Standard). But it is the shared vocabulary of application security. A senior engineer should be able to explain every category, spot it in code review and name the standard defence.</p>
+<p>This chapter uses the <strong>2021 edition</strong>, the one most tools, courses and audits reference, with vulnerable and fixed code. It notes what changed in the 2025 update and covers the <strong>OWASP API Security Top 10</strong>, which matters just as much for backend engineers.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Fire inspectors don't invent new checks for each building. They use a checklist distilled from decades of real fires: blocked exits, faulty wiring, missing extinguishers, flammable storage. Passing it doesn't guarantee safety, but buildings that pass avoid the most common disasters. The OWASP Top 10 is that checklist for web applications.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TB
+  IN["Attacker input: URL, headers, body, files, tokens"] --> EDGE["Edge: WAF, rate limits, TLS"]
+  TM["Threat modeling, secure design - A04"] -. shapes .-> APP
+  EDGE --> APP[Application]
+  APP --> A01["Access control - A01"]
+  APP --> A03["Input and queries - A03"]
+  APP --> A07["Authentication - A07"]
+  APP --> A10["Outbound requests - A10 SSRF"]
+  APP --> DEP["Dependencies - A06, A08"]
+  APP --> CFG["Configuration - A05"]
+  APP --> CRY["Crypto and secrets - A02"]
+  APP --> LOG["Logging and monitoring - A09"]
+</pre>
+
+<h3>A01 Broken Access Control</h3>
+<p>Users act outside their intended permissions: IDOR, missing function-level checks, privilege escalation, CORS that trusts untrusted origins, forced browsing to admin pages, tampering with JWTs or cookies.</p>
+<p><strong>Defences:</strong> deny by default; server-side checks per object and per function; tenant-scoped data access; never trust client-side checks; rate limit and log access failures; restrictive CORS. (Chapter 46.)</p>
+
+<h3>A02 Cryptographic Failures</h3>
+<p>Formerly "sensitive data exposure". Data not encrypted in transit or at rest where it should be; weak or obsolete algorithms (MD5, SHA-1 for signatures, DES, ECB mode); hard-coded keys; passwords hashed with fast hashes; missing certificate validation; predictable randomness for tokens.</p>
+<p><strong>Defences:</strong> TLS everywhere with HSTS; encrypt sensitive data at rest with managed keys (KMS); modern primitives (AES-GCM, ChaCha20-Poly1305, Ed25519/ECDSA, Argon2id for passwords); cryptographically secure random generators; never roll your own crypto; classify data and don't store what you don't need. (Chapters 48 and 49.)</p>
+
+<h3>A03 Injection</h3>
+<p>Untrusted data is interpreted as code or commands: SQL, NoSQL, OS command, LDAP and template injection, and <strong>cross-site scripting (XSS)</strong>, which was merged into this category in 2021.</p>
+<div class="tbl"><table><thead><tr><th>Kind</th><th>Defence</th></tr></thead><tbody>
+<tr><td>SQL</td><td>Parameterised queries / prepared statements. Never build SQL by string concatenation. Use ORMs and query builders correctly and watch their raw-query escape hatches.</td></tr>
+<tr><td>NoSQL</td><td>Validate types: reject an object where a string is expected, which stops <code>{"$ne": null}</code>-style operator injection in MongoDB.</td></tr>
+<tr><td>OS command</td><td>Avoid shelling out. If you must, pass arguments as an array, never through a shell string.</td></tr>
+<tr><td>XSS</td><td>Context-aware output encoding (React, Angular and Vue escape by default; beware <code>dangerouslySetInnerHTML</code>, <code>[innerHTML]</code>, <code>v-html</code>); sanitise rich HTML with a proven library such as DOMPurify; Content Security Policy; HttpOnly cookies limit the damage.</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="owasp-sort-col">
+  <p class="qq">A report endpoint does <code>ORDER BY ${req.query.sort}</code>. A teammate says "just use a placeholder". Why won't that work, and what's the fix?</p>
+  <ol>
+    <li>Placeholders work for column names; just use <code>$1</code></li>
+    <li data-correct>Placeholders bind values, not identifiers; map the user's choice through an allowlist of known column names</li>
+    <li>Escape quotes in the sort value with a regex</li>
+    <li>Base64-encode the column name before inserting it</li>
+  </ol>
+  <div class="why"><p>A bound <code>$1</code> becomes a string literal, so <code>ORDER BY 'name'</code> sorts by a constant. Identifiers can't be parameterised, which is why people concatenate. The safe pattern is <code>const col = {name: "name", date: "created_at"}[req.query.sort] ?? "created_at"</code>. Escaping is fragile; encoding does nothing useful.</p></div>
+</div>
+
+<h3>A04 Insecure Design</h3>
+<p>Flaws in the design itself, not bugs in the implementation: missing business-logic limits (unlimited coupon use, negative quantities), no rate limiting on sensitive flows, trusting client-supplied prices, weak account recovery, no tenant isolation design.</p>
+<p><strong>Defences:</strong> threat modeling (Chapter 44), secure design patterns, abuse-case tests, reference architectures, security requirements in design docs.</p>
+
+<h3>A05 Security Misconfiguration</h3>
+<p>Default credentials; unnecessary features left on (debug endpoints, admin consoles, directory listing); verbose errors with stack traces; missing security headers; permissive cloud storage or security groups; outdated TLS settings; XML external entities (XXE) in parsers (merged here in 2021).</p>
+<p><strong>Defences:</strong> hardened, repeatable configuration through infrastructure as code; secure defaults; debug off in production; security headers; cloud security posture management; regular config review; minimal images.</p>
+
+<h3>A06 Vulnerable and Outdated Components</h3>
+<p>Libraries, frameworks, runtimes, OS packages or images with known vulnerabilities. The defining example is Log4Shell (CVE-2021-44228) in Log4j 2, December 2021.</p>
+<p><strong>Defences:</strong> software composition analysis (Dependabot, Renovate, Snyk, OWASP Dependency-Check, Trivy, Grype); SBOMs; patch SLAs by severity; remove unused dependencies; pin versions; watch advisories. (Chapter 50.)</p>
+
+<h3>A07 Identification and Authentication Failures</h3>
+<p>Credential stuffing, brute force, weak passwords, weak recovery, no MFA, session IDs in URLs, no session rotation after login, sessions that never expire, improper JWT validation.</p>
+<p><strong>Defences:</strong> Chapter 45: MFA and passkeys, breached-password checks, rate limiting, secure sessions, strict token validation, managed identity providers.</p>
+
+<h3>A08 Software and Data Integrity Failures</h3>
+<p>Trusting code or data without verifying it: insecure CI/CD, unsigned updates, dependencies from untrusted sources, <strong>insecure deserialisation</strong> (merged here), auto-update without signatures. The SolarWinds compromise (disclosed December 2020) is the well-known build-pipeline example.</p>
+<p><strong>Defences:</strong> signed artifacts and provenance (Sigstore/cosign, SLSA); protected CI/CD (least privilege, actions pinned by commit SHA, review for pipeline changes); never deserialise untrusted data with native serializers (Java <code>ObjectInputStream</code>, Python <code>pickle</code>, PHP <code>unserialize</code>); use JSON with schema validation. (Chapter 50.)</p>
+
+<div class="quiz" data-id="owasp-deser">
+  <p class="qq">Why is <code>pickle.loads(request.body)</code> dangerous even if you only expect a harmless dict?</p>
+  <ol>
+    <li>Pickle is slow and can cause timeouts</li>
+    <li data-correct>Native deserialisers can be told by the data itself to construct objects and call functions, so crafted bytes can execute code during loading</li>
+    <li>Pickle doesn't support Unicode</li>
+  </ol>
+  <div class="why"><p>Native formats encode "build this class and call this method", and the attacker controls the bytes. In Java this happens through "gadget chains" of classes on the classpath. The fix is a data-only format (JSON) parsed into an explicit DTO with unknown fields rejected. Performance and encoding aren't the issue.</p></div>
+</div>
+
+<h3>A09 Security Logging and Monitoring Failures</h3>
+<p>Attacks go unnoticed: no logs for logins, access failures or admin actions; logs nobody watches; no alerting; logs that leak secrets; no incident response plan.</p>
+<p><strong>Defences:</strong> log security-relevant events with context (user, tenant, IP, action, result); centralise and protect logs; alert on suspicious patterns; test detection; keep secrets and personal data out of logs. (Chapters 53, 57, 83.)</p>
+
+<h3>A10 Server-Side Request Forgery (SSRF)</h3>
+<p>The server fetches a URL supplied, directly or indirectly, by an attacker and so reaches internal services or cloud metadata. Capital One's 2019 breach involved SSRF against a misconfigured web application firewall to obtain cloud credentials, according to public court filings and reporting.</p>
+<p><strong>Defences:</strong> allowlist destinations; resolve DNS and block private, link-local and loopback ranges (after resolution and on every redirect); disable redirects; egress proxies and network policies; IMDSv2 on AWS (needs session tokens, which defeats many SSRF paths); never return raw fetched responses to users. (Chapters 26, 44.)</p>
+
+<div class="sort" data-id="owasp-sort" data-title="Name that OWASP category" data-bins="A01 Access control|A03 Injection|A05 Misconfiguration|A08 Integrity">
+  <p>Sort each finding into its OWASP Top 10 (2021) category.</p>
+  <ul>
+    <li data-bin="A01 Access control">CORS reflects any <code>Origin</code> header with credentials allowed<span class="note">Lets untrusted sites act with the user's session: access control.</span></li>
+    <li data-bin="A01 Access control">Any logged-in user can call <code>/admin/users/delete</code><span class="note">Missing function-level authorization.</span></li>
+    <li data-bin="A03 Injection">A supplier's company name contains a <code>&lt;script&gt;</code> that runs in the admin panel<span class="note">Stored XSS has been part of Injection since 2021.</span></li>
+    <li data-bin="A03 Injection">Login accepts <code>{"password": {"$ne": null}}</code><span class="note">NoSQL operator injection.</span></li>
+    <li data-bin="A05 Misconfiguration"><code>/actuator/env</code> is reachable from the internet<span class="note">A diagnostic feature left enabled and exposed.</span></li>
+    <li data-bin="A05 Misconfiguration">The XML parser resolves external entities<span class="note">XXE was merged into Misconfiguration in 2021.</span></li>
+    <li data-bin="A08 Integrity">A CI workflow uses a third-party action by mutable tag <code>@v3</code><span class="note">Running unverified code in the build pipeline: integrity.</span></li>
+    <li data-bin="A08 Integrity">An endpoint deserialises Java objects from the request body<span class="note">Insecure deserialisation lives in A08.</span></li>
+  </ul>
+</div>
+
+<h3>The 2025 update</h3>
+<p>OWASP published an updated Top 10 in late 2025. Notable reported changes:</p>
+<ul>
+<li>A new category for <strong>software supply chain failures</strong>, widening the old "vulnerable components" idea.</li>
+<li>A new category for <strong>mishandling of exceptional conditions</strong>: errors and edge cases handled unsafely.</li>
+<li><strong>SSRF folded into broken access control</strong>, which stays at the top.</li>
+</ul>
+<p>Because names and order changed, check owasp.org for the current list when you cite it in an audit. The defences in this chapter apply to both editions.</p>
+
+<h3>The OWASP API Security Top 10 (2023)</h3>
+<div class="tbl"><table><thead><tr><th>#</th><th>Risk</th><th>In short</th></tr></thead><tbody>
+<tr><td>API1</td><td>Broken Object Level Authorization</td><td>IDOR on object IDs</td></tr>
+<tr><td>API2</td><td>Broken Authentication</td><td>Weak login, token handling</td></tr>
+<tr><td>API3</td><td>Broken Object Property Level Authorization</td><td>Excessive data exposure + mass assignment</td></tr>
+<tr><td>API4</td><td>Unrestricted Resource Consumption</td><td>No limits, leading to DoS and cost attacks</td></tr>
+<tr><td>API5</td><td>Broken Function Level Authorization</td><td>Normal users reach admin functions</td></tr>
+<tr><td>API6</td><td>Unrestricted Access to Sensitive Business Flows</td><td>Automation abuse: scalping, spam</td></tr>
+<tr><td>API7</td><td>Server Side Request Forgery</td><td>As A10 above</td></tr>
+<tr><td>API8</td><td>Security Misconfiguration</td><td>As A05 above</td></tr>
+<tr><td>API9</td><td>Improper Inventory Management</td><td>Forgotten old versions, undocumented endpoints</td></tr>
+<tr><td>API10</td><td>Unsafe Consumption of APIs</td><td>Trusting third-party API responses too much</td></tr>
+</tbody></table></div>
+
+<h3>Security headers cheat list</h3>
+<div class="tbl"><table><thead><tr><th>Header</th><th>Purpose</th><th>Example</th></tr></thead><tbody>
+<tr><td>Strict-Transport-Security</td><td>Force HTTPS</td><td><code>max-age=31536000; includeSubDomains</code></td></tr>
+<tr><td>Content-Security-Policy</td><td>Restrict script, style and frame sources (XSS mitigation)</td><td><code>default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'</code></td></tr>
+<tr><td>X-Content-Type-Options</td><td>Stop MIME sniffing</td><td><code>nosniff</code></td></tr>
+<tr><td>Referrer-Policy</td><td>Limit referrer leakage</td><td><code>strict-origin-when-cross-origin</code></td></tr>
+<tr><td>Permissions-Policy</td><td>Disable unneeded browser features</td><td><code>camera=(), geolocation=()</code></td></tr>
+<tr><td>Cross-Origin-Opener-Policy / Cross-Origin-Resource-Policy</td><td>Isolation</td><td><code>same-origin</code></td></tr>
+<tr><td>Cookie flags</td><td>Protect sessions</td><td><code>HttpOnly; Secure; SameSite=Lax</code></td></tr>
+</tbody></table></div>
+<p><code>X-Frame-Options: DENY</code> is the older equivalent of <code>frame-ancestors 'none'</code>.</p>
+
+<div class="quiz" data-id="owasp-csp">
+  <p class="qq">How does <code>script-src 'self'</code> in a Content Security Policy help when an XSS bug slips through?</p>
+  <ol>
+    <li>It escapes all HTML output automatically</li>
+    <li data-correct>The browser refuses to run inline scripts and scripts from other origins, so most injected payloads don't execute</li>
+    <li>It encrypts cookies so they can't be stolen</li>
+    <li>It blocks the attacker's IP at the server</li>
+  </ol>
+  <div class="why"><p>CSP is a browser-enforced allowlist of script sources. Injected <code>&lt;script&gt;</code> tags and inline event handlers are blocked unless the policy allows them (avoid <code>'unsafe-inline'</code>). It is a second line of defence: you still need output encoding to fix the bug itself.</p></div>
+</div>
+
+<h3>Worked example: a code review of vulnerable endpoints</h3>
+<details class="try"><summary>Try it yourself first: for each snippet below, name the category and the fix before reading on</summary>
+<p><strong>1. SQL injection (Node.js)</strong></p>
+<pre><code>// VULNERABLE: string concatenation
+const rows = await db.query(`SELECT * FROM suppliers WHERE name LIKE '%${req.query.q}%'`);
+
+// FIXED: parameterised, tenant-scoped, length-limited, capped result size
+const q = String(req.query.q ?? "").slice(0, 100);
+const rows = await db.query(
+  "SELECT id, name FROM suppliers WHERE tenant_id = $1 AND name ILIKE $2 ORDER BY name LIMIT 50",
+  [req.auth.tenantId, `%${q}%`]);</code></pre>
+<p><strong>2. NoSQL operator injection (MongoDB, Python)</strong></p>
+<pre><code># VULNERABLE: a body with {"password": {"$ne": null}} matches any password
+user = db.users.find_one({"email": body["email"], "password": body["password"]})
+
+# FIXED: enforce types with a schema; compare hashes in code
+class Login(BaseModel):
+    email: EmailStr
+    password: str
+data = Login.model_validate(body)
+user = db.users.find_one({"email": data.email})
+ok = user and argon2.verify(user["password_hash"], data.password)</code></pre>
+<p><strong>3. Command injection (Go)</strong></p>
+<pre><code>// VULNERABLE: the shell interprets ; &amp;&amp; $() in filename
+exec.Command("sh", "-c", "pdftotext "+filename+" out.txt").Run()
+
+// FIXED: no shell; arguments as separate values; validated name inside a temp dir
+if !regexp.MustCompile(`^[a-zA-Z0-9._-]{1,100}$`).MatchString(base) { return errBadName }
+exec.CommandContext(ctx, "pdftotext", filepath.Join(tmpDir, base), filepath.Join(tmpDir, "out.txt")).Run()</code></pre>
+<p><strong>4. XSS in React</strong></p>
+<pre><code>// VULNERABLE: renders supplier-provided HTML directly
+&lt;div dangerouslySetInnerHTML={{ __html: supplier.notes }} /&gt;
+
+// FIXED: sanitise with DOMPurify (or just render as text)
+&lt;div dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(supplier.notes, { USE_PROFILES: { html: true } }) }} /&gt;</code></pre>
+<p><strong>5. Insecure deserialisation (Java)</strong></p>
+<pre><code>// VULNERABLE: native deserialisation of request bytes
+Object o = new ObjectInputStream(request.getInputStream()).readObject();
+
+// FIXED: JSON into an explicit DTO, unknown properties rejected
+ObjectMapper mapper = new ObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, true);
+ImportRequest req = mapper.readValue(request.getInputStream(), ImportRequest.class);</code></pre>
+<p><strong>6. Security headers with Helmet (Express)</strong></p>
+<pre><code>app.use(helmet({
+  contentSecurityPolicy: { directives: {
+    defaultSrc: ["'self'"], scriptSrc: ["'self'"], objectSrc: ["'none'"],
+    frameAncestors: ["'none'"], upgradeInsecureRequests: [] } },
+  hsts: { maxAge: 31536000, includeSubDomains: true },
+}));
+app.disable("x-powered-by");</code></pre>
+<p><strong>7. Unrestricted resource consumption (API4):</strong> add limits everywhere: page-size caps, request body limits, upload size limits, per-user and per-tenant rate limits, timeouts on expensive queries, and quotas on costly operations such as OCR and AI calls.</p>
+</details>
+
+<div class="widget" data-widget="ratelimit" data-title="Limits against resource consumption (API4)"><p>Burst requests at a token bucket and a fixed window. Per-user and per-tenant limits like these are the first defence against unrestricted resource consumption and automated abuse of business flows (API6).</p></div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Category</th><th>Tools</th><th>Notes</th></tr></thead><tbody>
+<tr><td>SAST (static analysis)</td><td>Semgrep, CodeQL, SonarQube, Snyk Code, Checkmarx, Bandit (Python), gosec (Go), ESLint security plugins</td><td>Run in CI on every PR; tune rules to reduce noise</td></tr>
+<tr><td>SCA (dependencies)</td><td>Dependabot, Renovate, Snyk Open Source, OWASP Dependency-Check, Trivy, Grype, npm audit, pip-audit, govulncheck</td><td>govulncheck reports only vulnerable functions you actually reach</td></tr>
+<tr><td>DAST (dynamic scanning)</td><td>OWASP ZAP, Burp Suite, Nuclei, StackHawk</td><td>Scan staging; authenticated scans find more</td></tr>
+<tr><td>Secrets scanning</td><td>Gitleaks, TruffleHog, GitHub secret scanning and push protection</td><td>Block at commit or push time</td></tr>
+<tr><td>IaC / config scanning</td><td>Checkov, tfsec/Trivy config, KICS; AWS Security Hub, Defender for Cloud, Security Command Center</td><td>Catch misconfiguration before deploy</td></tr>
+<tr><td>WAF</td><td>Cloudflare, AWS WAF, Cloud Armor, Azure WAF, ModSecurity with OWASP Core Rule Set</td><td>Defence in depth and virtual patching; not a substitute for fixing code</td></tr>
+<tr><td>Standards</td><td>OWASP ASVS, Cheat Sheet Series, API Security Top 10</td><td>ASVS for detailed verification requirements</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="owasp-cve" data-title="A critical CVE drops on a Friday">
+  <div class="step" data-step="start">
+    <p>Friday 16:30. A critical remote-code-execution CVE is announced in a widely used logging library. Exploit attempts appear in your WAF logs within two hours. You run about 120 services in four languages. What first?</p>
+    <button data-go="inventory">Query your SBOMs and SCA inventory for every artifact that contains the vulnerable versions, and turn on WAF virtual patching for the known exploit patterns</button>
+    <button data-go="grep">Ask every team lead to grep their repos and reply by Monday</button>
+    <button data-go="waf-only">Enable the WAF rule and wait for the vendor's next minor release</button>
+  </div>
+  <div class="step" data-step="grep" data-end="bad"><p>Manual grep misses transitive dependencies (the library is usually pulled in deep in the tree) and images built long ago, and Monday is days of exposure while exploitation is live. You need a machine-readable inventory you can query in minutes.</p></div>
+  <div class="step" data-step="waf-only" data-end="bad"><p>WAF rules buy time but attackers find encodings that slip past signatures, and internal paths (log lines built from headers, queue messages) never touch the WAF. Virtual patching is a bridge to real patching, not a replacement.</p></div>
+  <div class="step" data-step="inventory">
+    <p>The SBOM query finds 37 affected services, 9 internet-facing. How do you roll out?</p>
+    <button data-go="prioritise">Patch the internet-facing 9 first (or apply the vendor's config mitigation), then the rest by exposure, tracking each to closure; rotate secrets on any service with signs of exploitation</button>
+    <button data-go="bigbang">Bump the version in all 37 at once and deploy everything together</button>
+    <button data-go="wait">Patch during the next sprint since the WAF is on</button>
+  </div>
+  <div class="step" data-step="prioritise" data-end="good"><p>Exposure-ordered patching shrinks real risk fastest, mitigations cover services that can't redeploy immediately, and tracking to closure stops stragglers. Afterwards: SBOM per artifact, patch SLAs by severity, automated dependency updates, and a drill of "how fast can we patch everything?"</p></div>
+  <div class="step" data-step="bigbang" data-end="meh"><p>It might work, but one incompatible upgrade can break many services at once on a Friday evening, and you can't tell which change caused what. Order by exposure and roll out in waves.</p></div>
+  <div class="step" data-step="wait" data-end="bad"><p>Active exploitation plus internet-facing services means hours matter. The WAF is not complete coverage.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Incident</th><th>What you see</th><th>Why</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>SQL injection in a legacy report</td><td>WAF alerts on <code>UNION SELECT</code>; odd queries in <code>pg_stat_statements</code></td><td><code>ORDER BY ${req.query.sort}</code>: identifiers can't be placeholders, so someone concatenated</td><td>WAF rule; hotfix with an allowlist of sortable columns</td><td>Allowlist identifiers; SAST rule for string-built SQL; least-privilege DB user; audit logs for exfiltration</td></tr>
+<tr><td>Stored XSS steals admin sessions</td><td>Admin accounts act strangely; a script sits in a supplier's company name</td><td>Legacy admin template rendered it unescaped; session cookie not HttpOnly</td><td>Remove payload; revoke admin sessions; rotate credentials</td><td>Output encoding everywhere, CSP, HttpOnly, input validation for names, admin panel on a separate origin with stricter policies</td></tr>
+<tr><td>Critical library CVE</td><td>Exploitation attempts within hours of disclosure</td><td>Dependency deep in the tree</td><td>Find affected services with SBOMs/SCA; patch or mitigate; WAF virtual patch</td><td>SBOM per artifact; patch SLAs; automated updates; rehearse fleet-wide patching</td></tr>
+<tr><td>Debug endpoint exposed</td><td>Attackers download heap dumps and env vars from <code>/actuator/env</code> or <code>/debug/pprof</code></td><td>Framework diagnostics enabled and public</td><td>Block paths at the edge; rotate secrets</td><td>Production profiles disable diagnostics or move them to an internal port with auth; config scanning in CI</td></tr>
+<tr><td>Old API version still live</td><td>Scraping through <code>/v1/</code>, which lacks <code>/v2/</code>'s authz fixes</td><td>Improper inventory (API9)</td><td>Apply the fixes or shut <code>/v1</code> down</td><td>API inventory with owners; deprecation and sunset process; gateway enforcement for all versions</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Know the categories cold and look for them in review, especially access control, injection and SSRF in backend code.</li>
+<li>Prefer safe-by-default building blocks: query builders, auto-escaping templates, SSRF-safe clients, tenant-scoped repositories, DTOs.</li>
+<li>Shift left but keep defence in depth: SAST, SCA and secrets scanning in CI, DAST in staging, WAF at the edge, monitoring in production.</li>
+<li>Use OWASP ASVS as the detailed checklist for important systems.</li>
+<li>Treat security findings like bugs with SLAs, prioritised by exploitability and impact.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>OWASP 2021: A01 to A05</div><div>Broken Access Control, Cryptographic Failures, Injection, Insecure Design, Security Misconfiguration.</div></div>
+  <div class="fc"><div>OWASP 2021: A06 to A10</div><div>Vulnerable and Outdated Components, Identification and Authentication Failures, Software and Data Integrity Failures, Logging and Monitoring Failures, SSRF.</div></div>
+  <div class="fc"><div>Stopping injection</div><div>Parameterise values, allowlist identifiers, validate types (NoSQL), no shell strings, output encoding plus CSP for XSS.</div></div>
+  <div class="fc"><div>Insecure deserialisation</div><div>Native formats can build arbitrary objects and run code. Use JSON into explicit DTOs and reject unknown fields.</div></div>
+  <div class="fc"><div>API-only risks</div><div>Unrestricted resource consumption (API4), sensitive business flows (API6), improper inventory (API9), unsafe consumption of APIs (API10).</div></div>
+  <div class="fc"><div>2025 changes</div><div>New supply-chain and exceptional-conditions categories; SSRF folded into access control, which stays first.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Name the OWASP Top 10 (2021) categories and give one example of each.</summary><div class="a">
+<ol>
+<li><strong>A01 Broken Access Control:</strong> IDOR on <code>/invoices/{id}</code>.</li>
+<li><strong>A02 Cryptographic Failures:</strong> passwords hashed with SHA-1; no TLS on an internal hop carrying PII.</li>
+<li><strong>A03 Injection:</strong> SQL built by concatenation; stored XSS.</li>
+<li><strong>A04 Insecure Design:</strong> coupon that can be applied unlimited times; trusting client-sent prices.</li>
+<li><strong>A05 Security Misconfiguration:</strong> public <code>/actuator/env</code>; open S3 bucket; XXE.</li>
+<li><strong>A06 Vulnerable Components:</strong> Log4Shell in an unpatched service.</li>
+<li><strong>A07 Auth Failures:</strong> no rate limit on login enabling credential stuffing; JWT without <code>aud</code> check.</li>
+<li><strong>A08 Integrity Failures:</strong> Java native deserialisation; unpinned CI actions; unsigned updates.</li>
+<li><strong>A09 Logging and Monitoring Failures:</strong> no alert on 10,000 failed logins.</li>
+<li><strong>A10 SSRF:</strong> image import fetching cloud metadata.</li>
+</ol>
+</div></details>
+<details class="q"><summary>How do you prevent SQL injection when the user chooses a sort column?</summary><div class="a">
+<p>Placeholders bind values, not identifiers, so you can't parameterise <code>ORDER BY</code>. Map the user's input through a fixed allowlist: <code>{"name": "name", "date": "created_at"}</code>, with a default for anything else, and do the same for the direction (<code>ASC</code>/<code>DESC</code> only). Never insert the raw string. Back it up with a SAST rule against string-built SQL, a least-privilege DB user, and if the query builder offers identifier quoting, use it on the allowlisted value.</p>
+</div></details>
+<details class="q"><summary>What is NoSQL operator injection and how do you prevent it?</summary><div class="a">
+<p>Document databases like MongoDB accept query operators as JSON objects. If you pass request fields straight into a query, an attacker can send an object instead of a string, e.g. <code>{"password": {"$ne": null}}</code>, which matches any password, or use <code>$regex</code>/<code>$where</code> to probe or run expensive queries. Prevent it by validating types with a schema (Pydantic, Zod, Joi) so only strings get through, never comparing secrets in the query (look up by email, verify the hash in code), disabling server-side JavaScript, and sanitising keys that start with <code>$</code>.</p>
+</div></details>
+<details class="q"><summary>How does Content Security Policy help against XSS?</summary><div class="a">
+<p>CSP is a response header that tells the browser which sources may provide scripts, styles, frames and so on. With <code>script-src 'self'</code> (or nonces/hashes) and no <code>'unsafe-inline'</code>, injected inline scripts and event handlers don't run and scripts from attacker domains are blocked; <code>object-src 'none'</code> and <code>frame-ancestors 'none'</code> close other vectors. It's defence in depth: it reduces the impact of an XSS bug you missed, but output encoding and sanitisation remain the primary fix. Roll it out with <code>Content-Security-Policy-Report-Only</code> first to find breakage.</p>
+</div></details>
+<details class="q"><summary>What is SSRF and how do you defend against it in a cloud environment?</summary><div class="a">
+<p>Server-side request forgery: the attacker makes your server send a request to a destination they choose, typically internal services or the cloud metadata endpoint <code>169.254.169.254</code>, which can return credentials. Defences in layers: allowlist destinations where possible; for arbitrary URLs, resolve DNS, block private/loopback/link-local ranges, and connect to the vetted IP (to defeat rebinding); disable or re-check redirects; route through an egress proxy and network policies; enforce IMDSv2 (session tokens via PUT) and minimal IAM on the instance; don't return raw responses or detailed errors; and threat model every "fetch a URL" feature (webhooks, importers, PDF renderers).</p>
+</div></details>
+<details class="q"><summary>Why is native object deserialisation dangerous?</summary><div class="a">
+<p>Native formats (Java serialization, Python pickle, PHP unserialize, .NET BinaryFormatter) describe which classes to instantiate and can trigger methods during reconstruction. An attacker who controls the bytes can chain existing classes on the classpath ("gadget chains") into remote code execution, or cause denial of service. You don't need a bug in your code; the classpath is enough. Use data-only formats such as JSON or protobuf into explicit DTOs, reject unknown fields, and if legacy code must deserialise, use strict class allowlists (Java serialization filters) and sign the data.</p>
+</div></details>
+<details class="q"><summary>What's in the OWASP API Security Top 10 that's not emphasised in the web Top 10?</summary><div class="a">
+<p>It splits authorization into object level (API1), property level (API3: excessive data exposure and mass assignment) and function level (API5). It adds <strong>unrestricted resource consumption</strong> (API4: no limits on page size, uploads, expensive calls, leading to DoS and bills), <strong>unrestricted access to sensitive business flows</strong> (API6: bots scalping or spamming legitimate flows), <strong>improper inventory management</strong> (API9: forgotten old versions and undocumented endpoints), and <strong>unsafe consumption of APIs</strong> (API10: trusting third-party responses, following their redirects, not validating their data).</p>
+</div></details>
+<details class="q"><summary>How would you respond to a newly announced critical vulnerability in a common library?</summary><div class="a">
+<p>Treat it as an incident. (1) Assess: read the advisory for affected versions, exploit conditions and available mitigations. (2) Inventory: query SBOMs/SCA for every artifact and image that includes the vulnerable versions, including transitive dependencies. (3) Mitigate fast: WAF virtual patching, config flags or environment mitigations from the vendor. (4) Patch by exposure: internet-facing and sensitive services first, in waves, tracked to closure. (5) Hunt: check logs for exploitation; if found, follow breach response and rotate secrets. (6) Afterwards: patch SLAs by severity, automated dependency updates, SBOM per artifact, and a rehearsal of how fast you can patch the fleet.</p>
+</div></details>
+</section>

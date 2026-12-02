@@ -1,0 +1,1079 @@
+<div class="callout key"><span class="lbl">In this phase</span><p>You will be able to explain monitoring versus observability, design a structured logging pipeline on ELK or Loki, and instrument a service with Prometheus metrics using the RED and USE methods, with PromQL that answers real incident questions.</p></div>
+
+<div class="part-label">Chapter 52 · Monitoring vs Observability</div>
+<section id="mon-vs-obs" data-toc="Monitoring vs observability"><h2>Monitoring vs observability</h2>
+
+<h3>The idea</h3>
+<p><strong>Monitoring</strong> means watching signals you already know matter (CPU, error rate, latency, queue depth) and alerting when they cross thresholds you picked in advance. It answers questions you knew to ask, such as "is the error rate above 1%?"</p>
+<p><strong>Observability</strong> is the ability to work out <em>why</em> a system behaves as it does by exploring its outputs: logs, metrics, traces, events and profiles. It handles questions nobody anticipated, such as "why are checkout requests from one tenant on Android 7.2 slow, but only when the cart has more than 40 items?"</p>
+<p>Monitoring tells you <em>that</em> something is wrong. Observability helps you find <em>what</em> and <em>why</em>. Distributed systems fail in new ways that spread across services, so you need both, and you need them designed in from the start rather than bolted on after the first big outage.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A car dashboard is monitoring: speed, fuel and a handful of warning lights. Fast and essential, but it only knows the conditions it was built for. When the "check engine" light comes on, the mechanic plugs in a diagnostic computer (observability) that reads detailed sensor data, fault codes and history to work out which sensor failed and why. You need the dashboard while driving and the diagnostics to fix the car.</p></div>
+
+<h3>How the parts connect</h3>
+<p>Instrument once, collect centrally, store each signal in a backend built for it, correlate in one UI, and alert on symptoms.</p>
+<pre class="mermaid">
+flowchart TD
+  S["Services with OTel SDKs"] --> C["OTel Collector / agents"]
+  X["Exporters: k8s, nodes, DBs"] --> C
+  C --> M["Metrics: Prometheus / Mimir"]
+  C --> L["Logs: Loki / Elasticsearch"]
+  C --> T["Traces: Tempo / Jaeger"]
+  C --> P["Profiles: Pyroscope / Parca"]
+  M & L & T & P --> G["Grafana or vendor UI"]
+  M --> A["SLO and symptom alerts"]
+  A --> O["On-call: PagerDuty / incident.io"]
+</pre>
+
+<h3>The signals</h3>
+<div class="tbl"><table><thead><tr><th>Signal</th><th>What it is</th><th>Strength</th><th>Weakness</th><th>Example</th></tr></thead><tbody>
+<tr><td>Metrics</td><td>Numbers aggregated over time (counters, gauges, histograms) with labels</td><td>Cheap to store and query; great for trends and alerts</td><td>No per-request detail; high-cardinality labels are expensive</td><td><code>http_requests_total{route="/orders",status="500"}</code></td></tr>
+<tr><td>Logs</td><td>Timestamped records of discrete events, ideally structured JSON</td><td>Rich, flexible detail</td><td>Expensive at volume; hard to correlate without IDs</td><td><code>{"level":"error","msg":"payment failed","order_id":"o_9","trace_id":"..."}</code></td></tr>
+<tr><td>Traces</td><td>The path of one request across services, as a tree of timed spans</td><td>Show where time goes and which hop failed</td><td>Need sampling at scale; instrumentation effort</td><td>checkout span → pricing span → DB span</td></tr>
+<tr><td>Profiles</td><td>Where CPU, memory and locks are spent in code, continuously</td><td>Find hot functions and leaks</td><td>Runtime support varies</td><td>Flame graph with JSON serialisation at 40% CPU</td></tr>
+<tr><td>Wide events</td><td>One high-dimensional record per unit of work, with many fields</td><td>Answer arbitrary questions by slicing on any field</td><td>Need columnar storage and good tooling</td><td>One event per request with 50 fields (tenant, version, cart size...)</td></tr>
+</tbody></table></div>
+<p>"Three pillars" (metrics, logs, traces) is the popular framing. Many practitioners, including the authors of <em>Observability Engineering</em> (Majors, Fong-Jones and Miranda), argue the real goal is correlated, high-cardinality, high-dimensional data you can slice freely, with the signals linked by shared IDs.</p>
+
+<div class="quiz" data-id="obs-signal">
+  <p class="qq">You need to know which function is burning 40% of a service's CPU. Which signal answers that most directly?</p>
+  <ol>
+    <li>Metrics, because CPU usage is a metric</li>
+    <li>Traces, because they show where time goes</li>
+    <li data-correct>Continuous profiles, shown as a flame graph</li>
+    <li>Structured logs at DEBUG level</li>
+  </ol>
+  <div class="why"><p>A CPU metric tells you the service is hot, not which code is hot. Traces show time per hop or span, not per function inside a process. A profiler samples stacks and shows exactly which functions consume CPU.</p></div>
+</div>
+
+<h3>Known-unknowns vs unknown-unknowns</h3>
+<ul>
+<li><strong>Known-unknowns</strong> are failures you can predict: a disk fills, a queue backs up. Dashboards and threshold alerts cover them.</li>
+<li><strong>Unknown-unknowns</strong> are novel combinations: a new client version, plus one tenant's config, plus a cache-miss pattern. You need to ask new questions of the telemetry you already have, without shipping new code.</li>
+</ul>
+<p>The more distributed and dynamic the system (microservices, autoscaling, feature flags), the larger the share of unknown-unknowns.</p>
+
+<h3>Cardinality and dimensionality</h3>
+<ul>
+<li><strong>Cardinality</strong>: the number of distinct values a label or field can take. <code>user_id</code> has millions; <code>status_class</code> has five.</li>
+<li><strong>Dimensionality</strong>: the number of fields on each event.</li>
+</ul>
+<p>Prometheus-style metric stores keep one time series per unique label combination, so a label like user ID, request ID or full URL explodes memory and storage. Logs, traces and event stores cope with high cardinality much better.</p>
+<div class="callout key"><span class="lbl">Rule of thumb</span><p>Metrics for low-cardinality aggregates and alerting. Logs, traces and events for high-cardinality detail. <strong>Exemplars</strong> (a trace ID attached to a metric sample) bridge the two.</p></div>
+
+<div class="quiz" data-id="obs-card">
+  <p class="qq">A developer wants to add <code>user_id</code> as a label on the request counter "so we can debug per user". What is the best response?</p>
+  <ol>
+    <li>Fine, Prometheus compresses labels so cost is negligible</li>
+    <li data-correct>Keep the counter low-cardinality and put user_id on trace attributes or log fields instead</li>
+    <li>Add it, but only on the histogram, not the counter</li>
+    <li>Hash the user_id first to reduce its size</li>
+  </ol>
+  <div class="why"><p>Every distinct user creates a new series, and on a histogram each series is multiplied again by the bucket count. Hashing doesn't reduce the number of distinct values. High-cardinality IDs belong in traces and logs, which are built for them.</p></div>
+</div>
+
+<h3>Correlation: the glue</h3>
+<p>Each signal is useful alone; linked together they multiply in value.</p>
+<ul>
+<li>Every log line carries <code>trace_id</code> and <code>span_id</code>.</li>
+<li>Metrics carry <strong>exemplars</strong> that point to example traces.</li>
+<li>Traces carry resource attributes (service, version, region, pod) and business attributes (tenant tier, route).</li>
+<li>Dashboards let you click from a latency spike → exemplar trace → that trace's logs → the profile for that service and time.</li>
+</ul>
+<p><strong>OpenTelemetry (OTel)</strong> is the CNCF project formed by merging OpenTracing and OpenCensus. It provides vendor-neutral APIs, SDKs, semantic conventions and the Collector for traces, metrics and logs (profiles support is still developing). Instrument once, send anywhere.</p>
+
+<h3>What to monitor</h3>
+<div class="tbl"><table><thead><tr><th>Method</th><th>From</th><th>Signals</th><th>Applies to</th></tr></thead><tbody>
+<tr><td>Four golden signals</td><td>Google SRE book</td><td>Latency, traffic, errors, saturation</td><td>Any user-facing system</td></tr>
+<tr><td>RED</td><td>Tom Wilkie</td><td>Rate, Errors, Duration</td><td>Request-driven services</td></tr>
+<tr><td>USE</td><td>Brendan Gregg</td><td>Utilization, Saturation, Errors</td><td>Resources: CPU, memory, disk, network, pools</td></tr>
+<tr><td>Business metrics</td><td>Your domain</td><td>Orders/min, invoices processed, payment success rate</td><td>Often the first to show what customers notice</td></tr>
+</tbody></table></div>
+<p>Chapter 54 goes deeper on metrics and Chapter 56 on SLOs.</p>
+
+<h3>Symptom-based vs cause-based alerting</h3>
+<div class="grid2"><div><h4>Symptom-based</h4><p>Fires on what users feel: error rate, latency, availability against an SLO. Fewer pages, and each one means something.</p></div><div><h4>Cause-based</h4><p>Fires on internal conditions: CPU at 90%, a pod restarted. Often noisy and not actionable. A pod restart Kubernetes already handled is not worth waking someone.</p></div></div>
+<div class="callout key"><span class="lbl">Key idea</span><p>Page on symptoms. Use cause signals for dashboards, tickets and diagnosis (Chapter 57).</p></div>
+
+<div class="quiz" data-id="obs-symptom">
+  <p class="qq">Which of these should page a human at 3 a.m.?</p>
+  <ol>
+    <li>One of 12 pods restarted and is healthy again</li>
+    <li>Node CPU at 92% for 5 minutes, with latency normal</li>
+    <li data-correct>Checkout success rate is burning the monthly error budget 14 times too fast</li>
+    <li>A single disk error logged on a replica</li>
+  </ol>
+  <div class="why"><p>Only the checkout alert describes harm to users that a human needs to act on now. High CPU with normal latency is a capacity ticket. A self-healed restart is noise. A single disk error is worth a ticket or a dashboard, not a page.</p></div>
+</div>
+
+<h3>Observability as a design property</h3>
+<ul>
+<li><strong>Standards in service templates</strong>: OTel SDK, structured logging, standard metrics, health endpoints.</li>
+<li><strong>Propagate context</strong>: the W3C Trace Context <code>traceparent</code> header across HTTP, gRPC and messages.</li>
+<li><strong>Meaningful names</strong>: consistent service names; span names like <code>GET /orders/{id}</code>, never raw URLs; metric names with units.</li>
+<li><strong>Business context</strong>: tenant ID or tier, feature flag variant, app version on traces and events.</li>
+<li><strong>Telemetry budgets</strong>: sampling, retention tiers, dropping noisy logs. Cost grows fast.</li>
+<li><strong>Ownership</strong>: each service's team owns its dashboards, SLOs and runbooks.</li>
+</ul>
+
+<h3>Cost management</h3>
+<p>Unmanaged, observability spend can rival infrastructure spend. The levers:</p>
+<ul>
+<li><strong>Sample traces</strong>: head-based for simplicity, tail-based to keep the errors and slow traces.</li>
+<li><strong>Cut log volume</strong>: no debug logs in production, sample repetitive lines, turn counts into metrics.</li>
+<li><strong>Control metric cardinality</strong>: relabel and drop unused series.</li>
+<li><strong>Tiered retention</strong>: hot for 7 to 15 days, then cold or archived in object storage.</li>
+<li><strong>Cheap backends</strong>: object-storage-backed stores such as Loki, Tempo, Mimir and ClickHouse-based tools.</li>
+</ul>
+
+<h3>Worked example: from "it's slow" to root cause</h3>
+<p>Illustrative numbers. Monday 10:05, an SLO alert fires: checkout p99 has been over 1.5 s for 10 minutes. The target is 99% of requests under 800 ms.</p>
+<details class="try"><summary>Try it yourself first: which signal do you open at each step? Then reveal.</summary>
+<ol>
+<li><strong>Dashboards (monitoring).</strong> The RED dashboard shows checkout p99 rising from 600 ms to 2.1 s. Errors and traffic are normal. Saturation panels: CPU fine, but the <em>pricing</em> service's DB connection pool is at 100%.</li>
+<li><strong>Exemplars to traces.</strong> Click a slow exemplar on the latency panel. The trace shows checkout → pricing taking 1.8 s, and inside pricing, 40 sequential <code>SELECT</code> spans against the promotions table, about 40 ms each. That is the N+1 query pattern.</li>
+<li><strong>Slice by dimension (observability).</strong> Query traces where <code>service=pricing AND duration &gt; 1s</code>, grouped by <code>tenant.tier</code>, <code>app.version</code> and <code>cart.items_bucket</code>. Almost every slow trace has <code>cart.items_bucket = 40+</code> and <code>pricing.version = 3.18.0</code>, deployed at 09:50.</li>
+<li><strong>Logs for one trace.</strong> Structured logs with the same <code>trace_id</code> show "loading promotions per item" messages that 3.18.0 introduced.</li>
+<li><strong>Profile.</strong> The pricing CPU profile shows time mostly waiting on DB I/O, confirming the problem is query volume, not CPU.</li>
+</ol>
+<p><strong>Fix:</strong> roll pricing back to 3.17.4 (latency recovers within minutes), then fix the N+1 with one batched query, and add a regression test plus a span-count check.</p>
+</details>
+
+<p>The instrumentation that made this possible, in TypeScript with OpenTelemetry:</p>
+<pre><code>// tracing.ts — loaded before the app
+import { NodeSDK } from "@opentelemetry/sdk-node";
+import { getNodeAutoInstrumentations } from "@opentelemetry/auto-instrumentations-node";
+import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http";
+import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-http";
+import { PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics";
+import { resourceFromAttributes } from "@opentelemetry/resources";
+
+new NodeSDK({
+  resource: resourceFromAttributes({ "service.name": "pricing",
+    "service.version": process.env.APP_VERSION, "deployment.environment.name": "prod" }),
+  traceExporter: new OTLPTraceExporter({ url: "http://otel-collector:4318/v1/traces" }),
+  metricReader: new PeriodicExportingMetricReader({
+    exporter: new OTLPMetricExporter({ url: "http://otel-collector:4318/v1/metrics" }) }),
+  instrumentations: [getNodeAutoInstrumentations()],   // HTTP, Express, pg, ioredis, kafkajs...
+}).start();
+
+// business attributes on the active span
+import { trace } from "@opentelemetry/api";
+trace.getActiveSpan()?.setAttributes({ "tenant.tier": req.tenant.tier,
+  "cart.items_bucket": bucket(cart.items.length), "feature.new_pricing": flags.newPricing });</code></pre>
+<p>Python (FastAPI) with zero-code auto-instrumentation and log correlation:</p>
+<pre><code>pip install opentelemetry-distro opentelemetry-exporter-otlp
+opentelemetry-bootstrap -a install
+OTEL_SERVICE_NAME=invoicing OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317 \
+OTEL_PYTHON_LOG_CORRELATION=true opentelemetry-instrument uvicorn app:app</code></pre>
+<p>Go, a manual span that records an error:</p>
+<pre><code>ctx, span := otel.Tracer("pricing").Start(ctx, "LoadPromotions")
+defer span.End()
+span.SetAttributes(attribute.Int("cart.items", len(items)))
+if err := loadPromotions(ctx, items); err != nil {
+    span.RecordError(err)
+    span.SetStatus(codes.Error, "load promotions failed")
+}</code></pre>
+<p>The Collector pipeline: one receiver, per-signal processing, one exporter per backend. Note that tail sampling keeps all errors, all slow traces and a 5% baseline.</p>
+<pre><code>receivers:
+  otlp: { protocols: { grpc: {}, http: {} } }
+processors:
+  batch: {}
+  memory_limiter: { check_interval: 1s, limit_percentage: 80 }
+  tail_sampling:
+    policies:
+      - { name: errors, type: status_code, status_code: { status_codes: [ERROR] } }
+      - { name: slow, type: latency, latency: { threshold_ms: 1000 } }
+      - { name: baseline, type: probabilistic, probabilistic: { sampling_percentage: 5 } }
+exporters:
+  otlphttp/tempo: { endpoint: http://tempo:4318 }
+  prometheusremotewrite: { endpoint: http://mimir:9009/api/v1/push }
+  otlphttp/loki: { endpoint: http://loki:3100/otlp }
+service:
+  pipelines:
+    traces:  { receivers: [otlp], processors: [memory_limiter, tail_sampling, batch], exporters: [otlphttp/tempo] }
+    metrics: { receivers: [otlp], processors: [memory_limiter, batch], exporters: [prometheusremotewrite] }
+    logs:    { receivers: [otlp], processors: [memory_limiter, batch], exporters: [otlphttp/loki] }</code></pre>
+
+<div class="order" data-id="obs-drill" data-title="From alert to root cause">
+  <p>Put the investigation steps from the worked example in the order a good on-call engineer would take them.</p>
+  <ol>
+    <li>SLO alert fires on checkout p99</li>
+    <li>RED and saturation dashboards narrow it to pricing</li>
+    <li>Click an exemplar to open a slow trace</li>
+    <li>Slice slow traces by version and cart size</li>
+    <li>Read the logs that share the trace_id</li>
+    <li>Roll back, then fix the N+1 query</li>
+  </ol>
+  <div class="why"><p>Go from wide to narrow: the alert says users hurt, dashboards say where, a trace says which hop and why, slicing says which population, logs give the exact code path. Mitigate (roll back) before the permanent fix.</p></div>
+</div>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Category</th><th>Open source / self-hosted</th><th>Managed / commercial</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Instrumentation</td><td>OpenTelemetry SDKs + Collector, Prometheus clients</td><td>Datadog, New Relic, Dynatrace, Elastic APM agents</td><td>Prefer OTel to avoid lock-in</td></tr>
+<tr><td>Metrics</td><td>Prometheus, Thanos, Cortex/Mimir, VictoriaMetrics</td><td>Grafana Cloud, Datadog, New Relic, CloudWatch, Google Cloud Monitoring, Azure Monitor, Chronosphere</td><td>Chapter 54</td></tr>
+<tr><td>Logs</td><td>Loki, Elasticsearch/OpenSearch, ClickHouse-based (SigNoz, HyperDX/ClickStack)</td><td>Datadog, Splunk, Elastic Cloud, Grafana Cloud, CloudWatch Logs, Cloud Logging</td><td>Chapter 53</td></tr>
+<tr><td>Traces</td><td>Jaeger, Grafana Tempo, Zipkin, SigNoz</td><td>Honeycomb, Datadog APM, Lightstep, New Relic, AWS X-Ray, Cloud Trace</td><td>Chapter 55</td></tr>
+<tr><td>Profiles</td><td>Pyroscope, Parca</td><td>Datadog Continuous Profiler, Polar Signals</td><td>Continuous profiling</td></tr>
+<tr><td>Wide events</td><td>ClickHouse-based tools</td><td>Honeycomb</td><td>Slice by any field</td></tr>
+<tr><td>Visualisation</td><td>Grafana, Kibana/OpenSearch Dashboards, Perses</td><td>Vendor UIs</td><td></td></tr>
+<tr><td>Alerting / on-call</td><td>Alertmanager, Grafana Alerting</td><td>PagerDuty, Opsgenie, incident.io, FireHydrant, Rootly</td><td>Chapter 57</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="obs-green" data-title="Dashboards green, customers angry">
+  <div class="step" data-step="start">
+    <p>Support escalates: "checkout is failing for a bunch of customers". You open the infrastructure dashboards. CPU 45%, memory fine, average latency 180 ms, overall error rate 0.4%. Everything is green. What do you do?</p>
+    <button data-go="close">Reply that systems look healthy and ask support for more reports</button>
+    <button data-go="slice">Query traces and logs for failed checkouts and group by payment method and region</button>
+    <button data-go="scale">Scale out checkout just in case</button>
+  </div>
+  <div class="step" data-step="close" data-end="bad"><p>The averages hide it. The failures sit in one payment method in one region, a small slice of total traffic, so it barely moves the global error rate. Customers keep failing while you wait, and support loses trust in engineering.</p></div>
+  <div class="step" data-step="scale" data-end="bad"><p>Nothing is saturated, so more pods change nothing. You've spent time and money and still don't know which customers fail or why.</p></div>
+  <div class="step" data-step="slice">
+    <p>Grouping failed checkout traces shows 97% of them have <code>payment.method=upi</code> and <code>region=ap-south-1</code>, all erroring on the PSP call with a timeout. You route that method to the backup provider and failures stop. What do you change for good?</p>
+    <button data-go="cpu">Add an alert on CPU of the payment pods</button>
+    <button data-go="slo">Add an SLO on checkout success rate per payment method, a business metric, and a synthetic UPI checkout</button>
+    <button data-go="more-dash">Add more infrastructure panels to the dashboard</button>
+  </div>
+  <div class="step" data-step="cpu" data-end="meh"><p>CPU was never the problem; the PSP timed out. A cause-based alert on the wrong cause adds noise and still misses the next slice-specific failure.</p></div>
+  <div class="step" data-step="more-dash" data-end="meh"><p>More infrastructure graphs keep measuring machines, not customers. The gap was monitoring of the user journey, broken down by the dimensions that matter.</p></div>
+  <div class="step" data-step="slo" data-end="good"><p>Right. Symptom-based SLOs on the user journey, sliced by payment method, catch this within minutes. Synthetic checks catch it even with low traffic, and keeping high-cardinality dimensions on traces lets you find the slice fast next time.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Dashboards green; support reports checkout failures</td><td>Monitoring covers CPU, memory and averages; failures hit one payment method in one region</td><td>Investigate traces and logs filtered by payment method and region</td><td>SLOs on user journeys per payment method, business metrics, synthetic checks, high-cardinality trace dimensions</td></tr>
+<tr><td>Prometheus OOMs; queries time out; alerts stop evaluating</td><td><code>user_id</code> and full URL added as labels → millions of series</td><td>Drop the labels with relabeling; restart</td><td>Cardinality limits and review, per-team series budgets, route templates (<code>/orders/{id}</code>), IDs go to traces and logs</td></tr>
+<tr><td>Traces stop at the Kafka producer; consumer work shows as unrelated traces</td><td>Trace context not propagated in message headers</td><td>Correlate by business IDs in logs</td><td>Propagate <code>traceparent</code> in message headers; span links for batch consumers (Chapter 55)</td></tr>
+<tr><td>Logging bill doubles after a release</td><td>Debug logging left on in production; every request logs its full payload</td><td>Revert the log level; add drop filters at the collector</td><td>Log level in config, alerts on ingestion volume, per-service budgets, sampling of high-volume logs</td></tr>
+<tr><td>300 alerts in 5 minutes during a DB failover; on-call can't find the cause</td><td>Every service alerts on its own symptoms and causes; no grouping or inhibition</td><td>Silence downstream alerts; focus on the dependency</td><td>Symptom-based SLO paging, Alertmanager grouping and inhibition, dependency-aware alerts, service maps (Chapter 57)</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Instrument by default with OpenTelemetry in every service template. Observability is part of "done".</li>
+<li>Monitor symptoms, explore causes: SLO alerts for paging, rich correlated telemetry for debugging.</li>
+<li>Design for correlation: trace IDs in logs, exemplars on metrics, consistent attribute names.</li>
+<li>Manage cardinality and cost on purpose, and pick the right signal for each question.</li>
+<li>Test your observability: in a game day, can you find the injected fault quickly with the tools you have?</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Monitoring vs observability</div><div>Monitoring answers known questions with thresholds. Observability lets you ask new questions of rich telemetry without shipping code.</div></div>
+  <div class="fc"><div>The five signals</div><div>Metrics, logs, traces, profiles and wide events. Each has strengths; correlating them by shared IDs multiplies their value.</div></div>
+  <div class="fc"><div>Cardinality</div><div>Number of distinct values of a label. High-cardinality labels explode metric series; put IDs in traces and logs.</div></div>
+  <div class="fc"><div>Exemplar</div><div>A trace ID attached to a metric sample, so you can jump from a latency spike to a real slow request.</div></div>
+  <div class="fc"><div>Golden signals, RED, USE</div><div>Latency, traffic, errors, saturation. RED (rate, errors, duration) for services. USE (utilization, saturation, errors) for resources. Add business metrics.</div></div>
+  <div class="fc"><div>What to page on</div><div>User-facing symptoms such as SLO burn. Causes like CPU or a pod restart go to dashboards and tickets.</div></div>
+  <div class="fc"><div>OpenTelemetry</div><div>CNCF standard for vendor-neutral APIs, SDKs, semantic conventions and the Collector. Instrument once, send anywhere.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>What's the difference between monitoring and observability?</summary><div class="a">
+<p>Monitoring watches predefined signals against predefined thresholds: it answers known questions ("is the error rate over 1%?") and is good at known-unknowns such as a full disk. Observability is a property of the system: how well you can explain its behaviour from its outputs, including questions you never anticipated, by slicing correlated, high-cardinality telemetry.</p>
+<p>They're complementary. Monitoring detects that something is wrong and pages; observability lets you find what and why. In microservices with autoscaling and feature flags, most serious incidents are novel combinations, so you need to ask new questions without deploying new code. That means designing it in: OTel instrumentation, trace context propagation, consistent attributes.</p>
+</div></details>
+<details class="q"><summary>Compare metrics, logs and traces. When would you use each?</summary><div class="a">
+<p><strong>Metrics</strong>: cheap numeric time series with low-cardinality labels. Use for dashboards, trends, alerting and SLOs. They lose per-request detail.</p>
+<p><strong>Logs</strong>: detailed records of discrete events. Use for error context, business events, audit and security. Expensive at volume and useless without correlation IDs.</p>
+<p><strong>Traces</strong>: the causal path of one request across services. Use to find which hop is slow or failing and patterns like N+1 queries or fan-out. They need sampling at scale.</p>
+<p>In practice: a metric alert tells you checkout p99 is high, an exemplar takes you to a trace showing pricing is slow, and that trace's logs show the specific error. Add profiles when the question is "which code is burning CPU", and wide events for slicing by arbitrary fields.</p>
+</div></details>
+<details class="q"><summary>What is cardinality, and why does it matter for metrics systems?</summary><div class="a">
+<p>Cardinality is the number of distinct values of a label, and by extension the number of unique label combinations for a metric. Prometheus stores one time series per combination, held in memory in the head block. Series count is roughly the product of each label's cardinality, multiplied by bucket count for histograms.</p>
+<p>So adding <code>user_id</code>, <code>order_id</code> or a raw URL can create millions of series, which leads to OOMs, slow queries and alerts that stop evaluating, for everyone sharing that Prometheus. Mitigations: bounded labels (route templates, status class), relabeling to drop labels, <code>sample_limit</code> per scrape, per-team series budgets, CI linting of label sets, and sending high-cardinality data to traces and logs, which handle it well.</p>
+</div></details>
+<details class="q"><summary>Explain the four golden signals, RED and USE.</summary><div class="a">
+<p><strong>Golden signals</strong> (Google SRE): latency, traffic, errors and saturation, the minimum for any user-facing system. Measure latency of successful and failed requests separately.</p>
+<p><strong>RED</strong> (Tom Wilkie), for request-driven services: Rate (requests/s), Errors (failed requests/s or ratio), Duration (latency distribution as p50/p95/p99). Apply it per service, per endpoint group and per outgoing dependency.</p>
+<p><strong>USE</strong> (Brendan Gregg), for every resource: Utilization (% busy or capacity used), Saturation (queued work: run queue, pool waiters, queue depth) and Errors (disk errors, dropped packets, pool timeouts). RED tells you a service is hurting; USE tells you which resource is the bottleneck. Add business KPIs, which often reveal failures the technical metrics miss.</p>
+</div></details>
+<details class="q"><summary>Why should alerts be symptom-based rather than cause-based?</summary><div class="a">
+<p>A page interrupts a human, so it should mean "users are being hurt and you need to act". Symptoms (SLO burn on error rate, latency, availability) map directly to that. Causes (CPU 90%, a pod restarted, a replica lagging) often don't: Kubernetes heals restarts, high CPU with good latency is fine, and the list of possible causes is endless, so you either miss new ones or drown in noise.</p>
+<p>Symptom alerts also catch causes you never predicted. Cause signals still matter: they go on dashboards for diagnosis, into tickets for capacity work, and occasionally page when they predict imminent user harm (disk full in 4 hours). That gives fewer, more meaningful pages and less alert fatigue.</p>
+</div></details>
+<details class="q"><summary>How do you correlate logs, metrics and traces?</summary><div class="a">
+<p>Shared identifiers and shared attributes. Propagate W3C <code>traceparent</code> across HTTP, gRPC and message headers so one request has one trace ID everywhere. Inject <code>trace_id</code> and <code>span_id</code> into every log line, which OTel logging integrations do automatically. Attach exemplars to latency histograms so a metric point links to a real trace.</p>
+<p>Use the same resource attributes on every signal (<code>service.name</code>, <code>service.version</code>, region, pod), following OTel semantic conventions, so you can pivot by the same dimension. Add business IDs (tenant, order) so you can start from what a customer reports. Then configure the UI (Grafana data links between Mimir, Tempo, Loki and Pyroscope) to jump spike → trace → logs → profile.</p>
+</div></details>
+<details class="q"><summary>What is OpenTelemetry and why use it?</summary><div class="a">
+<p>OTel is a CNCF project, formed from OpenTracing and OpenCensus, that standardises telemetry: APIs and SDKs for traces, metrics and logs (profiles in progress), semantic conventions for attribute names, the OTLP wire protocol, and the Collector for receiving, processing and exporting.</p>
+<p>Why: you instrument once and can switch or combine backends (Tempo, Jaeger, Datadog, Honeycomb) without touching code, which avoids vendor lock-in. Auto-instrumentation covers common libraries for free. Consistent conventions make cross-service correlation work. The Collector centralises sampling, redaction, batching and routing. Trade-offs: some ecosystem rough edges, and the Collector is infrastructure you have to run and monitor.</p>
+</div></details>
+<details class="q"><summary>How would you reduce observability costs without losing debugging ability?</summary><div class="a">
+<p>First measure: ingestion and series counts per service and team, so you cut where the volume is. Then by signal:</p>
+<ul><li><strong>Traces</strong>: tail-based sampling that keeps 100% of errors and slow traces plus a small baseline (say 5%).</li>
+<li><strong>Logs</strong>: debug off in production, drop health checks and successful high-volume request lines at the agent, sample repetitive lines, convert counts into metrics, tiered retention with archive to object storage.</li>
+<li><strong>Metrics</strong>: drop unused series with relabeling, remove high-cardinality labels, recording rules instead of heavy ad-hoc queries.</li>
+<li><strong>Backends</strong>: object-storage-backed stores (Loki, Tempo, Mimir, ClickHouse).</li></ul>
+<p>Keep the debugging value by preserving correlation (trace IDs on what's kept) and the interesting tail. Make cost visible with budgets and alerts on ingestion so it doesn't creep back.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 53 · Logging: ELK, Loki and Friends</div>
+<section id="logging" data-toc="Logging: ELK and Loki"><h2>Logging: ELK, Loki and friends</h2>
+
+<h3>The idea</h3>
+<p>Logs are timestamped records of things that happened: a request served, a payment declined, a job retried, an exception thrown. They are your most detailed signal and usually the first place engineers look during an incident.</p>
+<p>At scale, logs are expensive and noisy unless you treat them as <strong>data</strong>. That means they are:</p>
+<ul>
+<li><strong>structured</strong>: JSON with consistent fields;</li>
+<li><strong>correlated</strong>: trace, request and tenant IDs;</li>
+<li><strong>leveled</strong>: debug, info, warn and error used consistently;</li>
+<li><strong>safe</strong>: no secrets or unnecessary personal data;</li>
+<li><strong>shipped</strong> through a pipeline to a store you can search quickly.</li>
+</ul>
+<p>The two common open-source stacks: <strong>ELK/EFK</strong> (Elasticsearch or OpenSearch + Logstash, Fluentd or Fluent Bit + Kibana), which indexes every word for full-text search, and <strong>Grafana Loki</strong>, which indexes only a few labels and stores the log content cheaply in object storage.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A ship's logbook has a fixed format: time, position, weather, event, officer's initials. Anyone can find "every course change on Tuesday" in a minute. Bad logging is the crew scribbling sticky notes in different handwriting, some with times and some without, one just saying "weird thing happened". Technically a record, useless under pressure.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TD
+  A["App: JSON to stdout"] --> N["Node agent: Fluent Bit / Vector / OTel / Alloy"]
+  K["k8s metadata: pod, namespace"] --> N
+  N --> P["Enrich, parse, redact, sample, route"]
+  P --> B["Optional buffer: Kafka"]
+  B --> E["Elasticsearch / OpenSearch"]
+  B --> L["Loki: labels + chunks"]
+  B --> O["Object storage archive"]
+  E --> KB["Kibana"]
+  L --> G["Grafana: LogQL, trace links"]
+</pre>
+
+<h3>What to log, and what never to log</h3>
+<div class="grid2"><div><h4>Log</h4><ul>
+<li>Request summaries: one line per request with method, route template, status, duration, tenant, user, trace ID (or rely on traces and metrics if volume is high)</li>
+<li>Business events: invoice approved, payment failed with a reason code</li>
+<li>Errors and warnings with context: which operation, entity, dependency, error type</li>
+<li>State changes and decisions: circuit breaker opened, retry scheduled, flag evaluated on a critical path</li>
+<li>Security events: logins, failed logins, permission denials, admin actions (often to a separate audit stream)</li>
+<li>Startup, shutdown and non-secret config summaries</li></ul></div>
+<div><h4>Don't log</h4><ul>
+<li>Secrets, tokens, passwords</li>
+<li>Full card numbers</li>
+<li>Personal data you don't need</li>
+<li>Huge payloads</li>
+<li>Per-iteration debug spam in hot loops</li></ul></div></div>
+
+<h3>Structured logging</h3>
+<p>Use JSON with consistent field names:</p>
+<pre><code>{"ts":"2026-11-27T05:12:33.120Z","level":"error","service":"payments","version":"2.14.1",
+ "env":"prod","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7",
+ "tenant_id":"t_812","order_id":"o_991","event":"payment.capture_failed",
+ "provider":"psp-a","provider_code":"insufficient_funds","duration_ms":842,"msg":"capture failed"}</code></pre>
+<p>It is machine-parseable, filterable by field, easy to aggregate ("count by <code>provider_code</code>") and the same across languages. Adopt a schema so tools understand the fields: <strong>OpenTelemetry semantic conventions</strong> or the <strong>Elastic Common Schema (ECS)</strong>.</p>
+
+<h3>Log levels</h3>
+<div class="tbl"><table><thead><tr><th>Level</th><th>Meaning</th><th>Example</th><th>Production default</th></tr></thead><tbody>
+<tr><td>TRACE / DEBUG</td><td>Detailed diagnostic info</td><td>SQL parameters, branch decisions</td><td>Off; enable per service or request temporarily</td></tr>
+<tr><td>INFO</td><td>Normal significant events</td><td>Order placed, job completed</td><td>On, but watch volume</td></tr>
+<tr><td>WARN</td><td>Unexpected but handled; may need attention</td><td>Retry succeeded after 2 attempts; slow dependency</td><td>On</td></tr>
+<tr><td>ERROR</td><td>An operation failed</td><td>Payment capture failed; unhandled exception</td><td>On</td></tr>
+<tr><td>FATAL</td><td>The process can't continue</td><td>Can't load config at startup</td><td>On</td></tr>
+</tbody></table></div>
+<div class="callout tip"><span class="lbl">Tip</span><p>Errors should be actionable. If an "error" happens thousands of times a day and nobody acts on it, it is noise: fix the cause or downgrade it.</p></div>
+
+<div class="sort" data-id="log-level" data-title="Which log level?" data-bins="DEBUG|INFO|WARN|ERROR">
+  <p>Assign each event the level it should be logged at in production code.</p>
+  <ul>
+    <li data-bin="DEBUG">The SQL parameters of every promotions query<span class="note">Diagnostic detail; off in production unless temporarily enabled.</span></li>
+    <li data-bin="INFO">Invoice inv_9 approved by u_3<span class="note">A normal, significant business event.</span></li>
+    <li data-bin="WARN">PSP call succeeded on the second retry<span class="note">Unexpected but handled; worth watching in aggregate.</span></li>
+    <li data-bin="ERROR">Payment capture failed: provider timeout<span class="note">The operation failed and someone may need to act.</span></li>
+    <li data-bin="WARN">Promotions dependency took 2.3 s, above the 1 s budget<span class="note">Slow dependency: handled, but a warning sign.</span></li>
+    <li data-bin="INFO">Nightly reconciliation job completed: 18,204 rows<span class="note">Normal completion summary.</span></li>
+    <li data-bin="DEBUG">Feature flag branch taken inside a hot loop<span class="note">Per-iteration detail is debug at most, and better removed.</span></li>
+  </ul>
+</div>
+
+<h3>Correlation IDs</h3>
+<ul>
+<li>Generate or accept a <strong>request ID</strong> at the edge and propagate it.</li>
+<li>Put the OpenTelemetry <strong>trace ID and span ID</strong> in every log line. Most OTel logging integrations do this automatically.</li>
+<li>Include <strong>business IDs</strong> (tenant, order, invoice) so you can search by what the customer reports.</li>
+</ul>
+
+<div class="quiz" data-id="log-support">
+  <p class="qq">Support gives you a time window and an order number for a failed request. What makes that a one-minute search instead of an hour?</p>
+  <ol>
+    <li>Raising the log level to DEBUG in production</li>
+    <li data-correct>Logs that carry order_id and trace_id as fields, plus a request ID returned in API error responses</li>
+    <li>Indexing every log line's full text in Elasticsearch</li>
+    <li>Longer log retention</li>
+  </ol>
+  <div class="why"><p>Full-text indexing helps only if the order number is in the line at all. Structured business IDs let you filter directly, the trace ID lets you pull every log for that request across services, and a request ID in the error response gives support something exact to quote.</p></div>
+</div>
+
+<h3>Collection in containers and Kubernetes</h3>
+<ul>
+<li>Apps write to <strong>stdout/stderr</strong> (the Twelve-Factor approach); the container runtime writes the files on the node.</li>
+<li>A <strong>DaemonSet agent</strong> (Fluent Bit, Vector, OTel Collector, Grafana Alloy) tails those files, adds Kubernetes metadata (namespace, pod, container, labels), parses JSON and ships it.</li>
+<li>Alternatives: sidecar shippers for apps that insist on writing files, or direct OTLP export from the app.</li>
+<li>Stack traces span many lines: configure multiline parsing, or better, log exceptions as one JSON entry with a <code>stack</code> field.</li>
+</ul>
+
+<h3>Processing in the pipeline</h3>
+<div class="tbl"><table><thead><tr><th>Step</th><th>What it does</th></tr></thead><tbody>
+<tr><td>Parse</td><td>JSON, or regex for legacy formats</td></tr>
+<tr><td>Enrich</td><td>Kubernetes metadata, cloud region, GeoIP for edge logs</td></tr>
+<tr><td>Redact</td><td>Pattern-based secret and PII scrubbing as a safety net. Fix it at the source too.</td></tr>
+<tr><td>Drop or sample</td><td>Health checks, successful high-volume requests</td></tr>
+<tr><td>Route</td><td>Security events → SIEM; app logs → log store; everything → cheap archive</td></tr>
+<tr><td>Buffer</td><td>Kafka or agent disk buffers to survive backend outages and spikes</td></tr>
+</tbody></table></div>
+
+<h3>Storage: ELK vs Loki vs the rest</h3>
+<div class="grid2"><div><h4>Elasticsearch / OpenSearch</h4><ul>
+<li>Indexes the content of every log for fast full-text search and aggregations.</li>
+<li>Powerful queries (KQL, Lucene, ES|QL), Kibana visualisations, alerting, security analytics.</li>
+<li>Costly at volume: indexing CPU, index storage, cluster operations (shards, heap; see Chapter 23).</li>
+<li>Manage with ILM/ISM, data streams, hot/warm/cold tiers, searchable snapshots.</li></ul></div>
+<div><h4>Grafana Loki</h4><ul>
+<li>Indexes only a few labels (<code>namespace</code>, <code>app</code>, <code>level</code>); lines are compressed into chunks in object storage.</li>
+<li>LogQL: select streams by label, then filter and parse lines, and compute metrics from logs.</li>
+<li>Much cheaper storage, simpler ops; broad queries without good label filters are slower because it scans chunks.</li>
+<li>Labels must stay low-cardinality: never <code>user_id</code> or <code>trace_id</code>. Filter those in the query or use structured metadata.</li></ul></div></div>
+<ul>
+<li><strong>ClickHouse-based</strong> (SigNoz, HyperDX/ClickStack, custom): columnar storage, fast aggregations over structured logs at low cost.</li>
+<li><strong>Cloud-native</strong>: CloudWatch Logs + Logs Insights, Google Cloud Logging + Log Analytics on BigQuery, Azure Monitor Logs (KQL). No ops, but expensive at volume; often paired with export to object storage.</li>
+<li><strong>Commercial SaaS</strong>: Datadog Logs, Splunk, Sumo Logic, New Relic, Elastic Cloud, Grafana Cloud. Features and convenience, with careful cost management.</li>
+</ul>
+
+<div class="quiz" data-id="log-loki-label">
+  <p class="qq">A team adds <code>trace_id</code> as a Loki label so lookups by trace are fast. What happens?</p>
+  <ol>
+    <li>Lookups get faster with no downside, since labels are indexed</li>
+    <li>Nothing, Loki ignores unknown labels</li>
+    <li data-correct>Every trace becomes its own stream, causing "too many streams" errors, ingestion failures and slow queries</li>
+    <li>Storage grows a little because labels are stored per line</li>
+  </ol>
+  <div class="why"><p>In Loki each unique label set is a stream with its own chunks and index entries. A per-request label creates millions of tiny streams. Keep labels to static, bounded values and find a trace with a line filter like <code>|= "4bf92f..."</code> or structured metadata.</p></div>
+</div>
+
+<h3>Retention and cost</h3>
+<ul>
+<li>Set retention per log class: debug for days, application logs 2 to 4 weeks hot, audit and security for a year or more (often on cheaper or WORM storage), compliance data as the regulation requires.</li>
+<li>Archive raw logs to object storage, compressed and partitioned by date, and rehydrate for rare deep investigations.</li>
+<li>Track ingestion per service and team, with budgets and alerts.</li>
+<li>Turn repetitive logs into metrics ("count of X") instead of storing every line.</li>
+</ul>
+
+<h3>Logging pitfalls in code</h3>
+<ul>
+<li><strong>String concatenation</strong> in messages: loses structure and may compute expensive values even when the level is disabled.</li>
+<li><strong>Logging the same error at every layer</strong>: one failure becomes five stack traces. Log once at the boundary where it is handled; elsewhere wrap the error with context and rethrow.</li>
+<li><strong>Logging in tight loops.</strong></li>
+<li><strong>Synchronous logging</strong> to a slow destination that blocks request threads. Use async appenders with bounded queues, carefully.</li>
+<li><strong>Logs as the only source of business metrics</strong>: fragile. Emit real metrics.</li>
+</ul>
+
+<div class="quiz" data-id="log-layers">
+  <p class="qq">A DB timeout bubbles up through repository → service → handler. Where should it be logged at ERROR?</p>
+  <ol>
+    <li>At every layer, so no context is lost</li>
+    <li>Only in the repository, where it happened</li>
+    <li data-correct>Once, at the boundary that handles it (the handler), with context wrapped onto the error by the inner layers</li>
+    <li>Nowhere, since the trace already shows it</li>
+  </ol>
+  <div class="why"><p>Logging at every layer produces duplicate stack traces and inflates error counts. Logging only at the origin loses what the caller was doing. Wrapping adds context as the error rises, and a single log at the handling boundary gives one complete record.</p></div>
+</div>
+
+<h3>Worked example: one logging setup across three languages</h3>
+<p>Node.js with pino, OTel trace correlation and redaction:</p>
+<pre><code>import pino from "pino";
+import { trace, context } from "@opentelemetry/api";
+
+export const logger = pino({
+  base: { service: "orders", version: process.env.APP_VERSION, env: process.env.ENV },
+  timestamp: pino.stdTimeFunctions.isoTime,
+  formatters: { level: (label) =&gt; ({ level: label }) },
+  redact: { paths: ["req.headers.authorization", "req.headers.cookie", "*.password", "*.token"],
+            censor: "[REDACTED]" },
+  mixin() {
+    const sc = trace.getSpan(context.active())?.spanContext();
+    return sc ? { trace_id: sc.traceId, span_id: sc.spanId } : {};
+  },
+});
+
+// one structured line per business event
+logger.info({ event: "order.placed", tenant_id: t, order_id: o.id, total_paise: o.total }, "order placed");
+logger.error({ event: "payment.capture_failed", order_id: o.id, provider_code: e.code, err: e }, "capture failed");</code></pre>
+<p>Python with structlog:</p>
+<pre><code>import structlog, logging
+from opentelemetry import trace
+
+def add_trace(_, __, event_dict):
+    ctx = trace.get_current_span().get_span_context()
+    if ctx.is_valid:
+        event_dict["trace_id"] = format(ctx.trace_id, "032x")
+        event_dict["span_id"] = format(ctx.span_id, "016x")
+    return event_dict
+
+structlog.configure(processors=[
+    structlog.contextvars.merge_contextvars,      # request-scoped fields (tenant_id, request_id)
+    structlog.processors.add_log_level,
+    structlog.processors.TimeStamper(fmt="iso", utc=True),
+    add_trace,
+    structlog.processors.format_exc_info,
+    structlog.processors.JSONRenderer(),
+], wrapper_class=structlog.make_filtering_bound_logger(logging.INFO))
+
+log = structlog.get_logger(service="invoicing")
+structlog.contextvars.bind_contextvars(tenant_id="t_812", request_id="r_77")
+log.info("invoice.approved", invoice_id="inv_9", approver="u_3")</code></pre>
+<p>Go with <code>log/slog</code> (standard library since Go 1.21):</p>
+<pre><code>logger := slog.New(slog.NewJSONHandler(os.Stdout, &amp;slog.HandlerOptions{Level: slog.LevelInfo})).
+    With("service", "pricing", "version", version)
+
+func logWithTrace(ctx context.Context, l *slog.Logger) *slog.Logger {
+    sc := trace.SpanContextFromContext(ctx)
+    if sc.IsValid() {
+        return l.With("trace_id", sc.TraceID().String(), "span_id", sc.SpanID().String())
+    }
+    return l
+}
+
+logWithTrace(ctx, logger).Warn("dependency slow", "event", "promotions.slow", "duration_ms", d.Milliseconds())</code></pre>
+<p>Fluent Bit on Kubernetes: tail container logs, merge JSON with Kubernetes metadata, drop health checks, ship to Loki with only low-cardinality labels:</p>
+<pre><code>[INPUT]
+    Name               tail
+    Path               /var/log/containers/*.log
+    multiline.parser   docker, cri
+    Tag                kube.*
+[FILTER]
+    Name                kubernetes
+    Match               kube.*
+    Merge_Log           On
+    Keep_Log            Off
+[FILTER]
+    Name    grep
+    Match   kube.*
+    Exclude log /healthz|/readyz
+[OUTPUT]
+    Name        loki
+    Match       kube.*
+    Host        loki-gateway.observability.svc
+    Labels      job=fluentbit, namespace=$kubernetes['namespace_name'], app=$kubernetes['labels']['app']
+    line_format json</code></pre>
+<p>LogQL: select streams by label first, then filter and parse.</p>
+<pre><code># Errors for payments in the last hour, parsed as JSON, grouped by provider code
+sum by (provider_code) (count_over_time({namespace="prod", app="payments"} | json | level="error" [1h]))
+
+# All logs for one trace ID (a line filter, not a label)
+{namespace="prod"} |= "4bf92f3577b34da6a3ce929d0e0e4736"
+
+# p95 duration from logs (prefer real metrics where possible)
+quantile_over_time(0.95, {app="orders"} | json | unwrap duration_ms [5m]) by (route)</code></pre>
+<p>The Kibana (KQL) equivalent of a field filter:</p>
+<pre><code>service:"payments" and level:"error" and provider_code:"insufficient_funds"</code></pre>
+<p>An Elasticsearch ILM policy for log data streams, hot → warm → delete:</p>
+<pre><code>PUT _ilm/policy/app-logs
+{ "policy": { "phases": {
+  "hot":    { "actions": { "rollover": { "max_primary_shard_size": "50gb", "max_age": "1d" } } },
+  "warm":   { "min_age": "3d", "actions": { "shrink": { "number_of_shards": 1 },
+                                            "forcemerge": { "max_num_segments": 1 } } },
+  "delete": { "min_age": "21d", "actions": { "delete": {} } } } } }</code></pre>
+
+<details class="try"><summary>Try it yourself first: estimate daily log volume for 200 pods at 50 lines/s, 400 bytes per line, and Loki storage at 21 days' retention. Then reveal.</summary>
+<ol>
+<li>Raw rate: 200 × 50 × 400 B = 4,000,000 B/s ≈ <strong>4 MB/s</strong>.</li>
+<li>Per day: 4 MB/s × 86,400 s ≈ <strong>345 GB/day raw</strong>.</li>
+<li>Logs often compress around 10× in object storage (measure your own): Loki stores roughly <strong>35 GB/day</strong>.</li>
+<li>21-day retention: 35 × 21 ≈ <strong>700 GB</strong>.</li>
+<li>Elasticsearch indexing the same data typically needs more: index storage plus replicas, and more CPU.</li>
+<li>Dropping health checks and successful-request lines might cut the volume by half.</li>
+</ol></details>
+
+<!-- WIDGET-IDEA: log volume and cost calculator: pods × lines/s × bytes/line, compression ratio, retention days, drop % for health checks → raw GB/day, stored GB for Loki vs Elasticsearch (with replicas). -->
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Elasticsearch/OpenSearch + Kibana/Dashboards</td><td>Full-text search, rich analytics, security use cases</td><td>Expensive at volume; cluster ops</td><td>You need powerful search and analytics across log content</td></tr>
+<tr><td>Grafana Loki</td><td>Cheap object storage, simple ops, Grafana integration</td><td>Slower broad scans; needs label discipline</td><td>Kubernetes app logs at volume; Grafana users</td></tr>
+<tr><td>ClickHouse-based (SigNoz, HyperDX/ClickStack)</td><td>Fast aggregations on structured logs, low cost</td><td>Newer ecosystems</td><td>Structured high-volume logs plus analytics</td></tr>
+<tr><td>Fluent Bit / Fluentd / Vector / OTel Collector / Alloy / Logstash</td><td>Collection and processing</td><td>Config complexity; Logstash is heavier</td><td>Pick one standard agent per platform</td></tr>
+<tr><td>CloudWatch Logs / Cloud Logging / Azure Monitor Logs</td><td>Zero ops, cloud integration</td><td>Cost at volume; query limits</td><td>Small or medium volume on one cloud</td></tr>
+<tr><td>Datadog / Splunk / Sumo Logic / New Relic</td><td>Features, correlation, SIEM (Splunk)</td><td>Cost</td><td>Enterprises wanting managed and full-featured</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="log-backpressure" data-title="Latency spikes from logging">
+  <div class="step" data-step="start">
+    <p>Orders p99 jumps from 120 ms to 3 s. CPU is low, the DB is idle. A thread dump shows most request threads blocked in <code>HttpLogAppender.send()</code>. The hosted log backend's status page says "degraded ingestion". What do you do first?</p>
+    <button data-go="restart">Restart the orders pods</button>
+    <button data-go="stdout">Switch the appender to stdout via config and let the node agent ship logs</button>
+    <button data-go="nolog">Set the log level to OFF everywhere</button>
+  </div>
+  <div class="step" data-step="restart" data-end="bad"><p>Fresh pods connect to the same slow endpoint and block again within seconds. You lose in-flight requests and fix nothing.</p></div>
+  <div class="step" data-step="nolog" data-end="meh"><p>Latency recovers, but you are now blind during an incident: no errors, no audit, no business events. It stops the bleeding at too high a cost when a targeted change was available.</p></div>
+  <div class="step" data-step="stdout">
+    <p>Writes to stdout are fast, the agent buffers, and p99 returns to 130 ms. In the postmortem, what is the lasting fix?</p>
+    <button data-go="bigger">Give the log backend more capacity</button>
+    <button data-go="bounded">Apps log to stdout or async with bounded buffers that drop rather than block; agents buffer to disk; Kafka for big pipelines</button>
+    <button data-go="unbounded">Make the appender async with an unbounded queue</button>
+  </div>
+  <div class="step" data-step="bigger" data-end="meh"><p>Helps until the next backend hiccup. The real bug is that the request path depends on the log backend's health.</p></div>
+  <div class="step" data-step="unbounded" data-end="bad"><p>The threads stop blocking, but during the next slowdown the queue grows until the process runs out of memory. You've traded latency for an OOM crash.</p></div>
+  <div class="step" data-step="bounded" data-end="good"><p>Correct. Logging must never block a request. Bounded buffers that drop (and count what they drop) protect the app, disk-buffered agents and Kafka absorb backend outages, and the pipeline is treated as production infrastructure.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Latency spikes; threads blocked writing logs</td><td>Synchronous logging to a remote endpoint, or a full stdout pipe, while the backend is slow</td><td>Switch to stdout + node agent; increase agent buffers</td><td>Stdout or async with bounded buffers (drop, don't block); agent disk buffers; Kafka for big pipelines</td></tr>
+<tr><td>Loki "too many streams"; ingestion errors; slow queries</td><td><code>trace_id</code> and <code>user_id</code> added as labels</td><td>Remove those labels in the agent config</td><td>Label guidelines: static, low-cardinality (cluster, namespace, app, level); structured metadata or line filters for IDs</td></tr>
+<tr><td>Elasticsearch cluster red; indexes read-only; ingestion stops</td><td>A noisy service flooded logs past the disk watermark; retention didn't keep up</td><td>Delete oldest indexes; throttle the noisy source</td><td>Per-service ingestion quotas and alerts, ILM, drop filters, capacity planning</td></tr>
+<tr><td>API tokens visible in a log search</td><td>An HTTP client's debug mode logged headers</td><td>Rotate tokens; purge or restrict the logs</td><td>Redaction at source and in the pipeline, secret scanning on logs, debug off by default</td></tr>
+<tr><td>An hour to find logs for a customer's failed request</td><td>No business IDs or trace IDs; free-text messages differ by service</td><td>Brute-force search around the time</td><td>Structured logs with <code>order_id</code>, <code>tenant_id</code>, <code>trace_id</code>; return a request ID in API error responses</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Logs are data: structured, schema-consistent, correlated and safe.</li>
+<li>Log less, but better: business events and actionable errors. Let metrics and traces carry the high-volume signal.</li>
+<li>Choose storage by query needs and cost: full-text indexing where you need it, label-indexed or columnar storage for volume.</li>
+<li>Treat the pipeline as production infrastructure: buffering, backpressure, quotas, monitoring.</li>
+<li>Make support effective: request IDs in error responses, business IDs in logs, saved queries and runbooks.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Structured log</div><div>JSON with consistent fields (ts, level, service, trace_id, tenant_id, event). Filterable, aggregatable, consistent across languages.</div></div>
+  <div class="fc"><div>Correlation IDs</div><div>Request ID from the edge, OTel trace and span IDs in every line, plus business IDs like order and tenant.</div></div>
+  <div class="fc"><div>Kubernetes collection</div><div>Apps write to stdout; a DaemonSet agent tails node files, adds pod metadata, parses, redacts and ships.</div></div>
+  <div class="fc"><div>ELK vs Loki</div><div>ELK indexes every word: powerful and costly. Loki indexes only labels and scans compressed chunks: cheap, but needs label discipline.</div></div>
+  <div class="fc"><div>Loki label rule</div><div>Only static, low-cardinality labels (cluster, namespace, app, level). Never user_id or trace_id; filter those in the query.</div></div>
+  <div class="fc"><div>Log errors once</div><div>Log at the boundary that handles the error; inner layers wrap it with context. One failure, one stack trace.</div></div>
+  <div class="fc"><div>Never block on logging</div><div>Stdout or async with bounded buffers that drop rather than block; agents buffer to disk.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Why is structured logging better than free-text logging?</summary><div class="a">
+<p>Free text is written for a human reading one line; at scale you query logs, not read them. Structured logs (JSON with consistent fields) are machine-parseable, so you can filter exactly (<code>order_id="o_991"</code>), aggregate (<code>count by provider_code</code>), build alerts and dashboards from fields, and join with traces by <code>trace_id</code>. No regexes that break when someone rewords a message.</p>
+<p>They are consistent across languages and services when you adopt a schema (OTel semantic conventions or ECS), which makes cross-service investigation possible. They also make redaction easier, because you redact named fields. The cost is a little discipline: a shared logger config, field naming conventions and reviews.</p>
+</div></details>
+<details class="q"><summary>What should and shouldn't be logged?</summary><div class="a">
+<p><strong>Log:</strong> one request summary per request if volume allows (route template, status, duration, tenant, trace ID); business events (payment failed with reason code); errors and warnings with context (operation, entity, dependency, error type); state changes and decisions (breaker opened, retry scheduled); security events to an audit stream; startup and non-secret config summaries.</p>
+<p><strong>Don't log:</strong> secrets, tokens, passwords, full card numbers, personal data you don't need, huge payloads, or debug spam in hot loops. Enforce it with logger redaction at the source and pattern-based redaction in the pipeline as a safety net, and keep debug off by default in production.</p>
+</div></details>
+<details class="q"><summary>Compare Elasticsearch-based logging and Loki.</summary><div class="a">
+<p><strong>Elasticsearch/OpenSearch</strong> builds an inverted index over every log's content. You get fast full-text search across anything, rich aggregations, Kibana and security analytics. The cost is indexing CPU, index storage plus replicas, and real cluster operations (shards, heap, disk watermarks), managed with ILM, data streams and hot/warm/cold tiers.</p>
+<p><strong>Loki</strong> indexes only a small label set and stores compressed chunks in object storage. It is much cheaper and simpler to run and integrates tightly with Grafana and Tempo. Queries select streams by label and then scan, so broad queries over long ranges are slower, and it needs strict label discipline.</p>
+<p>Choose Elasticsearch when you need heavy search and analytics over content (security, support search). Choose Loki for high-volume Kubernetes app logs where you usually know the app and time range. ClickHouse-based stores sit between them for structured analytics.</p>
+</div></details>
+<details class="q"><summary>Why must Loki labels be low-cardinality?</summary><div class="a">
+<p>Every unique combination of label values is a separate <em>stream</em> in Loki, with its own chunks and index entries. Loki is designed for a modest number of large streams. A label like <code>trace_id</code> or <code>user_id</code> creates millions of tiny streams: the index balloons, ingesters hit "too many streams" limits and reject writes, chunks are tiny and poorly compressed, and queries slow down.</p>
+<p>So labels should be static, bounded dimensions: cluster, namespace, app, level. High-cardinality values stay in the log line (find them with <code>|= "..."</code> or <code>| json | order_id="..."</code>) or in structured metadata. It is the same lesson as Prometheus cardinality.</p>
+</div></details>
+<details class="q"><summary>How do you correlate logs with traces?</summary><div class="a">
+<p>Put the active span's <code>trace_id</code> and <code>span_id</code> into every log line. OTel logging integrations do it automatically (for example <code>OTEL_PYTHON_LOG_CORRELATION=true</code>), or a logger hook reads the current span context (pino <code>mixin</code>, a structlog processor, a slog helper). Make sure context propagates across services and queues with <code>traceparent</code> so the ID is the same end to end.</p>
+<p>Then wire the UI: in Grafana, a derived field in Loki turns <code>trace_id</code> into a link to Tempo, and Tempo's "logs for this span" queries Loki by trace ID. Searching Loki for a trace uses a line filter, not a label.</p>
+</div></details>
+<details class="q"><summary>How would you reduce logging costs by 50% without losing important information?</summary><div class="a">
+<p>Measure first: ingestion by service, level and message pattern. Usually a few sources dominate. Then:</p>
+<ul><li>Drop health and readiness checks and successful high-volume request lines at the agent (that alone can halve volume).</li>
+<li>Turn DEBUG off in production, with per-request or per-service temporary enablement.</li>
+<li>Sample repetitive lines; keep all warnings and errors.</li>
+<li>Replace "count of X" logs with metrics.</li>
+<li>Rely on traces for per-request latency detail.</li>
+<li>Tier retention (application logs 2 to 4 weeks hot, archive to object storage), or move to a cheaper backend such as Loki or ClickHouse.</li></ul>
+<p>Protect what matters: errors, business events, audit logs and correlation IDs stay. Add per-team budgets and ingestion alerts so the savings stick.</p>
+</div></details>
+<details class="q"><summary>How do you prevent a slow log backend from slowing down your application?</summary><div class="a">
+<p>Decouple the request path from the backend. Apps write to stdout (cheap, local) and a node agent ships asynchronously, or use an async appender with a <strong>bounded</strong> queue that drops (and counts the drops) when full, rather than blocking or growing without limit. Agents buffer to disk; large pipelines put Kafka in front of the store to absorb outages and spikes.</p>
+<p>Also avoid expensive work in log calls (no eager string building), don't log in hot loops, and monitor the pipeline itself: agent buffer usage, drops, ingestion lag. The principle: losing some logs during a backend outage is acceptable, losing requests is not.</p>
+</div></details>
+<details class="q"><summary>How should errors be logged across multiple layers of a call stack?</summary><div class="a">
+<p>Log once, at the boundary where the error is handled: the HTTP handler, the job runner, or wherever the decision to retry, fail or degrade is made. Inner layers don't log; they wrap the error with context (<code>fmt.Errorf("load promotions for cart %s: %w", id, err)</code>, or exception chaining) and return or rethrow it.</p>
+<p>The single log line then holds the full causal chain, the stack, and structured fields (operation, entity IDs, dependency, error type, trace ID), and the span records the error too. This avoids five stack traces per failure, inflated error counts and confusing searches. The exception: an inner layer that handles and swallows an error (falls back, retries successfully) may log a WARN there, because the boundary will never see it.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 54 · Metrics: Prometheus, Grafana, RED and USE</div>
+<section id="metrics" data-toc="Prometheus, RED and USE"><h2>Metrics: Prometheus, Grafana, RED and USE</h2>
+
+<h3>The idea</h3>
+<p>Metrics are numbers measured over time: requests per second, error ratio, latency percentiles, CPU, queue depth, orders per minute. They are cheap to collect and store, fast to query, and ideal for dashboards and alerts.</p>
+<p><strong>Prometheus</strong> is the de facto open-source metrics system in cloud-native environments. It scrapes numeric time series from targets, stores them efficiently, and lets you query them with <strong>PromQL</strong>. <strong>Grafana</strong> visualises Prometheus and many other sources.</p>
+<p>Two simple methods tell you what to measure: <strong>RED</strong> (Rate, Errors, Duration) for every service and <strong>USE</strong> (Utilization, Saturation, Errors) for every resource. Done well, metrics show you trouble within a minute and tell you where to look next.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A hospital patient monitor tracks a few vital signs continuously (heart rate, blood pressure, oxygen saturation) and beeps when one leaves its safe range. It doesn't record what the patient says (logs) or each step of a procedure (traces), but it shows trends at a glance and raises alarms fast. Metrics are your system's vital signs.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TD
+  E["Exporters: node, postgres, redis, kafka, blackbox"] -->|scrape| P[Prometheus]
+  S["Service /metrics"] -->|"scrape every 15-30s"| P
+  O["OTel SDK / Collector"] -->|"remote write or OTLP"| LT
+  P --> R["Recording and alert rules"]
+  R --> AM["Alertmanager: group, inhibit, route"]
+  AM --> N["PagerDuty / Slack / email"]
+  P -->|remote_write| LT["Long-term: Thanos / Mimir / VictoriaMetrics"]
+  LT --> G["Grafana dashboards"]
+</pre>
+
+<h3>The data model</h3>
+<p>A time series is identified by a metric name plus a set of labels:</p>
+<pre><code>http_server_requests_total{service="orders", route="/v1/orders/{id}", method="GET", status="200"}  →  1027734</code></pre>
+<p>Each unique combination of name and labels is a <strong>separate series</strong>. More label values means more series, which means more memory and storage. That count is the <strong>cardinality</strong>.</p>
+
+<h3>Metric types</h3>
+<div class="tbl"><table><thead><tr><th>Type</th><th>Meaning</th><th>Use</th><th>Example</th></tr></thead><tbody>
+<tr><td>Counter</td><td>Only goes up (resets on restart)</td><td>Counts of events</td><td><code>http_requests_total</code>, <code>orders_placed_total</code></td></tr>
+<tr><td>Gauge</td><td>Goes up and down</td><td>Current values</td><td><code>queue_depth</code>, <code>memory_bytes</code>, <code>inflight_requests</code></td></tr>
+<tr><td>Histogram</td><td>Counts observations in buckets, plus sum and count</td><td>Latency and size distributions; percentiles computed at query time and aggregatable across instances</td><td><code>http_request_duration_seconds_bucket{le="0.1"}</code></td></tr>
+<tr><td>Summary</td><td>Client-side quantiles</td><td>Precise quantiles per instance</td><td>Can't aggregate quantiles across instances; prefer histograms</td></tr>
+</tbody></table></div>
+<p><strong>Native histograms</strong> (Prometheus) and <strong>exponential histograms</strong> (OpenTelemetry) scale their buckets automatically, giving better accuracy with less configuration than fixed buckets.</p>
+<div class="callout warn"><span class="lbl">Watch out</span><p>Never average percentiles across instances: the average of p99s is not the p99. Sum the histogram buckets across instances, then compute the quantile.</p></div>
+
+<div class="sort" data-id="met-type" data-title="Counter, gauge or histogram?" data-bins="Counter|Gauge|Histogram">
+  <p>Pick the metric type for each measurement.</p>
+  <ul>
+    <li data-bin="Counter">Orders placed<span class="note">An event count that only increases; query with rate().</span></li>
+    <li data-bin="Gauge">Current Kafka consumer lag<span class="note">A current value that rises and falls.</span></li>
+    <li data-bin="Histogram">PSP capture latency<span class="note">A distribution; you want p95 and p99 aggregated across pods.</span></li>
+    <li data-bin="Gauge">DB connections in use<span class="note">A level that goes up and down.</span></li>
+    <li data-bin="Counter">HTTP 5xx responses<span class="note">Counted events, with status as a label.</span></li>
+    <li data-bin="Histogram">Uploaded file size<span class="note">Sizes are a distribution, just like latency.</span></li>
+    <li data-bin="Gauge">Timestamp of the last successful nightly job<span class="note">A value that is set, not incremented; alert on time() minus it.</span></li>
+  </ul>
+</div>
+
+<h3>Naming and units</h3>
+<ul>
+<li>Use base units, seconds and bytes, and suffix names: <code>_seconds</code>, <code>_bytes</code>, <code>_total</code> for counters.</li>
+<li>Use route templates (<code>/orders/{id}</code>) in labels, never raw paths.</li>
+<li>Keep labels bounded: status class or code, method, route template, region. Never user IDs, order IDs, emails or free text.</li>
+<li>With OTel, follow the semantic conventions (e.g. <code>http.server.request.duration</code>); Prometheus translates the names.</li>
+</ul>
+
+<h3>Pull vs push</h3>
+<ul>
+<li>Prometheus <strong>pulls</strong> (scrapes) targets found by service discovery (Kubernetes, Consul, EC2, files). Benefits: it knows when a target is down (<code>up == 0</code>), it controls load, and targets stay simple.</li>
+<li><strong>Push</strong> is for short-lived jobs via the Pushgateway (only for batch jobs, never as a general push proxy), or via OTLP and remote write from agents and SDKs.</li>
+<li>In Kubernetes, the Prometheus Operator (<code>ServiceMonitor</code>/<code>PodMonitor</code> CRDs) or kube-prometheus-stack manages config; Grafana Alloy or the OTel Collector can scrape and forward.</li>
+</ul>
+
+<div class="quiz" data-id="met-pull">
+  <p class="qq">A service crashes and stops exposing /metrics. Why does pull-based scraping make that easy to alert on?</p>
+  <ol>
+    <li>The service pushes a final "goodbye" sample on shutdown</li>
+    <li data-correct>Prometheus records <code>up == 0</code> for a target it fails to scrape</li>
+    <li>Counters drop to zero, which triggers rate() alerts</li>
+    <li>Grafana shows a red panel automatically</li>
+  </ol>
+  <div class="why"><p>With pull, Prometheus knows the list of targets and records the outcome of every scrape in <code>up</code>. With pure push, silence looks the same as "nothing happened", which is why push setups need <code>absent()</code> or dead man's switch alerts.</p></div>
+</div>
+
+<h3>PromQL essentials</h3>
+<pre><code># Requests per second over the last 5 minutes, per service
+sum by (service) (rate(http_server_requests_total[5m]))
+
+# Error ratio (5xx / all) per service
+sum by (service) (rate(http_server_requests_total{status=~"5.."}[5m]))
+  / sum by (service) (rate(http_server_requests_total[5m]))
+
+# p99 latency from histograms, aggregated across all pods of a service
+histogram_quantile(0.99, sum by (le, service) (rate(http_server_request_duration_seconds_bucket[5m])))
+
+# Saturation: connection pool utilisation
+max by (service) (db_pool_in_use / db_pool_max)
+
+# Absence detection: alert when a job stops reporting
+absent(up{job="billing-worker"})
+
+# Predict disk full within 4 hours
+predict_linear(node_filesystem_avail_bytes{mountpoint="/"}[6h], 4 * 3600) &lt; 0</code></pre>
+<div class="tbl"><table><thead><tr><th>Function</th><th>What it does</th></tr></thead><tbody>
+<tr><td><code>rate()</code></td><td>Per-second average increase of a counter over a range, handling resets</td></tr>
+<tr><td><code>irate()</code></td><td>Instant rate from the last two samples. Spiky: for graphs, not alerts</td></tr>
+<tr><td><code>increase()</code></td><td>Total increase over the range</td></tr>
+<tr><td><code>histogram_quantile()</code></td><td>Percentile from bucket counts; keep <code>le</code> in the <code>by</code> clause</td></tr>
+<tr><td><code>sum by</code>, <code>topk</code></td><td>Aggregate across labels; top N series</td></tr>
+<tr><td><code>predict_linear()</code></td><td>Linear extrapolation, e.g. time until a disk fills</td></tr>
+<tr><td><code>absent()</code></td><td>Returns 1 when a series doesn't exist: catches silent failures</td></tr>
+</tbody></table></div>
+<p><strong>Recording rules</strong> precompute expensive queries (for example per-service error ratios every 30 s) so dashboards and alerts are fast and consistent.</p>
+
+<div class="quiz" data-id="met-p99">
+  <p class="qq">Which query gives the true p99 latency of a service running on 20 pods?</p>
+  <ol>
+    <li><code>avg(histogram_quantile(0.99, rate(..._bucket[5m])))</code></li>
+    <li data-correct><code>histogram_quantile(0.99, sum by (le, service) (rate(..._bucket[5m])))</code></li>
+    <li><code>max(histogram_quantile(0.99, rate(..._bucket[5m])))</code></li>
+    <li><code>histogram_quantile(0.99, sum by (service) (rate(..._bucket[5m])))</code></li>
+  </ol>
+  <div class="why"><p>You must add the buckets across pods first, keeping <code>le</code>, then compute the quantile. Averaging per-pod p99s is mathematically wrong (a quiet pod drags it down), max is only an upper bound, and dropping <code>le</code> from <code>by</code> destroys the bucket boundaries so <code>histogram_quantile</code> can't work.</p></div>
+</div>
+
+<h3>RED: for every request-driven service</h3>
+<ul>
+<li><strong>Rate</strong>: requests per second.</li>
+<li><strong>Errors</strong>: failed requests per second, or the error ratio.</li>
+<li><strong>Duration</strong>: the latency distribution (p50, p95, p99).</li>
+</ul>
+<p>Apply RED per service, per endpoint group and per dependency call. Client-side RED on outgoing calls shows <em>which</em> dependency is slow.</p>
+
+<h3>USE: for every resource</h3>
+<p>For CPU, memory, disk, network, connection pools, thread pools, queues and file descriptors:</p>
+<ul>
+<li><strong>Utilization</strong>: percentage of time busy, or of capacity used.</li>
+<li><strong>Saturation</strong>: extra work queued or waiting (run queue length, pool waiters, queue depth, swap activity, throttled CPU).</li>
+<li><strong>Errors</strong>: disk errors, dropped packets, pool timeouts.</li>
+</ul>
+<div class="callout key"><span class="lbl">Key idea</span><p>Saturation is the most overlooked USE signal and often the earliest warning. Connection pool wait time starts rising <em>before</em> latency explodes.</p></div>
+
+<div class="widget" data-widget="queueing" data-title="Why saturation warns early" data-rate="400" data-svc="20" data-workers="10"><p>Treat the workers as a DB connection pool of 10 with 20 ms queries. Raise arrivals from 400/s toward 500/s: utilisation climbs steadily, but queue wait (saturation) stays small and then shoots up past about 85%. That knee is what a pool-wait metric catches before p99 explodes.</p></div>
+
+<div class="sort" data-id="met-red-use" data-title="RED or USE?" data-bins="RED (service)|USE (resource)">
+  <p>Which method does each metric belong to?</p>
+  <ul>
+    <li data-bin="RED (service)">Checkout requests per second<span class="note">Rate of a request-driven service.</span></li>
+    <li data-bin="USE (resource)">DB pool waiters<span class="note">Saturation of a resource: work waiting for a connection.</span></li>
+    <li data-bin="RED (service)">p99 of GET /orders/{id}<span class="note">Duration of a service endpoint.</span></li>
+    <li data-bin="USE (resource)">CPU run-queue length<span class="note">Saturation of the CPU.</span></li>
+    <li data-bin="RED (service)">5xx ratio on calls to the pricing API<span class="note">Errors, measured client-side on a dependency call.</span></li>
+    <li data-bin="USE (resource)">Dropped packets on eth0<span class="note">Errors of a network resource.</span></li>
+    <li data-bin="USE (resource)">Disk percent full<span class="note">Utilization of a disk.</span></li>
+  </ul>
+</div>
+
+<h3>Golden signals and business metrics</h3>
+<p>RED and USE together give the four golden signals (latency, traffic, errors, saturation). Add business KPIs: orders per minute, invoices processed, payment success rate by provider, OCR jobs completed. Business metrics catch what technical metrics miss, such as a bug that returns <code>200 OK</code> but places no orders.</p>
+
+<h3>Dashboards that help during incidents</h3>
+<ul>
+<li><strong>One service overview per service</strong>: RED, saturation of key resources, dependency RED, deploy markers, SLO burn.</li>
+<li><strong>Top-down navigation</strong>: system → service → instance → dependency.</li>
+<li><strong>Consistent layout</strong>: Grafana templates and variables; dashboards as code with Grafonnet/Jsonnet, the Grafana Terraform provider or provisioning.</li>
+<li>Show <strong>percentiles and rates</strong>, never averages and raw counters.</li>
+<li><strong>Annotate</strong> deploys, feature flag changes and incidents on the graphs.</li>
+<li>No "wall of 80 graphs": every panel should answer a question.</li>
+</ul>
+
+<h3>Scaling Prometheus</h3>
+<ul>
+<li>One Prometheus handles a lot (millions of active series on a well-sized machine), but it's a single node with limited local retention.</li>
+<li><strong>Long-term storage and global view</strong>: Thanos, Grafana Mimir, Cortex, VictoriaMetrics, or managed (Amazon Managed Service for Prometheus, Google Cloud Managed Service for Prometheus, Azure Monitor managed Prometheus, Grafana Cloud).</li>
+<li><strong>High availability</strong>: two identical replicas, deduplicated in the query layer (Thanos/Mimir).</li>
+<li><strong>Federation or sharding</strong> by team or cluster.</li>
+<li><strong>Cardinality control</strong>: relabeling to drop labels or series, <code>sample_limit</code> per scrape, per-tenant limits in Mimir/Cortex.</li>
+</ul>
+
+<h3>Worked example: instrumenting a service with RED and USE</h3>
+<p>Go with the Prometheus client: a counter and histogram for RED, gauges for in-flight requests and pool use (USE), and a counter for pool wait time (saturation).</p>
+<pre><code>var (
+    reqs = promauto.NewCounterVec(prometheus.CounterOpts{
+        Name: "http_server_requests_total", Help: "HTTP requests"}, []string{"route", "method", "status"})
+    dur = promauto.NewHistogramVec(prometheus.HistogramOpts{
+        Name: "http_server_request_duration_seconds", Help: "HTTP latency",
+        Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5}}, []string{"route", "method"})
+    inflight = promauto.NewGauge(prometheus.GaugeOpts{Name: "http_server_inflight_requests"})
+    poolInUse = promauto.NewGaugeFunc(prometheus.GaugeOpts{Name: "db_pool_in_use"},
+        func() float64 { return float64(db.Stat().AcquiredConns()) })
+    poolWait = promauto.NewCounterFunc(prometheus.CounterOpts{Name: "db_pool_wait_seconds_total"},
+        func() float64 { return db.Stat().AcquireDuration().Seconds() })
+)
+
+func instrument(route string, next http.HandlerFunc) http.HandlerFunc {
+    return func(w http.ResponseWriter, r *http.Request) {
+        inflight.Inc(); defer inflight.Dec()
+        start := time.Now()
+        rec := &amp;statusRecorder{ResponseWriter: w, status: 200}
+        next(rec, r)
+        dur.WithLabelValues(route, r.Method).Observe(time.Since(start).Seconds())
+        reqs.WithLabelValues(route, r.Method, strconv.Itoa(rec.status)).Inc()
+    }
+}
+// http.Handle("/metrics", promhttp.Handler())</code></pre>
+<p>Note the <code>route</code> label is the template passed in, not <code>r.URL.Path</code>. Node.js with prom-client and a business metric:</p>
+<pre><code>import client from "prom-client";
+client.collectDefaultMetrics();                       // event loop lag, heap, GC
+const ordersPlaced = new client.Counter({ name: "orders_placed_total", help: "Orders placed",
+                                          labelNames: ["tenant_tier", "channel"] });
+const paymentDur = new client.Histogram({ name: "payment_capture_duration_seconds", help: "PSP capture latency",
+                                          labelNames: ["provider", "outcome"], buckets: [0.1, 0.25, 0.5, 1, 2, 5] });
+
+const end = paymentDur.startTimer({ provider: "psp-a" });
+try { await psp.capture(order); end({ outcome: "success" });
+      ordersPlaced.inc({ tenant_tier: tier, channel: "web" }); }
+catch (e) { end({ outcome: "failure" }); throw e; }
+
+app.get("/metrics", async (_req, res) =&gt; { res.set("Content-Type", client.register.contentType);
+  res.end(await client.register.metrics()); });</code></pre>
+<p>Python with prometheus_client for a queue worker (USE on the queue):</p>
+<pre><code>from prometheus_client import Counter, Histogram, Gauge, start_http_server
+jobs = Counter("jobs_processed_total", "Jobs processed", ["queue", "outcome"])
+job_dur = Histogram("job_duration_seconds", "Job duration", ["queue"])
+oldest_age = Gauge("queue_oldest_message_age_seconds", "Age of oldest message", ["queue"])
+start_http_server(9100)
+
+with job_dur.labels("ocr").time():
+    process(job)
+jobs.labels("ocr", "success").inc()</code></pre>
+<p>A ServiceMonitor for the Prometheus Operator, dropping series nobody uses:</p>
+<pre><code>apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata: { name: orders, namespace: prod, labels: { release: kube-prometheus-stack } }
+spec:
+  selector: { matchLabels: { app: orders } }
+  endpoints:
+  - port: http-metrics
+    interval: 15s
+    metricRelabelings:
+    - sourceLabels: [__name__]
+      regex: "go_gc_.*"           # example: drop series you don't use
+      action: drop</code></pre>
+<p>Recording rules and a ticket-level saturation alert:</p>
+<pre><code>groups:
+- name: orders-red
+  rules:
+  - record: service:http_requests:rate5m
+    expr: sum by (service) (rate(http_server_requests_total[5m]))
+  - record: service:http_errors:ratio5m
+    expr: |
+      sum by (service) (rate(http_server_requests_total{status=~"5.."}[5m]))
+      / sum by (service) (rate(http_server_requests_total[5m]))
+  - record: service:http_latency:p99_5m
+    expr: histogram_quantile(0.99, sum by (le, service) (rate(http_server_request_duration_seconds_bucket[5m])))
+  - alert: DBPoolSaturated
+    expr: max by (service) (db_pool_in_use / db_pool_max) &gt; 0.9
+    for: 10m
+    labels: { severity: ticket }
+    annotations: { summary: "{{ $labels.service }} DB pool &gt; 90% for 10m", runbook: "https://runbooks.internal/db-pool" }</code></pre>
+<p>Page-worthy alerts should usually be SLO burn-rate alerts (Chapter 56). To find cardinality hogs:</p>
+<pre><code>topk(10, count by (__name__) ({__name__=~".+"}))   # metrics with the most series
+count(http_server_requests_total)                     # series count for one metric</code></pre>
+
+<details class="try"><summary>Try it yourself first: someone adds an order_id label to the latency histogram above. Estimate the series it creates per day at 2 million orders. Then reveal.</summary>
+<ol>
+<li>The histogram has 10 configured buckets, plus <code>+Inf</code>, <code>_sum</code> and <code>_count</code>: about 13 series per label combination.</li>
+<li>Each order ID is a new combination, multiplied by route and method combinations.</li>
+<li>2,000,000 orders × 13 ≈ <strong>26 million new series a day</strong>, each held in the head block.</li>
+<li>A Prometheus sized for a few million active series runs out of memory within hours. Every team's metrics and alerts go with it.</li>
+</ol></details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Prometheus</td><td>Standard; PromQL; huge exporter ecosystem; single binary</td><td>Single node; limited retention; HA by duplication</td><td>Kubernetes and cloud-native metrics</td></tr>
+<tr><td>Thanos</td><td>Long-term storage in object storage; global query; downsampling</td><td>More components</td><td>Extending existing Prometheus fleets</td></tr>
+<tr><td>Grafana Mimir / Cortex</td><td>Horizontally scalable, multi-tenant, Prometheus-compatible</td><td>Operational complexity</td><td>Large multi-team platforms</td></tr>
+<tr><td>VictoriaMetrics</td><td>Efficient storage, fast, simpler ops, MetricsQL (PromQL-compatible)</td><td>Smaller community than Prometheus core</td><td>Cost-efficient large-scale metrics</td></tr>
+<tr><td>OpenTelemetry metrics</td><td>Vendor-neutral SDKs; exponential histograms</td><td>Some ecosystem rough edges</td><td>New instrumentation; multiple backends</td></tr>
+<tr><td>Managed Prometheus (AWS AMP, Google, Azure, Grafana Cloud)</td><td>No ops</td><td>Cost per sample or series</td><td>Teams preferring managed</td></tr>
+<tr><td>Datadog / New Relic / Dynatrace / Chronosphere</td><td>Integrated platforms, APM</td><td>Cost; custom metric pricing</td><td>Enterprise all-in-one</td></tr>
+<tr><td>CloudWatch / Cloud Monitoring / Azure Monitor</td><td>Built-in cloud resource metrics</td><td>Query languages differ; custom metric cost</td><td>Cloud resource monitoring</td></tr>
+<tr><td>Grafana</td><td>Visualises almost every source; alerting</td><td>Dashboard sprawl without discipline</td><td>Default visualisation layer</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="met-oom" data-title="Prometheus keeps restarting">
+  <div class="step" data-step="start">
+    <p>Prometheus has restarted 6 times in an hour with <code>OOMKilled</code>. Every Grafana panel has gaps and no alerts have fired since 14:10. A deploy of the orders service went out at 14:02. What do you look at first?</p>
+    <button data-go="mem">Double Prometheus memory and move on</button>
+    <button data-go="card">Check series counts: <code>topk(10, count by (__name__) ({__name__=~".+"}))</code> and the TSDB status page</button>
+    <button data-go="retention">Cut retention from 15 days to 2 days</button>
+  </div>
+  <div class="step" data-step="mem" data-end="meh"><p>It may stay up a bit longer, but series keep growing with every new order and it will OOM again. You also haven't found out what changed.</p></div>
+  <div class="step" data-step="retention" data-end="bad"><p>Memory pressure comes from active series in the head block, not old data on disk. You've thrown away history and the crashes continue.</p></div>
+  <div class="step" data-step="card">
+    <p><code>http_server_request_duration_seconds_bucket</code> has jumped from 40k to 9 million series. The 14:02 deploy added an <code>order_id</code> label. What's the immediate fix?</p>
+    <button data-go="revert">Wait for the team to revert their code tomorrow</button>
+    <button data-go="drop">Drop the label with <code>metric_relabel_configs</code> (labeldrop) on that job, then restart with extra memory</button>
+    <button data-go="delete">Call the TSDB delete-series API and carry on</button>
+  </div>
+  <div class="step" data-step="revert" data-end="bad"><p>Your whole company is without alerting until tomorrow. Monitoring is shared infrastructure; fix it at ingestion now.</p></div>
+  <div class="step" data-step="delete" data-end="meh"><p>Deleting existing series doesn't stop new ones arriving on the next scrape. It's a cleanup step, not a fix.</p></div>
+  <div class="step" data-step="drop">
+    <p>Series drop back to 45k and alerts resume. What prevents a repeat?</p>
+    <button data-go="guard">Per-target <code>sample_limit</code>, CI linting of metric labels, and cardinality dashboards with alerts</button>
+    <button data-go="wiki">A wiki page asking developers not to add high-cardinality labels</button>
+    <button data-go="bigbox">Move to a much bigger Prometheus machine</button>
+  </div>
+  <div class="step" data-step="guard" data-end="good"><p>Right. <code>sample_limit</code> makes one bad target fail its own scrape instead of taking everyone down, linting catches it in review, and cardinality alerts catch what slips through. Treat cardinality as a budget, like database indexes.</p></div>
+  <div class="step" data-step="wiki" data-end="meh"><p>Documentation helps, but guidance without enforcement fails the next time someone is in a hurry. You need guardrails in the system.</p></div>
+  <div class="step" data-step="bigbox" data-end="meh"><p>A bigger box raises the ceiling; it doesn't remove the unbounded label. The next per-ID label will find the new ceiling.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Average latency 90 ms; customers report timeouts</td><td>Dashboards show averages; p99 is 4 s for large tenants</td><td>Add p95/p99 panels; filter by tenant tier</td><td>Histograms for all latency, percentile-based SLOs, segment by route and tier</td></tr>
+<tr><td>Huge positive or negative spikes after deploys</td><td>Raw counter values plotted, or subtraction instead of <code>rate()</code>; counters reset on restart</td><td>Use <code>rate()</code> / <code>increase()</code></td><td>Dashboard review; templates that use the right functions</td></tr>
+<tr><td>Prometheus OOMs repeatedly; gaps everywhere; alerts silent</td><td><code>order_id</code> label on a histogram with ~10 buckets → millions of series</td><td>Drop it via <code>metric_relabel_configs</code>; restart with more memory</td><td><code>sample_limit</code> per target, CI label linting, cardinality dashboards and alerts</td></tr>
+<tr><td>Nightly reconciliation hasn't run for a week; no alert</td><td>Alerts only checked error counts; a job that doesn't run has no errors</td><td>Run the job manually</td><td>Last-success timestamp gauge with <code>time() - job_last_success_timestamp_seconds &gt; 26*3600</code>; <code>absent()</code> alerts; dead man's switch</td></tr>
+<tr><td>Metrics vanish exactly when the service is overloaded</td><td><code>/metrics</code> served on the same saturated thread pool or event loop; scrapes time out</td><td>Raise the scrape timeout temporarily</td><td>Serve metrics on a separate port or listener; keep collection cheap; push critical metrics from a sidecar if needed</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="met-batch">
+  <p class="qq">Which alert catches a nightly job that silently stopped running?</p>
+  <ol>
+    <li><code>rate(job_errors_total[1h]) &gt; 0</code></li>
+    <li><code>job_duration_seconds &gt; 3600</code></li>
+    <li data-correct><code>time() - job_last_success_timestamp_seconds &gt; 26*3600</code></li>
+    <li><code>up{job="reconcile"} == 0</code></li>
+  </ol>
+  <div class="why"><p>A job that never starts produces no errors and no duration, so the first two stay quiet. <code>up</code> doesn't apply to a batch job that isn't a long-lived scrape target. Alerting on the age of the last success catches every way it can fail to complete. The 26 hours gives a 2-hour grace period on a daily job.</p></div>
+</div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Standardise RED, USE and business metrics in service templates, with consistent names and labels across services.</li>
+<li>Histograms everywhere for latency. Never average percentiles.</li>
+<li>Cardinality is a budget: review labels the way you review database indexes.</li>
+<li>Recording rules and SLO-based alerts keep dashboards fast and pages meaningful.</li>
+<li>Instrument dependencies from the client side so you can see which one is slow.</li>
+<li>Monitor the monitoring: Prometheus health, scrape failures, rule evaluation latency, Alertmanager delivery.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Time series</div><div>Metric name + label set. Every unique combination is a separate series; label values drive cardinality and memory.</div></div>
+  <div class="fc"><div>Histogram vs summary</div><div>Histograms store bucket counts you can sum across instances, then compute quantiles. Summaries compute quantiles per instance and can't be aggregated.</div></div>
+  <div class="fc"><div>rate() vs irate()</div><div>rate() is the per-second average increase over a range and handles resets: use it for alerts. irate() uses the last two samples and is spiky: graphs only.</div></div>
+  <div class="fc"><div>RED</div><div>Rate, Errors, Duration for every request-driven service, endpoint and dependency call.</div></div>
+  <div class="fc"><div>USE</div><div>Utilization, Saturation, Errors for every resource. Saturation (waiting work) is the earliest warning.</div></div>
+  <div class="fc"><div>Silent batch jobs</div><div>Export a last-success timestamp and alert when it is too old; add absent() and a dead man's switch.</div></div>
+  <div class="fc"><div>Scaling Prometheus</div><div>HA pairs deduped in Thanos or Mimir, remote write to object-storage-backed long-term stores, sharding by team or cluster, sample_limit.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Explain counters, gauges, histograms and summaries. Why prefer histograms for latency?</summary><div class="a">
+<p><strong>Counter</strong>: monotonically increasing, reset on restart. Use for event counts and always query through <code>rate()</code> or <code>increase()</code>. <strong>Gauge</strong>: a value that goes up and down (queue depth, memory, in-flight requests). <strong>Histogram</strong>: counts observations into configured buckets plus <code>_sum</code> and <code>_count</code>; quantiles are computed at query time. <strong>Summary</strong>: the client computes quantiles itself.</p>
+<p>Histograms win for latency because bucket counts are additive: you can sum them across 50 pods, regions or routes and then compute an accurate p99. Summary quantiles can't be combined (averaging p99s is meaningless), and you fix the quantiles at instrumentation time. Histograms also support SLO queries like "fraction of requests under 300 ms" directly from a bucket. The cost is bucket choice and series count; native or exponential histograms address both.</p>
+</div></details>
+<details class="q"><summary>Write a PromQL query for the error ratio and p99 latency of a service.</summary><div class="a">
+<pre><code># error ratio
+sum(rate(http_server_requests_total{service="orders", status=~"5.."}[5m]))
+  / sum(rate(http_server_requests_total{service="orders"}[5m]))
+
+# p99 latency across all pods
+histogram_quantile(0.99,
+  sum by (le) (rate(http_server_request_duration_seconds_bucket{service="orders"}[5m])))</code></pre>
+<p>Points to mention: <code>rate</code> over a window at least 4× the scrape interval; sum before dividing so the ratio is per service, not an average of per-pod ratios; keep <code>le</code> in the aggregation for the quantile. Decide whether 4xx count as errors (usually not, except 429 sometimes). Put both in recording rules (<code>service:http_errors:ratio5m</code>) for fast dashboards and alerts.</p>
+</div></details>
+<details class="q"><summary>What is cardinality and how can a single label break Prometheus?</summary><div class="a">
+<p>Cardinality is the number of distinct series: the product of distinct values across a metric's labels. Prometheus keeps every active series in memory in the head block, with index entries and chunks.</p>
+<p>One unbounded label (<code>order_id</code>, <code>user_id</code>, raw URL path) on a histogram with ~10 buckets multiplies series by the number of IDs times about 13. Two million orders a day means tens of millions of series: memory grows until Prometheus is OOM-killed, restarts, replays its WAL, and dies again. All teams lose metrics and alerting at once. Prevent it with bounded labels (route templates), <code>sample_limit</code> per scrape, relabeling (<code>labeldrop</code>), CI linting, per-tenant limits in Mimir, and cardinality dashboards. High-cardinality detail belongs in traces and logs.</p>
+</div></details>
+<details class="q"><summary>Describe the RED and USE methods with examples.</summary><div class="a">
+<p><strong>RED</strong>, for request-driven services: Rate (checkout requests/s), Errors (5xx ratio on checkout), Duration (p50/p95/p99 of checkout). Apply it per endpoint group and, importantly, client-side per dependency: RED on calls from checkout to pricing tells you pricing is the slow one.</p>
+<p><strong>USE</strong>, for resources: for a DB connection pool, Utilization is in-use/max, Saturation is waiters or acquire wait time, Errors are acquire timeouts. For CPU: busy %, run queue or throttled time, and machine check errors. For a queue: consumer busy %, oldest message age or depth, failed or dead-lettered messages.</p>
+<p>RED tells you a service is suffering from the user's point of view; USE tells you which resource is the bottleneck. Saturation usually moves first.</p>
+</div></details>
+<details class="q"><summary>Why shouldn't you average p99 latencies across instances?</summary><div class="a">
+<p>Percentiles aren't linear. Say pod A serves 1,000 req/s with a p99 of 2 s and pod B serves 10 req/s with a p99 of 50 ms: the average p99 is about 1 s, but the true p99 across all traffic is close to 2 s. Averaging ignores how much traffic each pod serves and the shape of each distribution. It can hide a tail problem or invent one.</p>
+<p>The correct way is to sum the histogram buckets across instances (<code>sum by (le)</code>) and compute the quantile on the merged distribution. This is the main reason to use histograms over summaries.</p>
+</div></details>
+<details class="q"><summary>How would you detect that a nightly job silently stopped running?</summary><div class="a">
+<p>Alert on the absence of success, not the presence of failure. The job sets a gauge <code>job_last_success_timestamp_seconds</code> when it completes (pushed via the Pushgateway, since batch jobs are short-lived), and an alert fires on <code>time() - job_last_success_timestamp_seconds &gt; 26*3600</code>, a day plus grace.</p>
+<p>Add <code>absent()</code> on the metric so a missing series also alerts, and a dead man's switch (Healthchecks.io-style or a heartbeat into your on-call tool) that pages when the expected ping doesn't arrive. Also track output sanity (rows reconciled &gt; 0) so a job that "succeeds" doing nothing is caught too.</p>
+</div></details>
+<details class="q"><summary>How do you scale Prometheus for many clusters and long retention?</summary><div class="a">
+<p>Keep a Prometheus (or Alloy or OTel agent) per cluster scraping locally; that bounds scrape load and blast radius. For HA, run two identical replicas per cluster. For long retention and a global view, remote-write to (or sidecar-upload into) an object-storage-backed system: Thanos (sidecar, store gateway, querier, compactor with downsampling), Grafana Mimir or Cortex (horizontally scalable, multi-tenant), VictoriaMetrics, or a managed service. The query layer deduplicates HA pairs.</p>
+<p>Then govern it: per-tenant series and ingestion limits, <code>sample_limit</code>, relabeling to drop unused series, recording rules for expensive queries, and monitoring the monitoring (scrape failures, rule evaluation latency, remote-write lag, Alertmanager delivery). Shard further by team or function if one cluster's Prometheus gets too large.</p>
+</div></details>
+<details class="q"><summary>What makes a dashboard useful during an incident?</summary><div class="a">
+<p>It answers the on-call engineer's questions in order, fast. One overview per service with the same layout everywhere: RED at the top, SLO burn, saturation of key resources (pools, CPU throttling, queue age), and client-side RED per dependency. Percentiles and rates, never averages or raw counters. Deploy, flag-change and incident annotations so "what changed?" is visible.</p>
+<p>Navigation goes top-down (system → service → instance → dependency) with template variables and links to traces (exemplars), logs and runbooks. Each panel earns its place by answering a question; no walls of 80 graphs. Build dashboards as code (Grafonnet, Terraform, provisioning) so they're reviewed and consistent, and backed by recording rules so they load fast while the system is on fire.</p>
+</div></details>
+</section>

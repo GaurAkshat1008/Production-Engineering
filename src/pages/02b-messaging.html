@@ -1,0 +1,1609 @@
+<div class="callout key"><span class="lbl">In this phase</span><p>You will be able to choose between a queue, a topic and a stream; run RabbitMQ and Kafka without losing or duplicating work; pick a job-queue library; and design event-driven flows that survive retries, reordering and backlogs.</p></div>
+
+<div class="part-label">Chapter 12 · Queues, Topics and Streams</div>
+<section id="queues" data-toc="Queues, topics, streams"><h2>Queues, topics and streams</h2>
+
+<h3>The idea</h3>
+<p>Messaging lets one part of a system hand work or information to another without waiting for it to be processed. There are three main shapes:</p>
+<ul>
+  <li><strong>Queue:</strong> holds tasks. Each message is taken by exactly one worker and removed once done. A to-do list shared by a team.</li>
+  <li><strong>Topic (publish-subscribe):</strong> delivers a copy of each message to every interested subscriber. A newsletter.</li>
+  <li><strong>Stream (log):</strong> an ordered, durable, append-only record of events that many readers read at their own pace and can replay. A ledger.</li>
+</ul>
+<p>Choosing the right shape, and understanding delivery guarantees, ordering and back-pressure, is central to systems that absorb spikes and stay loosely coupled.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span>
+<ul>
+<li><strong>Queue = the bakery ticket machine.</strong> Each customer takes a number and the next free baker serves the next number. One customer, one baker; more bakers, faster line.</li>
+<li><strong>Topic = a radio station.</strong> Anyone tuned in hears the broadcast. If your radio is off you miss it, unless the station records it for you (a durable subscription).</li>
+<li><strong>Stream = a ship's logbook.</strong> Every event is written in order with a line number. The captain, navigator and auditor each keep their own bookmark, and a new auditor can start from page one.</li>
+</ul></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart LR
+  P1[Producer] --> Q[Queue]
+  Q --> W1[Worker 1]
+  Q -.-> W2[Worker 2]
+  P2[Publisher] --> T[Topic]
+  T --> S1[Billing sub]
+  T --> S2[Email sub]
+  T --> S3[Analytics sub]
+  P3[Producer] --> L["Log: offsets 0,1,2,3..."]
+  L --> GA["Group A at offset 120"]
+  L --> GB["Group B at offset 87"]
+</pre>
+<p>Queue: each message goes to one worker. Topic: each subscription gets a copy. Stream: each consumer group reads everything at its own offset.</p>
+
+<h3>Why use messaging at all?</h3>
+<ol>
+  <li><strong>Decoupling in time.</strong> The consumer doesn't need to be up right now.</li>
+  <li><strong>Load levelling.</strong> 10,000 orders arrive in a minute; workers process a steady 500/s. The queue absorbs the burst.</li>
+  <li><strong>Decoupling in space.</strong> The producer doesn't know who consumes, or how many.</li>
+  <li><strong>Faster responses.</strong> Do slow work (emails, PDFs, OCR, webhooks) later and reply <code>202 Accepted</code> now.</li>
+  <li><strong>Failure isolation.</strong> A failing consumer doesn't fail the producer; messages wait and retry.</li>
+  <li><strong>Fan-out.</strong> One event triggers many independent reactions.</li>
+</ol>
+<p><strong>The costs:</strong> eventual consistency (work isn't done when you reply), more moving parts, harder debugging, and new failure modes: duplicates, reordering, poison messages and growing backlogs.</p>
+
+<h3>Queue semantics</h3>
+<div class="tbl"><table><thead><tr><th>Term</th><th>Meaning</th></tr></thead><tbody>
+<tr><td>Competing consumers</td><td>Many workers read the same queue; each message goes to one.</td></tr>
+<tr><td>Acknowledgement (ack)</td><td>The worker tells the broker "done" after processing. If it dies first, the message is redelivered to someone else.</td></tr>
+<tr><td>Visibility timeout / lease</td><td>While a worker holds a message, others can't see it. If it isn't acked in time, it reappears. SQS: visibility timeout; Pub/Sub: ack deadline; RabbitMQ: redelivers when the channel closes.</td></tr>
+<tr><td>Dead letter queue (DLQ)</td><td>Messages that fail too many times are moved aside for inspection, so they don't block or loop forever.</td></tr>
+<tr><td>Prefetch / batch size</td><td>How many unacked messages a worker may hold. Too high: one slow worker hoards. Too low: throughput suffers.</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="c12-vis">
+  <p class="qq">An SQS consumer's p99 processing time is 75 s, and the visibility timeout is 30 s. What will you see?</p>
+  <ol>
+    <li>Messages are lost after 30 s</li>
+    <li data-correct>Slow messages reappear and are processed a second time by another worker</li>
+    <li>The worker's ack fails, so the message goes straight to the DLQ</li>
+  </ol>
+  <div class="why"><p>When the lease expires before the ack, the broker assumes the worker died and makes the message visible again, so a second worker picks it up. Nothing is lost; you get duplicates (the "duplicate emails" incident below). Set the timeout above the p99.9 processing time, or extend the lease with heartbeats, and make the consumer idempotent.</p></div>
+</div>
+
+<h3>Topic / pub-sub semantics</h3>
+<ul>
+  <li>A publisher sends to a topic, and the broker delivers a copy to each <strong>subscription</strong>.</li>
+  <li>Each subscription can itself act as a queue with competing consumers (three billing workers share the billing subscription).</li>
+  <li><strong>Durable</strong> subscriptions keep messages while the subscriber is offline; non-durable ones don't.</li>
+  <li><strong>Filtering:</strong> subscribers can receive only matching messages, such as <code>eventType = 'OrderPlaced' AND region = 'EU'</code>.</li>
+</ul>
+
+<h3>Stream / log semantics</h3>
+<ul>
+  <li>Messages are appended and kept for a retention period (hours, days, forever) <em>whether or not they were consumed</em>.</li>
+  <li>Each message has an <strong>offset</strong>; consumers track their own.</li>
+  <li>Many independent consumer groups read the same stream, and each group sees every message.</li>
+  <li><strong>Replay:</strong> reset a group's offset to reprocess history: rebuild a projection, backfill a new service, recover from a consumer bug.</li>
+  <li><strong>Partitions</strong> split a stream for parallelism. Ordering holds only within a partition. Same key, same partition, so per-key order is preserved.</li>
+  <li>Within a group, each partition is read by one consumer at a time, so <strong>max parallelism = number of partitions</strong>.</li>
+</ul>
+
+<h3>Comparing the three</h3>
+<div class="tbl"><table><thead><tr><th></th><th>Queue</th><th>Topic (pub/sub)</th><th>Stream (log)</th></tr></thead><tbody>
+<tr><td>Who gets a message</td><td>One consumer</td><td>Every subscription</td><td>Every consumer group</td></tr>
+<tr><td>After consumption</td><td>Deleted</td><td>Deleted per subscription</td><td>Kept until retention ends</td></tr>
+<tr><td>Replay</td><td>No (unless re-sent)</td><td>Limited (some support seek/snapshot)</td><td>Yes, by offset</td></tr>
+<tr><td>Ordering</td><td>Usually best effort (FIFO variants exist)</td><td>Usually best effort</td><td>Per partition / key</td></tr>
+<tr><td>Parallelism</td><td>Add workers freely</td><td>Add workers per subscription</td><td>Up to the partition count per group</td></tr>
+<tr><td>Typical tools</td><td>SQS, RabbitMQ queues, BullMQ, Celery, Sidekiq</td><td>SNS, Pub/Sub, RabbitMQ fanout/topic exchanges, Azure Service Bus topics</td><td>Kafka, Kinesis, Pulsar, Redis Streams, Event Hubs, Redpanda</td></tr>
+<tr><td>Best for</td><td>Tasks and jobs</td><td>Notifying many services</td><td>Event history, high volume, replay, analytics</td></tr>
+</tbody></table></div>
+<p>Many products blur the lines: Google Pub/Sub supports ordering keys and seek, RabbitMQ has Streams, and Pulsar offers both queue and stream semantics.</p>
+
+<div class="sort" data-id="c12-shape" data-title="Queue, topic or stream?" data-bins="Queue|Topic|Stream">
+  <p>Pick the messaging shape for each need.</p>
+  <ul>
+    <li data-bin="Queue">Generate one PDF invoice per order<span class="note">One worker should do this task once.</span></li>
+    <li data-bin="Topic">Email, billing and analytics all react to OrderPlaced<span class="note">Several services care that this happened: a copy per subscription.</span></li>
+    <li data-bin="Stream">A new fraud service must backfill from the last 30 days of payments<span class="note">Needs history and replay by offset.</span></li>
+    <li data-bin="Queue">Resize uploaded images<span class="note">A job for whichever worker is free.</span></li>
+    <li data-bin="Stream">500,000 clickstream events per second feeding analytics<span class="note">High volume, retention and multiple consumer groups.</span></li>
+    <li data-bin="Topic">Broadcast "config changed" to every service<span class="note">Fan-out notification to many independent listeners.</span></li>
+  </ul>
+</div>
+
+<h3>Delivery guarantees</h3>
+<div class="tbl"><table><thead><tr><th>Guarantee</th><th>How</th><th>Risk</th><th>Fine for</th></tr></thead><tbody>
+<tr><td>At-most-once</td><td>Ack before processing, or fire-and-forget</td><td>Lost messages</td><td>Metric samples</td></tr>
+<tr><td>At-least-once</td><td>Ack after processing; redeliver on failure</td><td>Duplicates <em>will</em> happen</td><td>The default for most real systems</td></tr>
+<tr><td>Exactly-once</td><td>Only within a boundary (Kafka transactions for read-process-write inside Kafka), or effectively-once via at-least-once + idempotent consumers</td><td>Not achievable end to end across arbitrary systems</td><td>See Chapters 16 and 42</td></tr>
+</tbody></table></div>
+<div class="callout key"><span class="lbl">Key idea</span><p>Design every consumer to be <strong>idempotent</strong>: processing the same message twice must have the same effect as once (Chapters 27 and 33).</p></div>
+
+<div class="quiz" data-id="c12-amo">
+  <p class="qq">A consumer acks each message as soon as it receives it, then processes it. Pods restart during a deploy. What happens?</p>
+  <ol>
+    <li>In-flight messages are redelivered, causing duplicates</li>
+    <li data-correct>In-flight messages are lost: this is at-most-once</li>
+    <li>Nothing, because the broker keeps a copy until processing finishes</li>
+  </ol>
+  <div class="why"><p>Acking before processing tells the broker it can forget the message. If the pod dies mid-processing, nobody will redo it. Duplicates are the failure mode of the opposite choice (ack after processing). This is the "lost invoices after deploy" incident below.</p></div>
+</div>
+
+<h3>Ordering</h3>
+<ul>
+  <li>Global ordering across a high-volume system is expensive and rarely needed.</li>
+  <li>What you usually need is <strong>per-entity ordering</strong>: all events for order #42 in order. Use the entity ID as the partition key or message group (SQS FIFO <code>MessageGroupId</code>, Pub/Sub ordering key, Kafka key).</li>
+  <li><strong>Retries can break ordering:</strong> if message 1 fails and goes to a retry queue while message 2 succeeds, they are now out of order (Chapter 36).</li>
+  <li>Make consumers tolerate reordering where possible: carry version numbers and ignore older ones.</li>
+</ul>
+
+<div class="quiz" data-id="c12-order">
+  <p class="qq">You need all events for each order processed in order, but want 50 workers running in parallel. What do you do?</p>
+  <ol>
+    <li>Use a single FIFO queue with one consumer</li>
+    <li data-correct>Partition or group by order ID, so each order's events go to one ordered lane while different orders run in parallel</li>
+    <li>Add a timestamp and sort events in the consumer</li>
+  </ol>
+  <div class="why"><p>Per-key ordering gives you both: order within a key and parallelism across keys. One consumer is correct but throws away parallelism. Sorting by timestamp in the consumer can't fix events that haven't arrived yet and is fooled by clock skew.</p></div>
+</div>
+
+<h3>Back-pressure</h3>
+<p>If producers outrun consumers for long, the backlog grows without limit. Options:</p>
+<ul>
+  <li><strong>Scale consumers</strong>, autoscaling on queue depth or lag (KEDA does this on Kubernetes).</li>
+  <li><strong>Limit producers:</strong> rate limit or reject with 429/503.</li>
+  <li><strong>Bound the queue:</strong> max length; reject or drop the oldest.</li>
+  <li><strong>Shed low-priority work:</strong> separate queues by priority.</li>
+  <li><strong>Watch the age of the oldest message</strong>, not just the count. Age tells you how stale processing is, which is what users feel.</li>
+</ul>
+
+<div class="widget" data-widget="queueing" data-title="When consumers fall behind" data-rate="450" data-svc="20" data-workers="6"><p>Here 450 messages/s arrive and each takes 20 ms. With 6 workers, capacity is 300/s and the backlog grows forever, like the marketing-campaign incident below. Add workers until utilisation drops below about 70% and watch latency recover.</p></div>
+
+<h3>Message design</h3>
+<p>A good message carries:</p>
+<ul>
+  <li>A <strong>unique message ID</strong>, for deduplication.</li>
+  <li>A <strong>type and schema version</strong>: <code>OrderPlaced.v2</code>.</li>
+  <li>A <strong>timestamp of when the event happened</strong>, not when it was sent.</li>
+  <li>A <strong>correlation ID</strong> or trace context (Chapter 55).</li>
+  <li>The <strong>entity key</strong>, for partitioning.</li>
+  <li>A payload that is either <strong>event-carried state</strong> ("here's the whole order") or a <strong>notification</strong> ("order 42 changed, go fetch it"). Full state avoids callbacks; notifications keep messages small but load the source with fetches.</li>
+</ul>
+<p>Keep messages small: KBs, not MBs. For big data, put it in object storage and send a reference (the <strong>claim check</strong> pattern, Chapter 36). For streams shared by many teams, use a schema registry (Confluent Schema Registry, Apicurio, AWS Glue Schema Registry) with Avro, Protobuf or JSON Schema, and evolve schemas compatibly (Chapter 35).</p>
+
+<h3>Worked example: order placed → email, invoice, analytics</h3>
+<p>Illustrative numbers. At checkout the API synchronously sends an email (300 ms), generates a PDF invoice (1.2 s) and posts to analytics (100 ms). Checkout p95 is 2.1 s, and it fails whenever the email provider is slow.</p>
+<details class="try"><summary>Try it yourself first: redesign it with messaging and size the workers. Then reveal.</summary>
+<p><strong>Redesign:</strong> the checkout transaction writes the order and an <code>OrderPlaced</code> event in one transaction (the outbox pattern, Chapter 33). A relay publishes it to a topic, and three subscriptions feed their own workers.</p>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as Client
+  participant API as Checkout API
+  participant DB as Orders DB
+  participant T as OrderPlaced topic
+  participant E as Email workers
+  participant I as Invoice workers
+  C->>API: POST /checkout
+  API->>DB: insert order + outbox row (one tx)
+  API-->>C: 201 Created (p95 ~150 ms)
+  DB->>T: relay publishes OrderPlaced
+  T->>E: copy 1
+  T->>I: copy 2
+  E-->>T: ack after email sent
+  I-->>T: ack after PDF stored
+</pre>
+<p>A third copy goes to the analytics consumer.</p>
+<p><strong>Capacity (Little's Law: concurrency = rate × time):</strong> peak 40 orders/s. Invoices: 40 × 1.2 s = 48 concurrent, so ~60 worker slots. Email: 40 × 0.3 s = 12 concurrent, so ~16 slots. If the email provider is down for 30 minutes, the email backlog grows to 40 × 1,800 = 72,000 messages: fine for any broker, and email catches up afterwards. Checkout no longer cares.</p>
+<p>Publishing (Python, Google Pub/Sub) with an ordering key:</p>
+<pre><code>publisher = pubsub_v1.PublisherClient(
+    publisher_options=pubsub_v1.types.PublisherOptions(enable_message_ordering=True))
+topic = publisher.topic_path("my-project", "order-placed")
+
+def publish_order_placed(order: dict):
+    data = json.dumps({
+        "eventId": str(uuid.uuid4()),
+        "type": "OrderPlaced", "version": 1,
+        "occurredAt": datetime.datetime.utcnow().isoformat() + "Z",
+        "order": order,
+    }).encode()
+    publisher.publish(topic, data, ordering_key=order["id"],
+                      tenant=order["tenantId"]).result(timeout=10)</code></pre>
+<p>Consuming idempotently (Node.js, SQS subscribed to SNS):</p>
+<pre><code>const { Messages = [] } = await sqs.send(new ReceiveMessageCommand({
+  QueueUrl: queueUrl, MaxNumberOfMessages: 10, WaitTimeSeconds: 20, VisibilityTimeout: 60 }));
+for (const m of Messages) {
+  const evt = JSON.parse(JSON.parse(m.Body!).Message);          // SNS envelope
+  const firstTime = await db.query(
+    "INSERT INTO processed_events(event_id) VALUES ($1) ON CONFLICT DO NOTHING", [evt.eventId]);
+  if (firstTime.rowCount === 1) await sendOrderEmail(evt.order); // idempotent effect
+  await sqs.send(new DeleteMessageCommand({ QueueUrl: queueUrl, ReceiptHandle: m.ReceiptHandle! }));
+}</code></pre>
+<div class="callout warn"><span class="lbl">Watch out</span><p>A crash after the insert but before the email means the retry skips the email. Chapter 33 shows how to line up "mark processed" with the side effect. For emails, many teams accept rare duplicates or rare misses and choose whichever is less harmful.</p></div>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Model</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>RabbitMQ</td><td>Queues + routing exchanges; also Streams</td><td>Flexible routing, mature, per-message ack, priorities</td><td>Lower throughput than Kafka at extreme scale; classic queues struggle with huge backlogs</td><td>Task queues, complex routing, RPC-style messaging</td></tr>
+<tr><td>Apache Kafka</td><td>Partitioned log</td><td>Very high throughput, retention, replay, huge ecosystem (Connect, Streams)</td><td>Operational complexity; partitions cap parallelism; no per-message ack</td><td>Event streaming, CDC, analytics pipelines</td></tr>
+<tr><td>AWS SQS / SNS</td><td>Managed queue / topic</td><td>Zero ops, autoscaling, FIFO option, DLQs</td><td>AWS only; SQS standard has no ordering; payload limits</td><td>On AWS, simple and reliable</td></tr>
+<tr><td>Google Pub/Sub</td><td>Managed pub/sub</td><td>Global, autoscaling, ordering keys, push or pull, seek/replay</td><td>GCP only; ordering reduces per-key throughput</td><td>On GCP</td></tr>
+<tr><td>Azure Service Bus / Event Hubs</td><td>Managed queue+topic / stream</td><td>Sessions and transactions (Service Bus); Kafka-compatible endpoint (Event Hubs)</td><td>Azure only</td><td>On Azure</td></tr>
+<tr><td>Apache Pulsar</td><td>Queue and stream, tiered storage</td><td>Multi-tenancy, geo-replication, compute/storage separation</td><td>Smaller community</td><td>Multi-tenant platforms, geo-replication</td></tr>
+<tr><td>NATS / JetStream</td><td>Lightweight pub/sub; JetStream adds persistence</td><td>Very simple, fast, low latency</td><td>Smaller data-pipeline ecosystem</td><td>Internal messaging, IoT, edge</td></tr>
+<tr><td>Redis Streams / BullMQ</td><td>Log / job queue on Redis</td><td>Simple if you already run Redis</td><td>Memory-bound; less durable</td><td>Moderate volume, existing Redis</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="c12-backlog" data-title="Invoices are 3 hours late">
+  <div class="step" data-step="start">
+    <p>Customers complain invoices aren't arriving. The invoice queue depth has climbed from 0 to 2 million since 9 a.m. and the oldest message is 3 hours old. Producers publish 450/s since marketing launched a campaign; consumers finish 300/s. No errors in consumer logs. What now?</p>
+    <button data-go="scale">Scale consumers out, and pause non-essential producers</button>
+    <button data-go="purge">Purge the queue so new invoices go out fast</button>
+    <button data-go="prefetch">Raise prefetch to 1,000 on the existing consumers</button>
+  </div>
+  <div class="step" data-step="purge" data-end="bad"><p>You just deleted 2 million customers' invoices. Unless you can rebuild them from the source of truth, that's data loss, and the backlog will grow again anyway because producers still outrun consumers.</p></div>
+  <div class="step" data-step="prefetch" data-end="bad"><p>Prefetch changes how many messages each consumer holds, not how fast it works. Throughput stays at 300/s, and a crash now redelivers thousands of messages per consumer.</p></div>
+  <div class="step" data-step="scale">
+    <p>You scale to 10 consumers (about 600/s) and the backlog starts draining. Before closing the incident, what lasting fix do you put in?</p>
+    <button data-go="auto">Autoscale on queue depth and oldest-message age (KEDA), alert on age, load test consumers</button>
+    <button data-go="fixed">Pin the consumer count at 10 permanently</button>
+    <button data-go="depth">Add an alert when depth exceeds 100,000</button>
+  </div>
+  <div class="step" data-step="auto" data-end="good"><p>Capacity now follows load automatically, the alert fires on what users feel (how stale the oldest message is), and a load test tells you each consumer's real throughput before the next campaign.</p></div>
+  <div class="step" data-step="fixed" data-end="meh"><p>It covers this campaign, wastes capacity at night, and fails again at the next, bigger spike. Static sizing is a guess.</p></div>
+  <div class="step" data-step="depth" data-end="meh"><p>Better than nothing, but depth means different things at different consumption rates. 100,000 messages drain in seconds at 10,000/s or hours at 10/s. Alert on age, and autoscale.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>What you see</th><th>Why it happens</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Queue depth 0 → 2M; oldest message 3 h old; no invoices</td><td>Consumers do 300/s, producers 450/s after a campaign</td><td>Scale consumers; disable non-essential producers</td><td>Autoscale on depth/age (KEDA); alert on oldest-message age; load test consumers</td></tr>
+<tr><td>One message fails repeatedly; in an ordered queue everything behind it is stuck</td><td>Malformed payload throws; no retry limit; no DLQ</td><td>Move it to a DLQ by hand, or save a copy and delete it</td><td>Max delivery attempts + DLQ; validate at the producer; alert on DLQ size</td></tr>
+<tr><td>Customers get the same email 2 to 3 times</td><td>Sending took longer than the visibility timeout; another worker sent it again</td><td>Raise the visibility timeout above p99.9 processing time</td><td>Idempotent consumers keyed on event ID; extend the lease during long work (heartbeat)</td></tr>
+<tr><td>After a deploy some orders never got invoices</td><td>Auto-ack (at-most-once); in-flight messages lost when pods restarted</td><td>Re-publish from the source of truth (orders without invoices)</td><td>Manual ack after processing; graceful shutdown that stops fetching and finishes in-flight work</td></tr>
+<tr><td>Downstream shows "Cancelled" then "Paid", but it was paid first</td><td>"Paid" failed once and was retried after "Cancelled" was processed</td><td>Fix affected records from the source of truth</td><td>Per-key ordering with in-order retries, or version numbers so consumers ignore older state</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Choose the shape by the question. "One worker should do this" → queue. "Several services care this happened" → topic. "We need history, replay or very high volume" → stream.</li>
+<li>Assume at-least-once and build idempotent consumers. Always.</li>
+<li>Order only where needed, by entity key.</li>
+<li>Watch lag and age, not just depth. Age is user impact.</li>
+<li>Own your schemas: messages between teams are APIs, so version them.</li>
+<li>Messaging adds eventual consistency; make sure the product accepts it ("Your invoice will arrive by email shortly").</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Queue vs topic vs stream</div><div>Queue: one consumer per message. Topic: a copy per subscription. Stream: a durable, ordered, replayable log read by many groups.</div></div>
+  <div class="fc"><div>At-least-once</div><div>Ack after processing, so failures redeliver. Duplicates will happen; consumers must be idempotent.</div></div>
+  <div class="fc"><div>Visibility timeout</div><div>A lease on a message. Too short and slow work is processed twice; set it above p99.9 or heartbeat.</div></div>
+  <div class="fc"><div>Per-key ordering</div><div>Partition or group by entity ID: order within a key, parallelism across keys. Retries can still reorder.</div></div>
+  <div class="fc"><div>Back-pressure</div><div>Scale consumers, limit producers, bound the queue, or shed low-priority work.</div></div>
+  <div class="fc"><div>Oldest-message age</div><div>A better alert than depth: it is how stale processing is, which is what users feel.</div></div>
+  <div class="fc"><div>Dead letter queue</div><div>Where messages go after too many failures, so a poison message can't block or loop forever.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Compare queues, topics and streams with examples of when to use each.</summary><div class="a">
+<p><strong>Queue:</strong> point-to-point; each message to one of many competing workers, deleted after ack. Use for tasks: generate a PDF, resize an image, send a webhook. Tools: SQS, RabbitMQ, BullMQ, Celery.</p>
+<p><strong>Topic:</strong> each subscription gets a copy; each subscription can have competing workers. Use when several services react to one fact: OrderPlaced drives email, billing and analytics. Tools: SNS, Pub/Sub, RabbitMQ fanout/topic exchanges.</p>
+<p><strong>Stream:</strong> an append-only partitioned log kept for a retention period; consumer groups track offsets and can replay. Use for event history, high volume, CDC, analytics, and backfilling new consumers. Tools: Kafka, Kinesis, Pulsar.</p>
+<p>Trade-offs: queues scale workers freely but can't replay; streams replay but parallelism is capped by partitions and ordering is per partition only.</p>
+</div></details>
+<details class="q"><summary>What do at-most-once, at-least-once and exactly-once mean? Which is most common and why?</summary><div class="a">
+<p><strong>At-most-once:</strong> ack before processing; a crash loses the message, never duplicates. OK for metrics samples.</p>
+<p><strong>At-least-once:</strong> ack after processing; a crash or timeout redelivers, so duplicates happen but nothing is lost.</p>
+<p><strong>Exactly-once:</strong> each message's effect happens once. Not achievable end to end across arbitrary systems, because the ack and the side effect can't be made atomic in general. Systems offer exactly-once inside a boundary (Kafka transactions for read-process-write within Kafka) or effectively-once via at-least-once plus idempotent consumers.</p>
+<p><strong>At-least-once is most common</strong> because losing business events is usually worse than duplicates, and duplicates are cheap to neutralise with idempotency keys or dedup tables.</p>
+</div></details>
+<details class="q"><summary>How do visibility timeouts work, and what goes wrong when they're too short?</summary><div class="a">
+<p>When a consumer receives a message, the broker hides it from others for the visibility timeout (a lease). If the consumer acks or deletes it in time, it's gone; if not, the broker assumes the consumer died and makes it visible again for redelivery.</p>
+<p><strong>Too short:</strong> slow but healthy work outlives the lease, so a second worker processes the same message: duplicate emails, double charges without idempotency, and wasted capacity, which can snowball as the backlog grows and work slows further. <strong>Too long:</strong> a crashed worker's messages wait a long time before retry.</p>
+<p>Fix: set it above p99.9 processing time, extend the lease with heartbeats for long jobs (<code>ChangeMessageVisibility</code>), and make consumers idempotent anyway.</p>
+</div></details>
+<details class="q"><summary>How do you keep events for the same order in order while still processing in parallel?</summary><div class="a">
+<p>Use the order ID as the partition key or message group: Kafka key, SQS FIFO <code>MessageGroupId</code>, Pub/Sub ordering key. All events for one order land in one ordered lane handled by one consumer at a time, while different orders spread across lanes and run in parallel.</p>
+<p>Then protect order through failures: retry in place (block that key) rather than shipping a failed message to a separate retry queue, or park the whole key; and include a version or sequence number so consumers can ignore stale events. Watch for hot keys: one very busy entity limits its lane's throughput.</p>
+</div></details>
+<details class="q"><summary>What is back-pressure? Give three ways to handle a growing backlog.</summary><div class="a">
+<p>Back-pressure is the signal, and the mechanisms, that stop a fast producer overwhelming a slower consumer. Without it the backlog grows without limit, latency grows with it, and eventually memory or disk runs out.</p>
+<ol><li><strong>Scale consumers</strong> automatically on depth or lag (KEDA, cloud autoscalers), within what downstream dependencies can take.</li>
+<li><strong>Slow or reject producers:</strong> rate limit, return 429/503, or block on a bounded buffer.</li>
+<li><strong>Bound and shed:</strong> max queue length that rejects or dead-letters, separate priority queues so low-priority work waits or is dropped first.</li></ol>
+<p>And alert on the age of the oldest message, so you know it's happening before users do.</p>
+</div></details>
+<details class="q"><summary>What should a well-designed message contain?</summary><div class="a">
+<p>A unique message/event ID for dedup; a type and schema version (<code>OrderPlaced.v2</code>); the time the event occurred; a correlation ID or trace context; the entity key for partitioning; and a payload, either full event-carried state or a thin notification.</p>
+<p>Keep it small (KBs); put large blobs in object storage and send a reference (claim check). For shared streams, register the schema (Avro, Protobuf, JSON Schema) and evolve it compatibly. Treat it as a public API between teams.</p>
+</div></details>
+<details class="q"><summary>Why is "age of oldest message" a better alert than "queue depth"?</summary><div class="a">
+<p>Depth is ambiguous: 100,000 messages is a few seconds of work at 50,000/s and a day of work at 1/s. Normal depth varies with traffic, so a depth threshold either pages on healthy bursts or misses slow-burning trouble.</p>
+<p>Age of the oldest message measures directly how late processing is, which maps to user impact and to an SLO ("invoices sent within 5 minutes"). It catches both a slowly growing backlog and a single stuck message that depth hides. Use depth and rate for capacity planning and autoscaling; alert on age (or Kafka consumer lag in time).</p>
+</div></details>
+<details class="q"><summary>When would you send a full event payload versus a thin notification?</summary><div class="a">
+<p><strong>Full event-carried state</strong> (the whole order) lets consumers act without calling back, so they stay decoupled and keep working when the source is down, and replays reproduce history exactly. Costs: bigger messages, schema coupling to more fields, and possibly sensitive data spread to many consumers.</p>
+<p><strong>Thin notification</strong> ("order 42 changed") keeps messages small and lets consumers always fetch the latest state, which helps when only the current state matters. Costs: a burst of callbacks to the source on every event, a runtime dependency on the source, and replays fetch today's state rather than historical state.</p>
+<p>Rule: full state for cross-team streams, analytics and anything replayed; thin notifications for large or sensitive payloads, or where consumers only need to know something changed.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 13 · RabbitMQ</div>
+<section id="rabbitmq" data-toc="RabbitMQ"><h2>RabbitMQ</h2>
+
+<h3>The idea</h3>
+<p>RabbitMQ is an open-source message broker. It receives messages from producers and routes them into queues, from which consumers take them.</p>
+<p>Its special strength is <strong>routing</strong>. Producers publish to an <strong>exchange</strong>, and the exchange decides, using rules called <strong>bindings</strong>, which queues get a copy. That makes RabbitMQ excellent for task queues, work distribution and flexible pub/sub where different consumers want different subsets of messages.</p>
+<p>It supports per-message acks, priorities, dead-lettering, TTLs and replicated quorum queues. It is not built to keep huge histories for replay the way Kafka is (though it now has Streams), so you need to know where it shines and how it behaves under memory and disk pressure.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Letters (messages) arrive at a sorting room (the exchange). The sorting rules (bindings) say: postcode 2xx goes to bin A, anything marked URGENT also goes to bin B, and copies of everything go to the archive bin. Postal workers (consumers) take letters from their bins (queues) and sign for each one delivered (ack). If a worker goes home sick holding letters, they go back into the bin for someone else.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TD
+  P["Producer: key order.placed.eu"] --> X[Topic exchange: events]
+  X -- "order.*.eu" --> Q1[Queue: eu-fulfilment]
+  X -- "order.placed.*" --> Q2[Queue: invoicing]
+  X -- "#" --> Q3[Queue: audit]
+  Q1 --> C1[Fulfilment consumers]
+  Q2 --> C2[Invoice consumers]
+  Q3 --> C3[Audit consumer]
+  Q2 -- "rejected or expired" --> DLX[Dead letter exchange]
+  DLX --> DLQ[invoicing.dlq]
+</pre>
+
+<h3>Building blocks</h3>
+<div class="tbl"><table><thead><tr><th>Part</th><th>What it is</th></tr></thead><tbody>
+<tr><td>Connection</td><td>A TCP connection from an app to the broker. Expensive: keep one or a few per process.</td></tr>
+<tr><td>Channel</td><td>A lightweight virtual connection inside a connection. One per thread or consumer; never share across threads.</td></tr>
+<tr><td>Exchange</td><td>Receives published messages and routes them.</td></tr>
+<tr><td>Queue</td><td>Stores messages until consumed.</td></tr>
+<tr><td>Binding</td><td>A rule linking an exchange to a queue, with a pattern.</td></tr>
+<tr><td>Routing key</td><td>A label the producer sets on each message, such as <code>order.placed.eu</code>.</td></tr>
+<tr><td>Virtual host (vhost)</td><td>A namespace for isolation, like a separate broker. Useful for multi-tenancy or environments.</td></tr>
+</tbody></table></div>
+
+<h3>Exchange types</h3>
+<div class="tbl"><table><thead><tr><th>Type</th><th>Routing rule</th><th>Example</th></tr></thead><tbody>
+<tr><td>Direct</td><td>Exact match on routing key</td><td><code>pdf.generate</code> → pdf queue</td></tr>
+<tr><td>Fanout</td><td>Every bound queue gets a copy; key ignored</td><td>Broadcast cache invalidation</td></tr>
+<tr><td>Topic</td><td>Pattern match: <code>*</code> = exactly one word, <code>#</code> = zero or more words</td><td><code>order.*.eu</code>, <code>order.#</code></td></tr>
+<tr><td>Headers</td><td>Match on message headers instead of the key</td><td>Route by <code>x-tenant-tier = premium</code></td></tr>
+<tr><td>Default (nameless direct)</td><td>Routing key = queue name</td><td>Simple point-to-point</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="c13-topic">
+  <p class="qq">A message is published with routing key <code>order.placed.eu</code>. Which bindings match it?</p>
+  <ol>
+    <li>Only <code>order.*</code></li>
+    <li data-correct><code>order.*.eu</code>, <code>order.#</code> and <code>#</code>, but not <code>order.*</code></li>
+    <li>All four, because <code>*</code> matches anything</li>
+  </ol>
+  <div class="why"><p><code>*</code> matches exactly one dot-separated word, so <code>order.*</code> only matches two-word keys like <code>order.placed</code>. <code>order.*.eu</code> matches the three words; <code>#</code> matches zero or more words, so <code>order.#</code> and <code>#</code> both match.</p></div>
+</div>
+
+<h3>Queue types</h3>
+<div class="tbl"><table><thead><tr><th>Queue type</th><th>What it is</th><th>Use when</th></tr></thead><tbody>
+<tr><td>Classic queue</td><td>The original single-node queue; not replicated in RabbitMQ 4.x (classic mirrored queues were removed in 4.0)</td><td>Temporary or non-critical queues; very high throughput where loss is OK</td></tr>
+<tr><td>Quorum queue</td><td>Replicated with the Raft consensus algorithm across (usually) 3 or 5 nodes</td><td>The default for durable, important work queues</td></tr>
+<tr><td>Stream</td><td>Append-only log with retention and replay, read by offset</td><td>Large fan-out, replay, time-travel reads, high throughput</td></tr>
+</tbody></table></div>
+<p>Quorum queues confirm a message only after a majority of replicas have it, and support a <strong>delivery limit</strong> natively for poison-message handling. They drop some classic features (non-durable, exclusive) and use more resources.</p>
+
+<h3>Reliability: confirms and acks</h3>
+<p>Messages can be lost at three points, and RabbitMQ has a tool for each.</p>
+<div class="tbl"><table><thead><tr><th>Where</th><th>Tool</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Producer → broker</td><td><strong>Publisher confirms</strong></td><td>The broker confirms once the message is safely stored (on a quorum queue: on a majority). No confirm means retry, which can create duplicates.</td></tr>
+<tr><td>Inside the broker</td><td><strong>Durable</strong> exchanges and queues, <strong>persistent</strong> messages (<code>delivery_mode=2</code>), quorum queues</td><td>Survives restarts and node loss.</td></tr>
+<tr><td>Broker → consumer</td><td><strong>Manual acks</strong> after processing</td><td>If the consumer dies, unacked messages are redelivered with <code>redelivered=true</code>.</td></tr>
+</tbody></table></div>
+<p>Failure options for the consumer:</p>
+<ul>
+  <li><code>basic.ack</code>: done.</li>
+  <li><code>basic.nack</code> / <code>basic.reject</code> with <code>requeue=true</code>: put it back. Careful: an always-failing message loops forever.</li>
+  <li><code>basic.nack</code> with <code>requeue=false</code>: drop it, or dead-letter it if a DLX is configured.</li>
+</ul>
+
+<div class="order" data-id="c13-path" data-title="A message's safe journey">
+  <p>Order the steps of a message that cannot be lost, from producer to done.</p>
+  <ol>
+    <li>Producer publishes a persistent message on a confirm channel</li>
+    <li>Exchange routes it to a durable quorum queue</li>
+    <li>A majority of queue replicas store it</li>
+    <li>Broker sends the publisher confirm; producer stops retrying</li>
+    <li>Consumer receives it (within its prefetch limit) and processes it idempotently</li>
+    <li>Consumer sends a manual ack; broker deletes the message</li>
+  </ol>
+  <div class="why"><p>The confirm comes only after the majority has the message, which is why it's safe for the producer to forget it. The consumer acks only after processing, so a crash in between causes a redelivery rather than a loss; idempotency makes that redelivery harmless.</p></div>
+</div>
+
+<h3>Prefetch (QoS)</h3>
+<p><code>basic.qos(prefetch_count=N)</code> limits how many unacked messages a consumer holds.</p>
+<ul>
+  <li><strong>Too high or unlimited (0):</strong> one consumer grabs thousands while others sit idle, and a crash redelivers thousands.</li>
+  <li><strong>Too low (1):</strong> safe and fair but bound by round trips for fast messages.</li>
+  <li><strong>Rule of thumb:</strong> start around 10 to 50 for fast tasks and 1 to 5 for slow ones, then tune with measurements.</li>
+</ul>
+
+<div class="quiz" data-id="c13-prefetch">
+  <p class="qq">One consumer shows 50,000 unacked messages while four others are idle. What is the most likely cause?</p>
+  <ol>
+    <li>The queue is a classic queue rather than a quorum queue</li>
+    <li data-correct>Prefetch is unlimited (0), so the first consumer grabbed everything</li>
+    <li>The other consumers are using auto-ack</li>
+  </ol>
+  <div class="why"><p>With no prefetch limit the broker pushes messages to whichever consumer is connected until it runs out. A slow consumer hoards them and the rest starve. Set a sensible prefetch and monitor unacked per consumer.</p></div>
+</div>
+
+<h3>Dead lettering, TTL and delayed retries</h3>
+<p>A queue can set <code>x-dead-letter-exchange</code>. Messages are dead-lettered when they are rejected without requeue, expire (message or queue TTL), overflow the queue's max length, or (quorum queues) exceed the delivery limit.</p>
+<p><strong>Delayed retry with TTL + DLX:</strong> the consumer fails and publishes to a <code>retry.30s</code> queue that has <code>x-message-ttl=30000</code> and dead-letters back to the main exchange. After 30 s the message returns to the main queue. Chain several (5 s, 30 s, 5 min) for exponential backoff (Chapter 36). The community plugin <code>rabbitmq-delayed-message-exchange</code> offers delays on an exchange, with limits noted in its docs.</p>
+
+<div class="widget" data-widget="backoff" data-title="Why retries need delays"><p>RabbitMQ's TTL retry queues are a way of spacing retries out. Compare immediate requeue against exponential backoff with jitter, and see what happens to a recovering dependency.</p></div>
+
+<h3>Priorities and large backlogs</h3>
+<ul>
+  <li><strong>Priority queues</strong> (<code>x-max-priority</code>) let urgent messages jump ahead. Keep levels few (up to about 5); more costs CPU and memory.</li>
+  <li>RabbitMQ performs best with <strong>short queues</strong>: messages flowing through quickly. Millions of backlogged messages use memory and disk and slow everything. Quorum queues and modern classic queues (v2 storage) move messages to disk aggressively, but the rule stands: <strong>RabbitMQ is a router, not a database.</strong> For long retention use Streams or Kafka.</li>
+</ul>
+
+<h3>Flow control and alarms</h3>
+<ul>
+  <li><strong>Memory alarm:</strong> past <code>vm_memory_high_watermark</code> (a fraction of RAM or an absolute value; check your version's default) the broker blocks <em>all</em> publishers until memory drops.</li>
+  <li><strong>Disk alarm:</strong> when free disk drops below <code>disk_free_limit</code>, publishers are blocked too.</li>
+  <li><strong>Credit-based flow control</strong> slows fast publishers per connection.</li>
+</ul>
+<p>When this happens, producers hang on publish. Apps must handle the "connection blocked" event most clients expose, and use publish timeouts (Chapter 77 has runbooks).</p>
+
+<h3>Clustering and protocols</h3>
+<ul>
+  <li>A cluster is a group of nodes sharing metadata: users, vhosts, exchanges, queues, bindings. RabbitMQ 4.x adds the Raft-based <strong>Khepri</strong> metadata store as an alternative to Mnesia.</li>
+  <li>Each queue has a leader on one node (plus followers for quorum queues). Clients connect to any node; messages are routed internally.</li>
+  <li>Use an odd number of nodes (3 or 5) for quorum queues.</li>
+  <li>Clusters are for one data centre or region with low latency. Across regions, use the <strong>Federation</strong> or <strong>Shovel</strong> plugins (asynchronous links).</li>
+  <li>Protocols: AMQP 0-9-1 (classic), AMQP 1.0 (native in 4.x), MQTT (IoT), STOMP, and a stream protocol.</li>
+</ul>
+
+<h3>Worked example: a reliable PDF-generation queue</h3>
+<p>Illustrative numbers. Generate invoice PDFs at a peak of 50 jobs/s, 0.8 s each. Jobs must not be lost. Failures retry with backoff (10 s, 60 s, 5 min) then go to a DLQ for humans.</p>
+<details class="try"><summary>Try it yourself first: size the workers and sketch the topology. Then reveal.</summary>
+<p><strong>Capacity:</strong> 50 × 0.8 = 40 concurrent jobs. 5 worker pods × 10 concurrency = 50 slots (25% headroom). Prefetch 10 per consumer.</p>
+<p><strong>Topology:</strong></p>
+<ul>
+  <li>Exchange <code>jobs</code> (direct). Queue <code>pdf.generate</code>: quorum, <code>x-delivery-limit=10</code>, DLX → <code>jobs.dlx</code>.</li>
+  <li>Retry queues <code>pdf.retry.10s</code>, <code>pdf.retry.60s</code>, <code>pdf.retry.300s</code>, each with a TTL and DLX → <code>jobs</code> with key <code>pdf.generate</code>.</li>
+  <li><code>pdf.dlq</code> bound to <code>jobs.dlx</code>.</li>
+</ul>
+<p>Declaring and consuming (Python, pika):</p>
+<pre><code>ch.exchange_declare("jobs", "direct", durable=True)
+ch.exchange_declare("jobs.dlx", "direct", durable=True)
+ch.queue_declare("pdf.generate", durable=True, arguments={
+    "x-queue-type": "quorum", "x-delivery-limit": 10, "x-dead-letter-exchange": "jobs.dlx"})
+ch.queue_bind("pdf.generate", "jobs", "pdf.generate")
+for delay in (10, 60, 300):
+    ch.queue_declare(f"pdf.retry.{delay}s", durable=True, arguments={
+        "x-queue-type": "quorum", "x-message-ttl": delay * 1000,
+        "x-dead-letter-exchange": "jobs", "x-dead-letter-routing-key": "pdf.generate"})
+ch.queue_declare("pdf.dlq", durable=True, arguments={"x-queue-type": "quorum"})
+ch.queue_bind("pdf.dlq", "jobs.dlx", "pdf.generate")
+
+ch.basic_qos(prefetch_count=10)
+RETRY_STEPS = [10, 60, 300]
+
+def on_message(ch, method, props, body):
+    job = json.loads(body)
+    attempt = (props.headers or {}).get("x-attempt", 0)
+    try:
+        generate_pdf_idempotently(job)          # safe to run twice
+        ch.basic_ack(method.delivery_tag)
+    except TransientError:
+        if attempt &lt; len(RETRY_STEPS):
+            ch.basic_publish("", f"pdf.retry.{RETRY_STEPS[attempt]}s", body,
+                pika.BasicProperties(delivery_mode=2, headers={"x-attempt": attempt + 1}))
+            ch.basic_ack(method.delivery_tag)
+        else:
+            ch.basic_nack(method.delivery_tag, requeue=False)   # -&gt; DLQ
+    except Exception:
+        ch.basic_nack(method.delivery_tag, requeue=False)       # bad data -&gt; DLQ now</code></pre>
+<p>Publishing with confirms (Node.js, amqplib):</p>
+<pre><code>const ch = await conn.createConfirmChannel();      // publisher confirms on
+export async function enqueuePdf(invoiceId: string) {
+  const body = Buffer.from(JSON.stringify({ invoiceId, requestedAt: Date.now() }));
+  await new Promise&lt;void&gt;((resolve, reject) =&gt;
+    ch.publish("jobs", "pdf.generate", body,
+      { persistent: true, messageId: `pdf-${invoiceId}`, contentType: "application/json" },
+      (err) =&gt; (err ? reject(err) : resolve())));   // resolves when the broker confirms
+}
+conn.on("blocked", (reason) =&gt; logger.warn({ reason }, "RabbitMQ blocked publishers"));</code></pre>
+<p>Java (Spring AMQP) with manual ack:</p>
+<pre><code>@RabbitListener(queues = "pdf.generate", ackMode = "MANUAL", concurrency = "10")
+public void handle(InvoiceJob job, Channel channel,
+                   @Header(AmqpHeaders.DELIVERY_TAG) long tag) throws IOException {
+    try {
+        pdfService.generateIdempotently(job.invoiceId());
+        channel.basicAck(tag, false);
+    } catch (Exception e) {
+        channel.basicNack(tag, false, false); // dead-letter
+    }
+}</code></pre>
+</details>
+
+<h4>Useful commands</h4>
+<pre><code>rabbitmqctl list_queues name type messages messages_ready messages_unacknowledged consumers
+rabbitmqctl list_connections name state channels recv_oct send_oct
+rabbitmq-diagnostics memory_breakdown
+rabbitmq-diagnostics alarms
+rabbitmq-diagnostics check_port_connectivity
+rabbitmq-queues quorum_status pdf.generate
+rabbitmq-plugins enable rabbitmq_management rabbitmq_prometheus</code></pre>
+<p>The management UI (port 15672) shows queues, rates, consumers and unacked counts; the Prometheus plugin exposes metrics for Grafana.</p>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Option</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>RabbitMQ (self-hosted)</td><td>Routing flexibility, quorum queues, many protocols, mature tooling</td><td>You operate it: upgrades, alarms, clustering</td><td>You need smart routing and task queues and can run it</td></tr>
+<tr><td>Amazon MQ for RabbitMQ / CloudAMQP</td><td>Managed RabbitMQ</td><td>Cost; some plugin limits</td><td>RabbitMQ without the ops</td></tr>
+<tr><td>Kafka</td><td>Retention, replay, very high throughput, ecosystem</td><td>Weaker per-message routing; partitions bound parallelism</td><td>Event streaming and analytics</td></tr>
+<tr><td>SQS + SNS</td><td>No ops; huge scale</td><td>Basic routing (SNS filter policies); AWS only</td><td>Simple queues and topics on AWS</td></tr>
+<tr><td>Azure Service Bus</td><td>Managed; sessions, transactions, scheduled messages, dead-lettering</td><td>Azure only</td><td>Enterprise messaging on Azure</td></tr>
+<tr><td>ActiveMQ / Artemis</td><td>JMS standard, enterprise Java</td><td>Smaller modern community</td><td>Java/JMS ecosystems</td></tr>
+<tr><td>NATS JetStream</td><td>Simple, fast, light</td><td>Fewer routing features than RabbitMQ</td><td>Lightweight internal messaging</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="c13-loop" data-title="Same message, thousands of times a minute">
+  <div class="step" data-step="start">
+    <p>Broker CPU is at 90%. The logs show the same <code>ValidationError: missing field 'currency'</code> thousands of times a minute, always for the same three message IDs, each with <code>redelivered=true</code>. Real work on <code>invoicing</code> has slowed to a crawl. What first?</p>
+    <button data-go="restart">Restart the consumers</button>
+    <button data-go="move">Move the three poison messages to a DLQ (or save copies and purge them)</button>
+    <button data-go="more">Add more consumers to get through the backlog</button>
+  </div>
+  <div class="step" data-step="restart" data-end="bad"><p>The messages go back to the queue and the restarted consumers hit them immediately. The loop resumes within seconds.</p></div>
+  <div class="step" data-step="more" data-end="bad"><p>More consumers just fail the same three messages faster, burning more broker CPU on redeliveries.</p></div>
+  <div class="step" data-step="move">
+    <p>CPU drops and real messages flow. The code calls <code>nack(requeue=true)</code> for every exception. What is the lasting fix?</p>
+    <button data-go="classify">Quorum queue with <code>x-delivery-limit</code>; classify errors so permanent ones go to the DLQ and transient ones use delayed retry queues; alert on DLQ growth</button>
+    <button data-go="ackall">Ack every message even on error, so nothing ever loops</button>
+    <button data-go="sleep">Sleep 5 s before each requeue</button>
+  </div>
+  <div class="step" data-step="classify" data-end="good"><p>A bad payload can no longer loop forever: the delivery limit caps it, and permanent errors go straight to the DLQ for a human. Transient errors back off through the 10 s / 60 s / 5 min queues. A DLQ alert tells you when the producer is sending bad data.</p></div>
+  <div class="step" data-step="ackall" data-end="bad"><p>No more loops, but every failure is now silently dropped. You traded a noisy failure for invisible data loss.</p></div>
+  <div class="step" data-step="sleep" data-end="meh"><p>It slows the loop and wastes a consumer slot for 5 s per attempt, but a permanently bad message still retries forever. You need a limit and a DLQ.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>What you see</th><th>Why it happens</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>APIs hang on publish; red memory alarm; <code>reports</code> has 8M ready messages</td><td>A consumer deploy broke and messages piled up</td><td>Restore consumers; if needed, move messages to a holding stream or export and purge non-critical ones; raise memory only as a stopgap</td><td>Max-length policies with dead-lettering for non-critical queues; alerts on depth and memory; publish timeouts; separate vhosts or clusters for critical vs bulk</td></tr>
+<tr><td>50,000 unacked on one consumer; others idle</td><td>Unlimited prefetch (0) with a slow consumer</td><td>Restart that consumer to release messages</td><td>Sensible prefetch; monitor unacked per consumer</td></tr>
+<tr><td>Broker CPU high; same message IDs redelivered thousands of times</td><td><code>nack(requeue=true)</code> for all errors, including permanent ones</td><td>Purge or move the poison message to a DLQ</td><td><code>x-delivery-limit</code>; classify transient vs permanent; delayed retries with backoff</td></tr>
+<tr><td>Broker CPU spikes; thousands of connections opened and closed per second</td><td>A new connection per publish (serverless function or naive helper)</td><td>Throttle that client</td><td>Long-lived connections and channel pools; for serverless, a proxy or HTTP-based managed queue</td></tr>
+<tr><td>After a network blip nodes disagree; some queues unavailable</td><td>Partition handling; minority-side quorum queues go unavailable by design; classic queues may diverge</td><td>Restore network; follow partition recovery guidance</td><td>Quorum queues; odd node count in one region; <code>pause_minority</code>; federation across regions</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>RabbitMQ is a router and buffer for work, not long-term storage. Keep queues short; use Streams or Kafka for history.</li>
+<li>Get the reliability trio right: publisher confirms, durable quorum queues with persistent messages, and manual acks with idempotent consumers.</li>
+<li>Plan for alarms: producers must handle blocked publishing gracefully.</li>
+<li>Separate workloads: put bulk or low-priority traffic in its own vhost or cluster so it can't block critical flows.</li>
+<li>Design retries deliberately: classify errors, use delayed retry queues and DLQs, alert on DLQ growth.</li>
+</ul></div>
+
+<div class="quiz" data-id="c13-dlx">
+  <p class="qq">A consumer keeps rejecting a malformed message with <code>requeue=true</code>. What happens, and what's the fix?</p>
+  <ol>
+    <li>RabbitMQ drops it after three attempts by default</li>
+    <li data-correct>It loops forever at the head of the queue, burning CPU and blocking others. Reject with <code>requeue=false</code> and route it to a dead-letter exchange (or use a quorum queue's delivery limit).</li>
+    <li>The broker raises a memory alarm and blocks publishers</li>
+  </ol>
+  <div class="why"><p>Classic queues have no built-in retry cap, so a requeued poison message comes straight back. Dead-letter it instead, either after a counted number of retries or via the <code>x-delivery-limit</code> on quorum queues, then inspect and replay it later.</p></div>
+</div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Exchange → binding → queue</div><div>Producers publish to exchanges; bindings route copies into queues; consumers take from queues and ack.</div></div>
+  <div class="fc"><div>Topic exchange wildcards</div><div><code>*</code> matches exactly one word; <code>#</code> matches zero or more. <code>order.#</code> matches <code>order.placed.eu</code>.</div></div>
+  <div class="fc"><div>Quorum queue</div><div>Raft-replicated across 3 or 5 nodes; confirms after a majority stores the message; native delivery limit. The default for important work.</div></div>
+  <div class="fc"><div>Reliability trio</div><div>Publisher confirms, durable queues with persistent messages, manual acks after idempotent processing.</div></div>
+  <div class="fc"><div>Prefetch</div><div>Max unacked per consumer. Unlimited hoards; 1 is round-trip bound. Start 10–50 for fast tasks, 1–5 for slow.</div></div>
+  <div class="fc"><div>TTL + DLX retry</div><div>Publish failures to a retry queue with a TTL that dead-letters back to the main exchange. Chain queues for backoff.</div></div>
+  <div class="fc"><div>Memory alarm</div><div>Past the high watermark, all publishers block. Keep queues short and give producers publish timeouts.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Explain exchanges, queues, bindings and routing keys. How does a topic exchange match keys?</summary><div class="a">
+<p>Producers never publish to queues directly; they publish to an <strong>exchange</strong> with a <strong>routing key</strong>. <strong>Bindings</strong> connect exchanges to queues with a pattern; the exchange copies each message into every queue whose binding matches. <strong>Queues</strong> store messages until consumers take and ack them.</p>
+<p>A <strong>topic exchange</strong> treats keys as dot-separated words. <code>*</code> matches exactly one word and <code>#</code> matches zero or more. So <code>order.placed.eu</code> matches <code>order.*.eu</code>, <code>order.placed.*</code>, <code>order.#</code> and <code>#</code>, but not <code>order.*</code>. Direct exchanges need an exact match; fanout ignores the key; headers exchanges match on headers.</p>
+</div></details>
+<details class="q"><summary>How do you guarantee a message isn't lost between producer, broker and consumer in RabbitMQ?</summary><div class="a">
+<p>Cover all three hops:</p>
+<ol><li><strong>Producer → broker:</strong> publisher confirms. Treat a message as sent only when the broker confirms it (on a quorum queue, after a majority has it). Retry on timeout or nack, with a stable message ID.</li>
+<li><strong>In the broker:</strong> durable exchanges and quorum queues, persistent messages (<code>delivery_mode=2</code>), an odd number of nodes.</li>
+<li><strong>Broker → consumer:</strong> manual acks only after processing succeeds; graceful shutdown that finishes in-flight work.</li></ol>
+<p>Retries at both ends mean duplicates are possible, so consumers must be idempotent. Also handle blocked connections from memory or disk alarms with publish timeouts, and use the outbox pattern if the publish must be atomic with a DB write.</p>
+</div></details>
+<details class="q"><summary>What is prefetch, and how do you choose a value?</summary><div class="a">
+<p>Prefetch (<code>basic.qos</code>) caps how many delivered but unacked messages a consumer can hold. It controls fairness and pipelining.</p>
+<p>Too high or unlimited: one consumer hoards messages, others idle, memory grows, and a crash redelivers a huge batch. Too low (1): each message waits for a full round trip, so fast tasks are throughput-limited.</p>
+<p>Choosing: roughly enough to cover the round-trip latency at the consumer's processing rate. Start around 10 to 50 for fast tasks and 1 to 5 for slow, long tasks, then measure throughput, unacked per consumer and redelivery cost. Match it to the consumer's concurrency.</p>
+</div></details>
+<details class="q"><summary>How would you implement delayed retries with exponential backoff in RabbitMQ?</summary><div class="a">
+<p>Create retry queues per delay (<code>pdf.retry.10s</code>, <code>.60s</code>, <code>.300s</code>), each with <code>x-message-ttl</code> and a dead-letter exchange pointing back to the main exchange with the original routing key. No consumers read them. On a transient failure the consumer publishes the message to the next retry queue with an incremented <code>x-attempt</code> header, then acks the original. When the TTL expires the message dead-letters back to the main queue.</p>
+<p>After the last step, <code>nack(requeue=false)</code> sends it to the DLQ. Permanent errors go to the DLQ immediately. Quorum queue <code>x-delivery-limit</code> is a backstop. Alternatives: the delayed-message-exchange plugin (with limits), or a broker with native delays.</p>
+</div></details>
+<details class="q"><summary>Compare classic queues, quorum queues and streams.</summary><div class="a">
+<ul>
+<li><strong>Classic:</strong> single-node, not replicated in 4.x (mirroring removed). Fast and light; fine for temporary or losable work.</li>
+<li><strong>Quorum:</strong> Raft-replicated across 3 or 5 nodes; confirms after a majority; native delivery limit; survives node loss. More resources; lacks some classic features (non-durable, exclusive). The default for important work.</li>
+<li><strong>Stream:</strong> append-only log with retention, read by offset without removing messages; many consumers can replay. For fan-out to many readers, replay and high throughput, where you'd otherwise reach for Kafka.</li>
+</ul>
+</div></details>
+<details class="q"><summary>What happens when RabbitMQ hits its memory high watermark? How should producers react?</summary><div class="a">
+<p>The broker raises a memory alarm and blocks every publishing connection cluster-wide until memory falls below the watermark. Consumers keep running so queues can drain. A disk alarm (free disk below <code>disk_free_limit</code>) does the same.</p>
+<p>Producers should: listen for the connection "blocked" and "unblocked" events; use publish and confirm timeouts so request threads don't hang forever; fail fast or degrade (return 503, buffer to a bounded local store, write to an outbox to publish later); and alert. On the broker side: fix consumers, add max-length policies on non-critical queues, and separate bulk traffic into its own vhost or cluster.</p>
+</div></details>
+<details class="q"><summary>When would you choose RabbitMQ over Kafka, and vice versa?</summary><div class="a">
+<p><strong>RabbitMQ:</strong> task and work queues with per-message acks, retries, priorities, TTLs and DLQs; rich routing (topic and headers exchanges) where consumers want different subsets; RPC-style request/reply; moderate throughput; short queues; many protocols (AMQP, MQTT, STOMP).</p>
+<p><strong>Kafka:</strong> very high throughput event streams, long retention, replay from any offset, many independent consumer groups, partition-level ordering, CDC and stream processing, and an ecosystem (Connect, Streams, Schema Registry).</p>
+<p>In short: RabbitMQ to route and distribute work that disappears once done; Kafka to record events as durable history that many readers consume.</p>
+</div></details>
+<details class="q"><summary>How do you prevent a poison message from looping forever?</summary><div class="a">
+<p>Never <code>nack(requeue=true)</code> blindly. Classify errors: permanent ones (validation, schema, bugs) go straight to a DLQ with <code>requeue=false</code>; transient ones (timeouts, 503s) go through delayed retry queues with a bounded attempt count, then to the DLQ.</p>
+<p>Backstop with a quorum queue's <code>x-delivery-limit</code>, which dead-letters a message after N deliveries even if the consumer crashes on it. Validate at the producer. Alert on DLQ growth, keep the error and payload for inspection, and have a tool to replay DLQ messages after a fix. In ordered flows, park the failed key rather than blocking the whole queue.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 14 · Apache Kafka</div>
+<section id="kafka" data-toc="Apache Kafka"><h2>Apache Kafka</h2>
+
+<h3>The idea</h3>
+<p>Kafka is a distributed, durable, <strong>partitioned log</strong>. Producers append records to topics. Each topic is split into partitions, and each partition is an ordered sequence of records identified by <strong>offsets</strong>.</p>
+<p>Records are kept for a configured time (or forever) whether or not anyone read them. Consumers read at their own pace and track their own offsets, and many independent consumer groups can read the same data. Partitions are replicated across brokers for fault tolerance.</p>
+<p>That makes Kafka excellent for high-throughput event streaming, change data capture (CDC), log aggregation and analytics feeds, and it lets you replay history. The price is operational complexity and new concepts: partitions, keys, consumer groups, rebalances and lag.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>Kafka is a freight yard of numbered tracks (partitions). Cars (records) are added to the end of a track and stay until they are old enough to scrap (retention); each has a position number (offset). Each company (consumer group) sends inspectors with their own clipboard of the last car checked. Two inspectors from one company split the tracks, but one track is never inspected by two people from the same company at once. A new company can start from the oldest car still in the yard.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart LR
+  PA["Producer: orders-api (key = orderId)"] --> T
+  PB[Producer: CDC connector] --> T
+  subgraph T["Topic orders: 3 partitions, RF 3"]
+    P0["P0: leader broker 1"]
+    P1["P1: leader broker 2"]
+    P2["P2: leader broker 3"]
+  end
+  P0 --> B1[billing consumer 1]
+  P1 --> B2[billing consumer 2]
+  P2 --> B2
+  P0 & P1 & P2 --> A1[analytics consumer 1]
+</pre>
+<p>Within one group, each partition goes to exactly one consumer. Different groups each read everything.</p>
+
+<h3>Records, topics and partitions</h3>
+<ul>
+  <li>A <strong>record</strong> has an optional key, a value, headers and a timestamp.</li>
+  <li>A <strong>topic</strong> is a named stream (<code>orders</code>) with N partitions.</li>
+  <li>The producer picks the partition: by default <code>hash(key) % partitions</code>. Same key, same partition, so <strong>per-key ordering</strong> is guaranteed. Keyless records are spread out; newer clients use a "sticky" partitioner that fills one batch per partition at a time.</li>
+  <li>Ordering is guaranteed <strong>only within a partition</strong>.</li>
+  <li>Adding partitions later changes <code>hash(key) % N</code>, so keys move to different partitions and per-key ordering breaks at that moment. Choose partition counts with growth in mind.</li>
+</ul>
+
+<div class="quiz" data-id="c14-add">
+  <p class="qq">You grow the <code>orders</code> topic from 12 to 24 partitions while producers are running. What happens to per-order ordering?</p>
+  <ol>
+    <li>Nothing; Kafka migrates existing records to keep keys together</li>
+    <li data-correct>Many order IDs now hash to a new partition, so a new event can be consumed before older events for the same order still sitting in the old partition</li>
+    <li>Ordering improves, because there are more consumers</li>
+  </ol>
+  <div class="why"><p>Kafka never moves existing records. New records for a key may go to a different partition from that key's earlier records, and two partitions are consumed independently. That's why you size partitions up front with headroom, or migrate to a new topic deliberately.</p></div>
+</div>
+
+<h3>Brokers, replication and durability</h3>
+<ul>
+  <li>A cluster has several <strong>brokers</strong>. Each partition has one <strong>leader</strong> and followers on other brokers; the <strong>replication factor</strong> (RF) is usually 3.</li>
+  <li>Producers write to the leader; followers copy from it.</li>
+  <li>The <strong>ISR</strong> (in-sync replicas) is the set of replicas that are caught up.</li>
+</ul>
+<div class="tbl"><table><thead><tr><th>Producer <code>acks</code></th><th>Waits for</th><th>Risk</th></tr></thead><tbody>
+<tr><td><code>acks=0</code></td><td>Nothing</td><td>May lose data</td></tr>
+<tr><td><code>acks=1</code></td><td>Leader only</td><td>Lost if the leader dies before followers copy</td></tr>
+<tr><td><code>acks=all</code></td><td>All in-sync replicas</td><td>With <code>min.insync.replicas=2</code> and RF=3, a write succeeds only if at least 2 replicas have it. The standard durable setup.</td></tr>
+</tbody></table></div>
+<p><code>unclean.leader.election.enable=false</code> (the default) stops an out-of-sync replica becoming leader, which would lose data, at the cost of availability in rare cases.</p>
+
+<div class="quiz" data-id="c14-acks">
+  <p class="qq">RF=3, <code>min.insync.replicas=2</code>, producer <code>acks=all</code>. Two of the three brokers holding a partition go down. What happens to writes to that partition?</p>
+  <ol>
+    <li>They succeed on the remaining replica and catch up later</li>
+    <li data-correct>They fail with a not-enough-replicas error until a second replica is back in sync</li>
+    <li>The producer silently downgrades to <code>acks=1</code></li>
+  </ol>
+  <div class="why"><p>With only one in-sync replica, Kafka can't meet <code>min.insync.replicas=2</code>, so it rejects <code>acks=all</code> writes rather than accept data that a single further failure would lose. That is the trade: durability over availability. Reads can still continue from the leader.</p></div>
+</div>
+
+<h3>Metadata: KRaft</h3>
+<p>Kafka used ZooKeeper for cluster metadata. <strong>KRaft</strong> (Kafka's own Raft-based controller quorum) replaced it, and Kafka 4.0 (2025) removed ZooKeeper support entirely. New clusters use KRaft.</p>
+
+<h3>Retention and compaction</h3>
+<ul>
+  <li><strong>Time or size retention:</strong> <code>retention.ms</code> (say 7 days), <code>retention.bytes</code>. Old segment files are deleted.</li>
+  <li><strong>Log compaction:</strong> <code>cleanup.policy=compact</code> keeps at least the latest record per key and deletes older versions. Ideal for "current state" topics such as the latest profile per customer ID. A record with a null value (a <strong>tombstone</strong>) deletes the key after a delay.</li>
+  <li><strong>Tiered storage</strong> (KIP-405, in recent Kafka and managed services) moves old segments to object storage, making long retention cheap.</li>
+</ul>
+
+<h3>Producer settings</h3>
+<div class="tbl"><table><thead><tr><th>Setting</th><th>Meaning</th><th>Typical</th></tr></thead><tbody>
+<tr><td><code>acks</code></td><td>Durability wait</td><td><code>all</code></td></tr>
+<tr><td><code>enable.idempotence</code></td><td>Broker dedups producer retries per partition</td><td><code>true</code> (default in modern clients)</td></tr>
+<tr><td><code>linger.ms</code></td><td>Wait to fill batches</td><td>5–20 ms for throughput</td></tr>
+<tr><td><code>batch.size</code></td><td>Max batch bytes per partition</td><td>64–256 KB for throughput</td></tr>
+<tr><td><code>compression.type</code></td><td><code>lz4</code>, <code>zstd</code>, <code>snappy</code></td><td><code>lz4</code> or <code>zstd</code></td></tr>
+<tr><td><code>max.in.flight.requests.per.connection</code></td><td>Pipelining</td><td>≤5 keeps ordering with idempotence</td></tr>
+<tr><td><code>delivery.timeout.ms</code></td><td>Give up after</td><td>120 s default</td></tr>
+</tbody></table></div>
+
+<h3>Consumers and consumer groups</h3>
+<ul>
+  <li>Consumers with the same <code>group.id</code> form a group. Kafka assigns each partition to exactly one consumer in the group.</li>
+  <li><strong>Parallelism within a group ≤ partitions.</strong> 12 partitions means at most 12 active consumers; a 13th sits idle.</li>
+  <li>Each group's committed offsets live in the internal topic <code>__consumer_offsets</code>.</li>
+  <li>The commit strategy sets the delivery semantics: commit <em>before</em> processing → at-most-once; commit <em>after</em> processing → at-least-once (duplicates on crash), the usual choice.</li>
+  <li><code>enable.auto.commit=true</code> commits in the background. Easy, but if you process asynchronously it can commit offsets for records you haven't finished, so a crash loses them. Prefer manual commits after processing for important data.</li>
+</ul>
+
+<div class="widget" data-widget="consumers" data-title="Partitions vs consumers in a group"><p>Set 12 partitions and add consumers one by one. Past 12, new consumers sit idle and lag stops improving. Then raise the producer rate above what the group can process and watch lag climb.</p></div>
+
+<div class="quiz" data-id="c14-idle">
+  <p class="qq">Billing lag is growing. The <code>orders</code> topic has 12 partitions and the <code>billing</code> group already has 12 consumers. You scale to 20 consumers. What happens?</p>
+  <ol>
+    <li>Throughput rises about 66%</li>
+    <li data-correct>8 consumers sit idle and throughput doesn't change</li>
+    <li>Kafka splits partitions to give every consumer work</li>
+  </ol>
+  <div class="why"><p>A partition is read by at most one consumer per group, so max parallelism equals the partition count. To go faster you must make each consumer faster (batching, fixing slow queries) or add partitions, which has the ordering cost described above.</p></div>
+</div>
+
+<h3>Rebalancing</h3>
+<p>When consumers join, leave, crash or are too slow, the group reassigns partitions (a <strong>rebalance</strong>).</p>
+<ul>
+  <li><code>max.poll.interval.ms</code> (default 5 minutes): if your code doesn't call <code>poll()</code> in that time because a batch is slow, the consumer is considered dead and the group rebalances. The classic cause of <strong>rebalance storms</strong>.</li>
+  <li><code>session.timeout.ms</code> and heartbeats detect crashed consumers.</li>
+  <li><strong>Cooperative incremental rebalancing</strong> (<code>CooperativeStickyAssignor</code>) moves only the partitions that need to move instead of stopping everyone.</li>
+  <li><strong>Static membership</strong> (<code>group.instance.id</code>) lets a consumer restart during a rolling deploy without a rebalance, if it returns within the session timeout.</li>
+  <li>Kafka 4.0 made the new consumer group protocol (<strong>KIP-848</strong>) generally available. It moves assignment to the broker and greatly reduces rebalance disruption.</li>
+</ul>
+
+<h3>Consumer lag</h3>
+<p><strong>Lag = latest offset in a partition − the group's committed offset.</strong> It is the key consumer health metric. Monitor it per partition and, better still, as <strong>time lag</strong>: how old the oldest unprocessed record is. Tools: <code>kafka-consumer-groups.sh --describe</code>, Burrow, Kafka exporter for Prometheus, Confluent Control Center, Redpanda Console, Kafka UI, cloud metrics.</p>
+
+<h3>Exactly-once in Kafka</h3>
+<ul>
+  <li><strong>Idempotent producers:</strong> no duplicates from producer retries, per partition and per producer session.</li>
+  <li><strong>Transactions:</strong> a producer can write to several partitions and commit consumer offsets atomically. With consumers on <code>isolation.level=read_committed</code>, this gives exactly-once processing for read-process-write pipelines that stay inside Kafka (Kafka Streams with <code>processing.guarantee=exactly_once_v2</code>).</li>
+</ul>
+<div class="callout warn"><span class="lbl">Watch out</span><p>None of this makes side effects outside Kafka exactly-once: sending an email, charging a card, writing to PostgreSQL. For those, use idempotent consumers, or store the results and offsets in the same external transaction (Chapter 33).</p></div>
+
+<h3>The ecosystem</h3>
+<ul>
+  <li><strong>Kafka Connect:</strong> source and sink connectors (Debezium CDC from databases, S3, Elasticsearch, JDBC).</li>
+  <li><strong>Schema Registry:</strong> Avro, Protobuf or JSON Schema with compatibility rules.</li>
+  <li><strong>Kafka Streams, ksqlDB, Flink:</strong> stream processing (Chapter 25).</li>
+  <li><strong>MirrorMaker 2, Cluster Linking, Replicator:</strong> cross-cluster replication.</li>
+</ul>
+
+<h3>Sizing partitions</h3>
+<ol>
+  <li>Measure what one consumer can handle, for example 2 MB/s or 1,000 records/s with your processing.</li>
+  <li>Divide the target: 50 MB/s needs at least 25 partitions. Add growth headroom: 48 or 64.</li>
+  <li>Don't go wild: every partition costs broker memory, file handles and recovery time. Thousands per broker are possible on modern Kafka, but each adds overhead.</li>
+  <li>Per-key ordering plus one hot key means one partition gets all that load. Choose keys with good spread.</li>
+</ol>
+
+<h3>Worked example: an order events pipeline</h3>
+<p>Illustrative numbers. 3,000 order events/s at peak, 1.5 KB each (~4.5 MB/s). Per-order ordering. Keep 7 days for replay. Consumers: billing (must be correct), search indexing and analytics.</p>
+<details class="try"><summary>Try it yourself first: choose the key, partitions, durability settings and storage. Then reveal.</summary>
+<ul>
+  <li><strong>Topic</strong> <code>orders.v1</code>: 24 partitions, RF=3, <code>min.insync.replicas=2</code>, <code>retention.ms=604800000</code>, <code>compression.type=zstd</code>.</li>
+  <li><strong>Key = orderId</strong> for per-order ordering. Tenant would be worse: one big tenant makes a hot partition.</li>
+  <li><strong>Billing:</strong> group <code>billing</code>, 12 consumers (2 partitions each), manual commit after the DB transaction, idempotent writes on <code>(orderId, eventVersion)</code>.</li>
+  <li><strong>Search:</strong> group <code>search-indexer</code>, batch writes to OpenSearch.</li>
+  <li><strong>Analytics:</strong> Kafka Connect sink to object storage or ClickHouse.</li>
+</ul>
+<p><strong>Storage:</strong> 4.5 MB/s × 86,400 × 7 ≈ 2.7 TB raw. zstd often gives 3–5× on JSON (measure yours), so ≈ 0.6–0.9 TB; × RF 3 ≈ 2–2.7 TB across the cluster. Fine for 3–6 brokers with SSDs.</p>
+<p>Producer (Java):</p>
+<pre><code>p.put(ProducerConfig.ACKS_CONFIG, "all");
+p.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
+p.put(ProducerConfig.LINGER_MS_CONFIG, 10);
+p.put(ProducerConfig.BATCH_SIZE_CONFIG, 131072);
+p.put(ProducerConfig.COMPRESSION_TYPE_CONFIG, "zstd");
+
+try (KafkaProducer&lt;String, String&gt; producer = new KafkaProducer&lt;&gt;(p)) {
+    ProducerRecord&lt;String, String&gt; rec = new ProducerRecord&lt;&gt;("orders.v1", order.id(), toJson(order));
+    rec.headers().add("eventType", "OrderPlaced".getBytes());
+    producer.send(rec, (meta, ex) -&gt; {
+        if (ex != null) log.error("send failed", ex);   // retries already exhausted
+    });
+}</code></pre>
+<p>Consumer with manual commits (Go, confluent-kafka-go):</p>
+<pre><code>c, _ := kafka.NewConsumer(&amp;kafka.ConfigMap{
+    "bootstrap.servers":             "kafka-1:9092",
+    "group.id":                      "billing",
+    "enable.auto.commit":            false,
+    "auto.offset.reset":             "earliest",
+    "partition.assignment.strategy": "cooperative-sticky",
+    "max.poll.interval.ms":          300000,
+})
+_ = c.SubscribeTopics([]string{"orders.v1"}, nil)
+for {
+    msg, err := c.ReadMessage(time.Second)
+    if err != nil { continue }
+    if err := applyBillingIdempotently(msg); err != nil {
+        sendToRetryTopic(msg, err) // don't block the partition forever (Chapter 36)
+    }
+    if _, err := c.CommitMessage(msg); err != nil { log.Println("commit failed:", err) }
+}</code></pre>
+<p>Batch consumer (Node.js, kafkajs):</p>
+<pre><code>await consumer.run({
+  eachBatchAutoResolve: false,
+  eachBatch: async ({ batch, resolveOffset, heartbeat, commitOffsetsIfNecessary }) =&gt; {
+    const docs = batch.messages.map((m) =&gt; toSearchDoc(JSON.parse(m.value!.toString())));
+    await opensearch.bulk(docs);                    // idempotent: doc id = orderId
+    for (const m of batch.messages) resolveOffset(m.offset);
+    await commitOffsetsIfNecessary();
+    await heartbeat();
+  },
+});</code></pre>
+</details>
+<h4>Admin commands you will use</h4>
+<pre><code>kafka-topics.sh --bootstrap-server kafka-1:9092 --create --topic orders.v1 \
+  --partitions 24 --replication-factor 3 --config min.insync.replicas=2 --config retention.ms=604800000
+kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group billing
+# replay (the group must be stopped)
+kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --group search-indexer \
+  --reset-offsets --to-datetime 2026-11-26T00:00:00.000 --topic orders.v1 --execute
+kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --under-replicated-partitions</code></pre>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Option</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>Apache Kafka (self-managed)</td><td>Full control; huge ecosystem</td><td>Operating brokers, upgrades, rebalancing, capacity</td><td>Large teams with Kafka expertise</td></tr>
+<tr><td>Confluent Cloud</td><td>Fully managed, plus connectors, Schema Registry, Flink</td><td>Cost</td><td>Kafka without operations</td></tr>
+<tr><td>Amazon MSK (incl. Serverless)</td><td>Managed Kafka on AWS</td><td>Still some ops (sizing, upgrades when provisioned)</td><td>On AWS</td></tr>
+<tr><td>Redpanda</td><td>Kafka API-compatible, C++, no JVM, simple ops</td><td>Smaller ecosystem; BSL licensing for some parts</td><td>Kafka API with simpler ops or lower latency</td></tr>
+<tr><td>WarpStream and other object-storage-native systems</td><td>Stateless brokers; data in object storage; cheap retention</td><td>Higher latency</td><td>Cost-sensitive, latency-tolerant streams</td></tr>
+<tr><td>Amazon Kinesis Data Streams</td><td>Managed, serverless-ish</td><td>Shard limits, AWS only, smaller ecosystem</td><td>Simple streaming on AWS</td></tr>
+<tr><td>Azure Event Hubs</td><td>Managed; Kafka protocol endpoint</td><td>Azure only; some Kafka features differ</td><td>On Azure</td></tr>
+<tr><td>Google Pub/Sub</td><td>Fully managed, global</td><td>Not a partitioned log; different semantics</td><td>GCP event distribution</td></tr>
+<tr><td>Apache Pulsar</td><td>Tiered storage, multi-tenancy, queue + stream</td><td>Smaller community</td><td>Multi-tenant, geo-replicated platforms</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="c14-storm" data-title="Throughput near zero, constant rebalances">
+  <div class="step" data-step="start">
+    <p>The <code>billing</code> group's throughput drops to almost zero and lag climbs. Logs repeat <code>member consumer-7 left group: max.poll.interval.ms exceeded</code>, followed by "Revoking partitions" and "Assigned partitions" every minute or so. Yesterday's release added an extra DB call per record; <code>max.poll.records=500</code>. What first?</p>
+    <button data-go="add">Add more consumers to the group</button>
+    <button data-go="tune">Lower <code>max.poll.records</code> and raise <code>max.poll.interval.ms</code></button>
+    <button data-go="reset">Reset the group's offsets to latest to clear the lag</button>
+  </div>
+  <div class="step" data-step="add" data-end="bad"><p>Every new member triggers another rebalance, and with eager assignment every rebalance stops the whole group. You fed the storm.</p></div>
+  <div class="step" data-step="reset" data-end="bad"><p>Skipping to latest silently drops every unbilled order in the backlog. You've turned a delay into lost revenue, and the storm will return with the next slow batch.</p></div>
+  <div class="step" data-step="tune">
+    <p>With 100 records per poll, each batch finishes well within the interval. Rebalances stop and lag drains. What keeps this from recurring?</p>
+    <button data-go="bound">Bound per-poll work; cooperative-sticky assignment and static membership; the KIP-848 protocol where available; alert on lag and time lag</button>
+    <button data-go="huge">Set <code>max.poll.interval.ms</code> to 1 hour so it never trips</button>
+  </div>
+  <div class="step" data-step="bound" data-end="good"><p>Each poll now has a predictable cost, rolling deploys don't trigger rebalances, and when one does happen only the moved partitions pause. Lag alerts catch the next slowdown long before throughput hits zero.</p></div>
+  <div class="step" data-step="huge" data-end="meh"><p>Storms stop, but a genuinely stuck consumer now holds its partitions for up to an hour before the group notices. You've hidden failures instead of bounding work.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>What you see</th><th>Why it happens</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>Billing lag 0 → 4M over two hours</td><td>A slower DB query cut throughput from 3,500/s to 1,800/s</td><td>Scale consumers up to the partition count; fix or roll back the query</td><td>Alert on lag and time lag; load-test consumers; batch DB writes; partitions with 2–3× headroom</td></tr>
+<tr><td>Constant rebalances; "poll interval exceeded"; throughput near zero</td><td>A 500-record batch takes longer than <code>max.poll.interval.ms</code></td><td>Lower <code>max.poll.records</code>; raise <code>max.poll.interval.ms</code></td><td>Bounded per-poll work; careful async offset management; cooperative-sticky; static membership; new consumer protocol</td></tr>
+<tr><td>A few minutes of events missing after a broker crash</td><td><code>acks=1</code>; the leader acked and crashed before followers copied</td><td>Re-publish missing events from the DB or outbox</td><td><code>acks=all</code>, <code>min.insync.replicas=2</code>, RF=3, idempotent producers; audit producer configs</td></tr>
+<tr><td>One partition has 40× the lag; one consumer at 100% CPU</td><td>Key was <code>tenantId</code>; the largest tenant dominates</td><td>Add a sub-key suffix for that tenant (if ordering allows) or scale that consumer vertically</td><td>Higher-cardinality key (orderId); per-entity ordering instead of per-tenant</td></tr>
+<tr><td>Under-replicated partitions; one broker disk at 95%</td><td>Uneven partition placement; 30-day retention on a high-volume topic</td><td>Lower retention on non-critical topics; add disk; reassign partitions</td><td>Capacity planning per topic; tiered storage; Cruise Control or managed balancing</td></tr>
+<tr><td>Lag on partition 7 grows forever; same deserialization error</td><td>A record with an incompatible schema; the consumer retries it endlessly and never commits</td><td>Save the record elsewhere, then commit past it</td><td>Schema Registry compatibility checks; DLQ topic for bad records; retry topics (Ch 36)</td></tr>
+</tbody></table></div>
+
+<div class="sort" data-id="c14-key" data-title="Good partition key?" data-bins="Good key|Hot-partition risk">
+  <p>For each topic, is the proposed key a good spread, or a hot partition waiting to happen?</p>
+  <ul>
+    <li data-bin="Good key"><code>orderId</code> for order events<span class="note">High cardinality; each order's events stay ordered.</span></li>
+    <li data-bin="Hot-partition risk"><code>tenantId</code> when one tenant is 40% of traffic<span class="note">The big tenant's partition gets 40% of the load and its consumer saturates.</span></li>
+    <li data-bin="Hot-partition risk"><code>country</code> for a global app<span class="note">Few distinct values and heavy skew: a handful of partitions do all the work.</span></li>
+    <li data-bin="Good key"><code>userId</code> for clickstream<span class="note">Millions of users spread well, with per-user ordering.</span></li>
+    <li data-bin="Hot-partition risk"><code>eventType</code> for all domain events<span class="note">A few types, and one ("PageViewed") dwarfs the rest.</span></li>
+    <li data-bin="Good key"><code>accountId</code> for ledger entries<span class="note">Per-account ordering is what correctness needs, and accounts are numerous.</span></li>
+  </ul>
+</div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Kafka is a log, not a queue. Think in partitions, keys, offsets and retention. Use it for throughput, replay, many consumers or CDC.</li>
+<li>Pick keys for ordering <em>and</em> spread. Most Kafka pain comes from bad keys.</li>
+<li>Durability is a configuration choice: <code>acks=all</code> + <code>min.insync.replicas=2</code> + RF=3.</li>
+<li>Exactly-once stops at Kafka's edge. Side effects need idempotency.</li>
+<li>Operate with lag as the primary signal, and keep per-poll work bounded.</li>
+<li>Consider managed Kafka unless running Kafka is a core competency.</li>
+</ul></div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Partition and key</div><div><code>hash(key) % N</code> picks the partition. Same key, same partition, so ordering is per key. Changing N moves keys.</div></div>
+  <div class="fc"><div>Durable write recipe</div><div>RF=3, <code>acks=all</code>, <code>min.insync.replicas=2</code>, idempotent producer, no unclean leader election.</div></div>
+  <div class="fc"><div>Consumer group</div><div>Each partition goes to one consumer per group. Parallelism ≤ partitions; extras sit idle.</div></div>
+  <div class="fc"><div>Consumer lag</div><div>Latest offset minus committed offset. Alert on lag per partition and on time lag.</div></div>
+  <div class="fc"><div>Rebalance storm</div><div>Batches slower than <code>max.poll.interval.ms</code> get consumers kicked out repeatedly. Bound per-poll work; cooperative-sticky; static membership.</div></div>
+  <div class="fc"><div>Log compaction</div><div>Keep the latest record per key; tombstones (null values) delete keys. For current-state topics.</div></div>
+  <div class="fc"><div>Exactly-once's edge</div><div>Transactions + read_committed give exactly-once inside Kafka only. External side effects need idempotency.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>Explain topics, partitions, offsets and consumer groups.</summary><div class="a">
+<p>A <strong>topic</strong> is a named stream of records. It is split into <strong>partitions</strong>, each an ordered, append-only log stored and replicated across brokers; partitions are the unit of parallelism and ordering. Each record in a partition has a sequential <strong>offset</strong>.</p>
+<p>A <strong>consumer group</strong> is a set of consumers sharing a <code>group.id</code>. Kafka assigns each partition to exactly one member, so the group shares the work, and the group commits its offsets to <code>__consumer_offsets</code>. Different groups read independently, each seeing every record, and can rewind offsets to replay. Records stay until retention removes them, regardless of consumption.</p>
+</div></details>
+<details class="q"><summary>How does Kafka guarantee ordering? What happens to ordering when you add partitions?</summary><div class="a">
+<p>Only within a partition: the leader appends in order and one consumer per group reads it in order. Records with the same key hash to the same partition, so you get per-key ordering. With idempotence on, up to 5 in-flight requests per connection keep that order through retries.</p>
+<p>Adding partitions changes <code>hash(key) % N</code>, so many keys start landing on a different partition while their older records remain in the old one. For a while, consumers can process a key's new events before its old ones. Avoid it by sizing with headroom, or by migrating to a new topic and draining the old one before switching consumers.</p>
+</div></details>
+<details class="q"><summary>What do acks=all and min.insync.replicas do together?</summary><div class="a">
+<p><code>acks=all</code> makes the leader wait until every replica currently in the ISR has the write before acknowledging. On its own that can be weak: if the ISR has shrunk to just the leader, "all" means one copy.</p>
+<p><code>min.insync.replicas=2</code> sets the floor: if fewer than 2 replicas are in sync, <code>acks=all</code> writes are rejected (NotEnoughReplicas). With RF=3, an acked write is on at least two brokers, so it survives any single failure, and the partition can tolerate one broker down and still accept writes. Pair it with idempotent producers and <code>unclean.leader.election.enable=false</code>.</p>
+</div></details>
+<details class="q"><summary>What is consumer lag, and how would you alert on it?</summary><div class="a">
+<p>Lag is the log-end offset minus the group's committed offset, per partition: how many records the group has yet to process. It's the main health signal for consumers.</p>
+<p>Alerting: collect it with Burrow or a Kafka exporter. Alert on <strong>time lag</strong> (age of the oldest unprocessed record) against the business SLO, say billing within 2 minutes, rather than a raw count, since counts mean different things at different rates. Also alert on lag that keeps growing over a window (consumption rate below production rate) and on per-partition outliers, which point to a hot key or a stuck poison record. Use lag to drive autoscaling up to the partition count.</p>
+</div></details>
+<details class="q"><summary>What causes rebalance storms and how do you prevent them?</summary><div class="a">
+<p>Causes: processing a poll's batch takes longer than <code>max.poll.interval.ms</code>, so the consumer is evicted, rejoins, and triggers another rebalance; missed heartbeats from GC pauses or overloaded hosts; rolling deploys or autoscaling constantly changing membership; and eager assignment, where every rebalance stops the whole group.</p>
+<p>Prevention: bound per-poll work (lower <code>max.poll.records</code>, faster or batched processing, a sensible poll interval); use <code>CooperativeStickyAssignor</code> so only moved partitions pause; static membership (<code>group.instance.id</code>) so restarts within the session timeout don't rebalance; the KIP-848 broker-side protocol in Kafka 4.0+; and avoid flapping autoscalers.</p>
+</div></details>
+<details class="q"><summary>Explain Kafka's exactly-once semantics and its limits.</summary><div class="a">
+<p>Two building blocks. <strong>Idempotent producers</strong> give each producer an ID and sequence numbers per partition, so the broker drops duplicate retries. <strong>Transactions</strong> let a producer atomically write to several partitions and commit consumer offsets in one transaction; consumers with <code>read_committed</code> only see committed results. Together they give exactly-once processing for consume-transform-produce pipelines within Kafka (Kafka Streams <code>exactly_once_v2</code>).</p>
+<p><strong>Limits:</strong> it ends at Kafka's boundary. Writing to a database, calling an API, sending an email or charging a card can still happen twice if the consumer crashes after the side effect but before committing. For those, use idempotent consumers (dedup keys, upserts), or store the output and the offset in the same external transaction. It also adds latency and complexity.</p>
+</div></details>
+<details class="q"><summary>What is log compaction, and when would you use it?</summary><div class="a">
+<p>With <code>cleanup.policy=compact</code>, Kafka keeps at least the latest record for each key and eventually deletes older ones in the background. A record with a null value (tombstone) marks the key for deletion after <code>delete.retention.ms</code>.</p>
+<p>Use it for current-state or changelog topics: the latest customer profile per ID, configuration, CDC tables, Kafka Streams state store changelogs. A new consumer can read the topic from the beginning to rebuild the full current state without storing every historical change. You can combine <code>compact,delete</code> to also cap age. Not for topics where every event matters (payments history).</p>
+</div></details>
+<details class="q"><summary>How would you choose the number of partitions for a new topic?</summary><div class="a">
+<p>Work from throughput: measure what one consumer can process with real logic (say 1,000 records/s or 2 MB/s), divide target peak throughput by that, then add 2–3× headroom, because adding partitions later breaks key ordering. Example: 50 MB/s ÷ 2 MB/s = 25, so choose 48 or 64.</p>
+<p>Check other constraints: the number of consumers you want in the busiest group; producer throughput per partition; key distribution (hot keys don't get faster with more partitions); and costs, since each partition uses broker memory, file handles and failover time. Don't create thousands without reason.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 15 · Job Queues Compared: BullMQ, Celery, Sidekiq, SQS and Pub/Sub</div>
+<section id="jobqueues" data-toc="Job queues compared"><h2>Job queues compared</h2>
+
+<h3>The idea</h3>
+<p>A job queue (or task queue) is a messaging system specialised for background work: "send this email", "resize this image", "generate this report", "sync this supplier's catalog at 2 a.m.".</p>
+<p>On top of a basic queue, job systems add what developers need every day: retries with backoff, delayed and scheduled jobs, priorities, concurrency limits, rate limiting, progress, results, dashboards and cron-like schedules.</p>
+<p>Some are <strong>libraries</strong> on Redis or RabbitMQ (BullMQ, Celery, Sidekiq); others are <strong>managed services</strong> (SQS, Google Pub/Sub, Cloud Tasks). Choose by your language, durability needs, scale, and how much you want to operate.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A repair shop has a board of job cards: what to do, for which car, and when. Mechanics take the next card they're qualified for. Some cards say "don't start before Thursday" (delayed), some are marked urgent (priority). If a part doesn't arrive, the card goes back with "try again tomorrow" (retry with backoff). After three failures it goes to the manager's desk (dead letter). The board shows who's doing what (dashboard). A job board is a workflow tool, not just a list.</p></div>
+
+<h3>How the parts connect</h3>
+<pre class="mermaid">
+flowchart TD
+  API[Web / API process] -- add job --> BR["Broker: Redis / RabbitMQ / SQS / Pub/Sub"]
+  SCH["Scheduler: cron / repeatable jobs"] -- add job at time --> BR
+  DASH["Dashboard: Bull Board / Flower / Sidekiq Web"] -. reads .-> BR
+  BR --> WA["Worker pool A: concurrency 10"]
+  BR --> WB["Worker pool B: concurrency 4"]
+  WA -- success --> DB[Results / DB]
+  WB -- failure --> RT[Retry with backoff]
+  RT --> BR
+  RT -- max attempts --> DLQ[Failed jobs / DLQ]
+</pre>
+
+<h3>Features you should expect</h3>
+<div class="tbl"><table><thead><tr><th>Feature</th><th>Why it matters</th></tr></thead><tbody>
+<tr><td>At-least-once delivery with acks or leases</td><td>Jobs survive worker crashes</td></tr>
+<tr><td>Retries with exponential backoff + jitter</td><td>Transient errors heal; no retry storms</td></tr>
+<tr><td>Max attempts + failed-job storage (DLQ)</td><td>Poison jobs don't loop forever</td></tr>
+<tr><td>Delayed jobs</td><td>"Send a reminder in 24 hours"</td></tr>
+<tr><td>Repeatable / cron jobs</td><td>Nightly syncs and reports</td></tr>
+<tr><td>Priorities</td><td>Urgent work first</td></tr>
+<tr><td>Concurrency control per worker and per queue</td><td>Protects downstream systems</td></tr>
+<tr><td>Rate limiting</td><td>Respects third-party API limits</td></tr>
+<tr><td>Deduplication / unique jobs</td><td>Avoids duplicate work</td></tr>
+<tr><td>Timeouts / stalled-job detection</td><td>Recovers jobs from hung or dead workers</td></tr>
+<tr><td>Progress and results</td><td>Progress bars; returning outputs</td></tr>
+<tr><td>Dashboards and metrics</td><td>See backlogs, failures, throughput</td></tr>
+<tr><td>Flows / dependencies</td><td>Parent waits for children (fan-out, fan-in)</td></tr>
+<tr><td>Graceful shutdown</td><td>Deploys don't lose work</td></tr>
+</tbody></table></div>
+
+<div class="widget" data-widget="backoff" data-title="Retries: immediate vs backoff with jitter"><p>When a dependency hiccups, every failed job retries. Compare immediate retries with exponential backoff and with jitter, and see which ones let the dependency recover instead of hammering it.</p></div>
+
+<h3>The main contenders</h3>
+<h4>BullMQ (Node.js/TypeScript, plus a Python port) on Redis</h4>
+<p>The successor to Bull. Jobs live in Redis lists, sorted sets and streams. Features: delays, priorities, repeatable (cron) jobs, per-queue rate limiting, concurrency, parent/child flows, job events, sandboxed processors, deduplication, and dashboards (third-party Bull Board or commercial Taskforce.sh).</p>
+<ul>
+  <li>Requires Redis with <code>maxmemory-policy noeviction</code>.</li>
+  <li>Stalled-job detection uses locks with renewal: if a worker stops renewing, the job moves back to waiting.</li>
+</ul>
+<h4>Celery (Python) on RabbitMQ or Redis (also SQS)</h4>
+<p>The long-standing standard Python task queue. Retries, countdown/ETA, periodic tasks (Celery Beat), routing to queues, workflows (chains, groups, chords), result backends (Redis, DB). Flower is the monitoring UI. Pitfalls:</p>
+<ul>
+  <li>ETA/countdown tasks are held in worker memory with RabbitMQ: memory issues and redelivery surprises with long delays.</li>
+  <li><code>acks_late</code> must be on for at-least-once behaviour on crashes.</li>
+  <li>Default prefetch multiplier can hoard tasks.</li>
+</ul>
+<h4>Sidekiq (Ruby) on Redis</h4>
+<p>The standard Ruby background job system: multi-threaded workers, retries with exponential backoff by default, a web UI. Pro and Enterprise add batches, reliability (<code>super_fetch</code>), rate limiting, unique jobs and periodic jobs.</p>
+<h4>Other libraries worth knowing</h4>
+<p>RQ and Dramatiq (Python), Hangfire (.NET), Oban (Elixir, PostgreSQL), Faktory (language-agnostic, from Sidekiq's author), Asynq and River (Go; River on PostgreSQL), graphile-worker and pg-boss (Node on PostgreSQL), Solid Queue (Rails, on the database).</p>
+<div class="callout key"><span class="lbl">Key idea</span><p><strong>Database-backed queues</strong> let you enqueue in the same transaction as your business write, so there's no dual-write problem (Chapter 33). With <code>SELECT ... FOR UPDATE SKIP LOCKED</code> they scale well enough for many apps.</p></div>
+<h4>Amazon SQS (managed)</h4>
+<ul>
+  <li><strong>Standard queues:</strong> at-least-once, best-effort ordering, near-unlimited throughput.</li>
+  <li><strong>FIFO queues:</strong> ordering per message group, dedup within a 5-minute window, high but bounded throughput per queue (higher in high-throughput mode).</li>
+  <li>Visibility timeout, delays up to 15 minutes, DLQ via redrive policy, long polling, retention up to 14 days. Lambda can consume directly.</li>
+  <li>No scheduling beyond 15 minutes (use EventBridge Scheduler) and no priorities (use separate queues).</li>
+</ul>
+<h4>Google Cloud Pub/Sub and Cloud Tasks</h4>
+<ul>
+  <li><strong>Pub/Sub:</strong> topics and subscriptions, push or pull, ack deadlines, dead-letter topics, retry policy with backoff, ordering keys, and an exactly-once delivery option for pull subscriptions within a region.</li>
+  <li><strong>Cloud Tasks</strong> is closer to a job queue: it dispatches HTTP requests to your handlers with rate limits, retries, scheduling (ETA) and dedup by task name.</li>
+  <li>Azure equivalents: Service Bus queues (sessions, scheduled messages, DLQ) and Storage Queues (simple, cheap).</li>
+</ul>
+
+<div class="quiz" data-id="c15-pg">
+  <p class="qq">What is the main correctness advantage of a PostgreSQL-backed job queue such as River or pg-boss?</p>
+  <ol>
+    <li>It is faster than Redis at very high volume</li>
+    <li data-correct>The job can be inserted in the same transaction as the business write, so you never commit the order without its job (or the reverse)</li>
+    <li>It guarantees each job runs exactly once</li>
+  </ol>
+  <div class="why"><p>With a separate broker you have a dual write: the DB commit can succeed and the enqueue fail, or the reverse. Same-transaction enqueue removes that. It is <em>not</em> faster than Redis at high volume (DB load is its weakness), and jobs still run at least once, so they still need idempotency.</p></div>
+</div>
+
+<h3>Choosing concurrency</h3>
+<p>Every job type needs an explicit concurrency budget.</p>
+<ul>
+  <li><strong>CPU-bound</strong> (image processing, PDF rendering): concurrency ≈ CPU cores per worker. Node.js: sandboxed processes or worker threads. Python: process-based workers (Celery prefork).</li>
+  <li><strong>I/O-bound</strong> (API calls, DB writes): tens to hundreds, limited by downstream capacity.</li>
+  <li><strong>Third-party rate limits:</strong> cap with a queue-level limiter (say 10 jobs/s across all workers for one supplier API).</li>
+</ul>
+<p><strong>Little's Law:</strong> jobs/s × seconds per job = concurrent slots needed.</p>
+
+<div class="widget" data-widget="queueing" data-title="Sizing worker concurrency" data-rate="8" data-svc="20" data-workers="160"><p>Here 8 jobs/s arrive and each takes about 20 s, as in the catalog-sync example below. Little's Law says you need 160 slots. Drop the workers below 160 and watch the queue grow without bound.</p></div>
+
+<h3>Idempotent jobs</h3>
+<p>Jobs <em>will</em> run more than once (retries, stalled detection, redelivery). Make each one idempotent:</p>
+<ul>
+  <li>A <strong>stable job ID</strong> from the business key (<code>invoice-pdf:{invoiceId}</code>); many systems dedupe on job ID.</li>
+  <li><strong>Check-then-act with a unique constraint</strong>: "if the PDF for this invoice exists, skip".</li>
+  <li><strong>Idempotency keys</strong> when calling external APIs, especially payments.</li>
+  <li><strong>Upserts</strong> instead of blind inserts.</li>
+</ul>
+
+<div class="quiz" data-id="c15-twice">
+  <p class="qq">A BullMQ worker runs a 40-second synchronous image transform on the main thread. Jobs are marked "stalled" and some run twice. Why?</p>
+  <ol>
+    <li>Redis evicted the job keys</li>
+    <li data-correct>The blocked event loop couldn't renew the job lock, so BullMQ assumed the worker died and gave the job to another worker</li>
+    <li>The backoff setting was too aggressive</li>
+  </ol>
+  <div class="why"><p>BullMQ detects stalled jobs by lock renewal, which runs on the same event loop. A long synchronous CPU task starves it, the lock expires, and the job is retried elsewhere while the first run continues. Move CPU work into sandboxed processors or worker threads, and keep jobs idempotent.</p></div>
+</div>
+
+<h3>Scheduling and cron</h3>
+<p>Repeatable jobs must run <strong>once per schedule, not once per worker</strong>. Library schedulers (BullMQ repeatable jobs, Celery Beat, Sidekiq-cron or Enterprise periodic jobs) coordinate through the broker.</p>
+<ul>
+  <li><strong>Celery Beat must be a single process.</strong> Two Beats mean duplicate tasks.</li>
+  <li>Managed options: Kubernetes CronJob (set <code>concurrencyPolicy: Forbid</code>), EventBridge Scheduler, Cloud Scheduler, Azure Logic Apps or Functions timers. Chapter 42 covers distributed cron.</li>
+</ul>
+
+<h3>Worked example: supplier catalog sync</h3>
+<p>Illustrative numbers. Every night, sync catalogs for 4,000 suppliers. Each sync takes 5 to 60 s. Supplier APIs allow 5 req/s per supplier, and the shared egress proxy allows 50 req/s overall. Manual user-triggered syncs should run first.</p>
+<details class="try"><summary>Try it yourself first: dedup, priorities, concurrency and retries. Then reveal.</summary>
+<ul>
+  <li>Queue <code>catalog-sync</code> with a rate limiter. BullMQ's limiter caps job <em>starts</em>, so in practice you also rate-limit HTTP calls inside the job.</li>
+  <li>Job ID <code>sync:{supplierId}:{date}</code>, so it's deduplicated.</li>
+  <li>Manual syncs <code>priority: 1</code>; nightly ones <code>priority: 10</code>.</li>
+  <li>8 pods × concurrency 20 = 160 slots. Average job 20 s → 160 / 20 = 8 jobs/s → 4,000 jobs in ~8.3 minutes.</li>
+  <li>Retries: 5 attempts, exponential backoff from 30 s.</li>
+</ul>
+<pre><code>const connection = { host: "redis-jobs", port: 6379 };           // noeviction Redis
+export const syncQueue = new Queue("catalog-sync", { connection,
+  defaultJobOptions: { attempts: 5, backoff: { type: "exponential", delay: 30_000 },
+                       removeOnComplete: { age: 86_400 }, removeOnFail: { age: 7 * 86_400 } } });
+
+// Nightly scheduler: one repeatable job that fans out
+await syncQueue.add("nightly-fanout", {}, {
+  repeat: { pattern: "0 2 * * *", tz: "Asia/Kolkata" }, jobId: "nightly-fanout" });
+
+const worker = new Worker("catalog-sync", async (job) =&gt; {
+  if (job.name === "nightly-fanout") {
+    const suppliers = await db.listActiveSupplierIds();
+    const date = new Date().toISOString().slice(0, 10);
+    await syncQueue.addBulk(suppliers.map((id) =&gt; ({
+      name: "sync", data: { supplierId: id }, opts: { jobId: `sync:${id}:${date}`, priority: 10 } })));
+    return;
+  }
+  const { supplierId } = job.data;
+  const items = await fetchSupplierCatalog(supplierId, (pct) =&gt; job.updateProgress(pct));
+  await upsertCatalog(supplierId, items);                       // idempotent upsert
+}, { connection, concurrency: 20, limiter: { max: 50, duration: 1000 } });
+
+process.on("SIGTERM", async () =&gt; { await worker.close(); process.exit(0); }); // finish in-flight</code></pre>
+<p>The same in Celery:</p>
+<pre><code>app = Celery("sync", broker="amqp://rabbit//", backend="redis://redis/1")
+app.conf.update(task_acks_late=True, worker_prefetch_multiplier=1,
+                task_reject_on_worker_lost=True, timezone="Asia/Kolkata")
+app.conf.beat_schedule = {"nightly": {"task": "sync.fanout", "schedule": crontab(hour=2, minute=0)}}
+
+@app.task(name="sync.fanout")
+def fanout():
+    for sid in list_active_supplier_ids():
+        sync_supplier.apply_async(args=[sid], priority=5)
+
+@app.task(name="sync.supplier", bind=True, autoretry_for=(TransientError,),
+          retry_backoff=30, retry_backoff_max=1800, retry_jitter=True, max_retries=5,
+          rate_limit="5/s")                     # per-worker rate limit
+def sync_supplier(self, supplier_id):
+    upsert_catalog(supplier_id, fetch_supplier_catalog(supplier_id))</code></pre>
+<p>A PostgreSQL-backed queue core that works in any language:</p>
+<pre><code>-- Claim up to 10 jobs without blocking other workers
+WITH next AS (
+  SELECT id FROM jobs
+  WHERE status = 'queued' AND run_at &lt;= now()
+  ORDER BY priority, run_at
+  FOR UPDATE SKIP LOCKED
+  LIMIT 10
+)
+UPDATE jobs j SET status = 'running', locked_at = now(), attempts = attempts + 1
+FROM next WHERE j.id = next.id
+RETURNING j.*;</code></pre>
+<p><code>SKIP LOCKED</code> lets each worker skip rows another worker has locked, so workers never block each other or claim the same job.</p>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Tool</th><th>Language</th><th>Broker</th><th>Strengths</th><th>Weaknesses</th><th>Choose when</th></tr></thead><tbody>
+<tr><td>BullMQ</td><td>Node/TS (Python port)</td><td>Redis</td><td>Flows, rate limits, priorities, repeatable jobs</td><td>Needs dedicated <code>noeviction</code> Redis; memory bounds the backlog</td><td>Node.js services</td></tr>
+<tr><td>Celery</td><td>Python</td><td>RabbitMQ, Redis, SQS</td><td>Mature; chains and chords; Beat scheduler</td><td>Config pitfalls (acks_late, prefetch, ETA tasks)</td><td>Python services</td></tr>
+<tr><td>Sidekiq</td><td>Ruby</td><td>Redis</td><td>Fast, simple, great UI; Pro/Enterprise features</td><td>Advanced reliability features are paid</td><td>Ruby/Rails</td></tr>
+<tr><td>River / Oban / pg-boss / graphile-worker / Solid Queue</td><td>Go / Elixir / Node / Node / Ruby</td><td>PostgreSQL (DB)</td><td>Transactional enqueue; one less system</td><td>DB load at very high volume</td><td>You already run PostgreSQL; moderate volume</td></tr>
+<tr><td>Amazon SQS</td><td>Any</td><td>Managed</td><td>No ops, huge scale, DLQ, Lambda integration</td><td>No priorities; 15-min max delay; basic features</td><td>On AWS</td></tr>
+<tr><td>Google Pub/Sub / Cloud Tasks</td><td>Any</td><td>Managed</td><td>Push to HTTP handlers, retries, rate limits (Tasks)</td><td>GCP only</td><td>On GCP</td></tr>
+<tr><td>Azure Service Bus</td><td>Any</td><td>Managed</td><td>Sessions (ordering), scheduled messages, DLQ</td><td>Azure only</td><td>On Azure</td></tr>
+<tr><td>Temporal / Step Functions</td><td>Many</td><td>Managed or self-hosted</td><td>Durable multi-step workflows with state</td><td>Heavier than a job queue</td><td>Long-running workflows (Ch 34)</td></tr>
+</tbody></table></div>
+
+<div class="sort" data-id="c15-pick" data-title="Pick the job system" data-bins="BullMQ|Celery|DB-backed queue|Workflow engine">
+  <p>Which option fits each team best?</p>
+  <ul>
+    <li data-bin="BullMQ">A Node.js team needing priorities, rate limits and parent/child flows<span class="note">BullMQ's feature set, on a dedicated noeviction Redis.</span></li>
+    <li data-bin="Celery">A Django app needing periodic tasks and chains of tasks<span class="note">Python-native, with Beat and canvas workflows.</span></li>
+    <li data-bin="DB-backed queue">A Go service on PostgreSQL that must never commit an order without its follow-up job<span class="note">River enqueues in the same transaction: no dual write.</span></li>
+    <li data-bin="Workflow engine">A 7-step onboarding process over days, with compensation if KYC fails<span class="note">Durable multi-step state and compensation belong in Temporal or Step Functions.</span></li>
+    <li data-bin="DB-backed queue">A Rails app with modest volume that wants no extra infrastructure<span class="note">Solid Queue runs on the database you already have.</span></li>
+  </ul>
+</div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="c15-ban" data-title="Supplier API bans our IP">
+  <div class="step" data-step="start">
+    <p>Last week you scaled catalog-sync workers from 4 to 16 pods to finish the nightly run faster. Tonight a large supplier's API returns <code>429 Too Many Requests</code> with <code>Retry-After: 60</code>, then <code>403 Forbidden</code>. Their support says your IP is blocked for exceeding 5 req/s. Syncs for that supplier are all failing and retrying. What first?</p>
+    <button data-go="pause">Pause the queue (or that supplier's jobs) and reduce concurrency</button>
+    <button data-go="retry">Let retries continue; backoff will sort it out</button>
+    <button data-go="ip">Route traffic through a different egress IP</button>
+  </div>
+  <div class="step" data-step="retry" data-end="bad"><p>Hundreds of jobs keep retrying against an API that's already blocking you, which deepens the ban. Backoff spaces out each job, but 16 pods of jobs together still exceed the supplier's limit.</p></div>
+  <div class="step" data-step="ip" data-end="bad"><p>Dodging a rate limit by switching IPs gets you banned again, likely permanently, and breaks the supplier's terms. The problem is your request rate, not your address.</p></div>
+  <div class="step" data-step="pause">
+    <p>The failures stop and you contact the supplier to lift the block. How do you stop this happening the next time someone scales workers?</p>
+    <button data-go="shared">A rate limiter shared across all workers (queue limiter or Redis token bucket per supplier); respect <code>Retry-After</code>; backoff with jitter</button>
+    <button data-go="perworker">Set a per-worker rate limit of 5 req/s</button>
+  </div>
+  <div class="step" data-step="shared" data-end="good"><p>The limit now lives in one shared place, keyed per supplier, so the total stays at 5 req/s no matter how many pods run. Scaling workers adds capacity for other suppliers instead of multiplying load on one.</p></div>
+  <div class="step" data-step="perworker" data-end="bad"><p>A per-worker limit is exactly what broke: 16 workers × 5 req/s = 80 req/s. Celery's <code>rate_limit="5/s"</code> is per worker for this reason. The limit must be shared.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>What you see</th><th>Why it happens</th><th>Fix now</th><th>Fix for good</th></tr></thead><tbody>
+<tr><td>BullMQ jobs "stalled" and retried; some run twice; "job stalled more than allowable limit"</td><td>CPU-heavy synchronous code blocked the event loop, so the lock wasn't renewed</td><td>Lower concurrency; raise <code>lockDuration</code></td><td>Sandboxed processors or worker threads for CPU work; idempotent jobs</td></tr>
+<tr><td>After a worker OOMKill, reports never generated; no errors</td><td>Celery's default early ack: tasks acked on receipt, not completion</td><td>Re-run missing tasks from the source of truth</td><td><code>task_acks_late=True</code>, <code>task_reject_on_worker_lost=True</code>, <code>worker_prefetch_multiplier=1</code> for long tasks; idempotent tasks</td></tr>
+<tr><td>Customers get the nightly digest twice</td><td>Two Celery Beat processes after scaling (one per pod)</td><td>Scale Beat to exactly one</td><td>Singleton scheduler (separate deployment, <code>replicas: 1</code>, plus a lock) or a managed scheduler; idempotent per day</td></tr>
+<tr><td><code>OOM command not allowed when used memory &gt; 'maxmemory'</code> on enqueue</td><td>Completed jobs were never removed; millions of job hashes piled up</td><td><code>queue.clean</code> old completed jobs; raise memory temporarily</td><td><code>removeOnComplete</code> / <code>removeOnFail</code> with age limits; memory alerts; claim check for large payloads</td></tr>
+<tr><td>Supplier API returns 429, then 403</td><td>Scaling workers 4 → 16 multiplied request rate past the supplier's limit</td><td>Pause the queue; reduce concurrency</td><td>Shared rate limiter per supplier; respect <code>Retry-After</code>; backoff with jitter</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Pick the job system that fits your stack and durability needs, not the most popular one. Database-backed queues are underrated for transactional correctness.</li>
+<li>Every job type gets an idempotency strategy, a retry policy, a timeout, a concurrency limit and an owner.</li>
+<li>Isolate queues by workload: slow jobs must not starve fast ones. Use separate worker pools.</li>
+<li>Treat scheduled jobs as distributed-systems problems: a single scheduler, idempotent runs, handling for missed runs.</li>
+<li>Know when a job queue isn't enough: multi-step processes with compensation belong in a workflow engine (Chapter 34).</li>
+</ul></div>
+
+<div class="quiz" data-id="c15-visibility">
+  <p class="qq">An SQS job takes about 4 minutes, but the queue's visibility timeout is 30 seconds. What do you see?</p>
+  <ol>
+    <li>The job is cancelled after 30 seconds</li>
+    <li>Nothing. Visibility only matters for FIFO queues.</li>
+    <li data-correct>The message becomes visible again while the first worker is still running, so a second worker picks it up and the job runs more than once</li>
+  </ol>
+  <div class="why"><p>The visibility timeout is a lease, not a cancellation. Set it above the worst-case job time, or extend it with a heartbeat (<code>ChangeMessageVisibility</code>), and keep the job idempotent anyway, because at-least-once delivery means duplicates still happen.</p></div>
+</div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Job queue vs plain queue</div><div>Adds retries with backoff, delays, cron, priorities, rate limits, dedup, stalled detection, progress and dashboards.</div></div>
+  <div class="fc"><div>BullMQ / Sidekiq needs</div><div>A dedicated Redis with <code>noeviction</code>, and cleanup of completed jobs so memory doesn't fill.</div></div>
+  <div class="fc"><div>Celery at-least-once</div><div><code>task_acks_late=True</code>, <code>task_reject_on_worker_lost=True</code>, prefetch multiplier 1 for long tasks.</div></div>
+  <div class="fc"><div>SKIP LOCKED</div><div>Postgres workers claim rows others haven't locked, so many workers pull jobs without blocking or double-claiming.</div></div>
+  <div class="fc"><div>Little's Law for workers</div><div>Jobs/s × seconds per job = slots needed. 8 jobs/s × 20 s = 160 slots.</div></div>
+  <div class="fc"><div>Shared rate limit</div><div>Per-worker limits multiply when you scale. Put the limit in one shared place, keyed per downstream.</div></div>
+  <div class="fc"><div>Singleton scheduler</div><div>One Beat or cron leader only; make each scheduled run idempotent per period.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>What features distinguish a job queue from a plain message queue?</summary><div class="a">
+<p>A plain queue moves messages with acks and maybe a DLQ. A job queue is built around units of work and adds: retries with configurable backoff and jitter, max attempts with failed-job storage, delayed and scheduled (cron) jobs, priorities, concurrency limits per worker and queue, rate limiting toward downstream APIs, dedup by job ID, timeouts and stalled-job detection, progress and results, parent/child flows, dashboards, and graceful shutdown. It is an opinionated workflow tool for background work rather than a transport.</p>
+</div></details>
+<details class="q"><summary>Compare BullMQ, Celery and Sidekiq. What broker does each use and what are the pitfalls?</summary><div class="a">
+<ul>
+<li><strong>BullMQ</strong> (Node/TS) on Redis. Rich features. Pitfalls: needs a dedicated <code>noeviction</code> Redis; Redis memory bounds the backlog, so clean completed jobs; CPU-heavy work on the event loop blocks lock renewal and causes stalled, duplicated jobs.</li>
+<li><strong>Celery</strong> (Python) on RabbitMQ, Redis or SQS. Mature; Beat scheduler; chains and chords. Pitfalls: early ack by default (lost tasks on crash) unless <code>acks_late</code>; prefetch multiplier hoarding; ETA tasks held in worker memory; running more than one Beat duplicates schedules.</li>
+<li><strong>Sidekiq</strong> (Ruby) on Redis. Fast, multi-threaded, default retries, great UI. Pitfalls: basic fetch can lose in-progress jobs on crash; reliability (<code>super_fetch</code>), unique jobs, rate limiting and batches are in paid tiers; same Redis memory and eviction concerns.</li>
+</ul>
+</div></details>
+<details class="q"><summary>Why might you use PostgreSQL as a job queue? How does SKIP LOCKED help?</summary><div class="a">
+<p>If you already run PostgreSQL, a DB-backed queue (River, Oban, pg-boss, graphile-worker, Solid Queue) means one less system to operate, and crucially <strong>transactional enqueue</strong>: the job row commits atomically with the business data, so no dual-write gaps. You also get SQL visibility, backups and constraints for dedup.</p>
+<p><code>SELECT ... FOR UPDATE SKIP LOCKED LIMIT n</code> lets each worker lock a batch of queued rows while skipping rows other workers have locked, so many workers claim distinct jobs concurrently without waiting on each other. Limits: DB load and table bloat at very high volume; keep the table indexed on status and run_at and vacuumed.</p>
+</div></details>
+<details class="q"><summary>How do you make a job idempotent? Give an example.</summary><div class="a">
+<p>Make running it twice have the same effect as once:</p>
+<ul><li>Stable job ID from the business key so the queue dedupes enqueues: <code>invoice-pdf:{invoiceId}</code>.</li>
+<li>Check-then-act guarded by a unique constraint.</li>
+<li>Upserts instead of inserts.</li>
+<li>Idempotency keys on external calls.</li></ul>
+<p>Example: a PDF job for invoice 42 checks whether <code>invoices/42.pdf</code> already exists in storage (or a row in <code>invoice_pdfs</code> with a unique invoice ID) and skips if so; otherwise it renders, uploads to that deterministic key, and inserts the row with <code>ON CONFLICT DO NOTHING</code>. A payment job passes <code>Idempotency-Key: charge-order-42</code> so the provider returns the original result on a retry.</p>
+</div></details>
+<details class="q"><summary>A job runs twice occasionally. List possible causes.</summary><div class="a">
+<ul>
+<li>The worker crashed or was killed after doing the work but before acking.</li>
+<li>Visibility timeout or lock duration shorter than the job's run time.</li>
+<li>Stalled detection: an event loop blocked by CPU work couldn't renew the lock.</li>
+<li>A retry after a timeout where the first attempt actually succeeded (the downstream call completed but the response was lost).</li>
+<li>Duplicate enqueue: the producer retried, or there was no stable job ID.</li>
+<li>Two schedulers (two Beats, a CronJob without <code>concurrencyPolicy: Forbid</code>).</li>
+<li>Rebalances or redelivery during deploys without graceful shutdown.</li>
+</ul>
+<p>The real fix for all of them is idempotent jobs, plus tuning the specific cause.</p>
+</div></details>
+<details class="q"><summary>How would you rate-limit jobs that call a third-party API across many workers?</summary><div class="a">
+<p>The limit must be <strong>shared</strong>, not per worker, or it multiplies when you scale. Options: the job library's queue-level limiter (BullMQ <code>limiter</code>, which limits job starts); a Redis token bucket or sliding window keyed per downstream (per supplier) that each HTTP call must pass, implemented atomically in Lua; or a dedicated egress proxy that enforces the rate. Also cap concurrency per supplier (concurrent requests matter too), honour <code>429</code> and <code>Retry-After</code> by delaying the job rather than hot-retrying, and use exponential backoff with jitter. Use separate queues for big suppliers so one doesn't block others.</p>
+</div></details>
+<details class="q"><summary>How do you avoid duplicate execution of scheduled (cron) jobs?</summary><div class="a">
+<p>Run exactly one scheduler: a separate deployment with <code>replicas: 1</code>, plus leader election or a lock so a brief overlap during deploys can't double-fire. Or use a broker-coordinated scheduler (BullMQ repeatable jobs with a fixed job ID), or a managed one (EventBridge Scheduler, Cloud Scheduler, Kubernetes CronJob with <code>concurrencyPolicy: Forbid</code>).</p>
+<p>Then make each run idempotent per period: job ID <code>digest:{date}</code>, a "run for date X done" row with a unique constraint, or per-recipient dedup. Also decide how to handle missed runs (catch up or skip) and alert when a run doesn't happen.</p>
+</div></details>
+<details class="q"><summary>When would you use a workflow engine instead of a job queue?</summary><div class="a">
+<p>When the work is a multi-step, long-running process with state between steps: waiting for days or for human or external events, branching, timeouts per step, and compensation when a later step fails (a saga). With a job queue you'd hand-build that state machine across jobs, tables and retries, and it gets fragile. Temporal or Step Functions persist workflow state durably, resume after crashes, and give per-step retries, timers and visibility. For single independent tasks (send an email, render a PDF) a job queue is simpler and cheaper.</p>
+</div></details>
+</section>
+
+<div class="part-label">Chapter 16 · Event-Driven Architecture Basics</div>
+<section id="eda-basics" data-toc="Event-driven basics"><h2>Event-Driven Architecture Basics</h2>
+
+<h3>The idea</h3>
+<p>In an event-driven architecture (EDA), services announce <strong>facts</strong> such as <code>OrderPlaced</code> or <code>InvoiceApproved</code>, instead of telling each other what to do. Other services listen and react in their own way. A <strong>command</strong> (<code>CreateInvoice</code>, <code>SendEmail</code>) asks one specific receiver to act.</p>
+<p>Events loosen coupling: the publisher does not know who listens, so new reactions need no change to it. The price is immediacy and visibility. Work happens later, flows spread across services, and messages can arrive twice, late or out of order. To do EDA well you need to understand events vs commands, the kinds of events, and delivery guarantees.</p>
+
+<div class="callout analogy"><span class="lbl">Analogy</span><p>A command is phoning a plumber: "Come fix my sink at 3." You must know the plumber and wait for a yes or no. An event is a town announcement board: "The Sharma family moved into house 12." Nobody is told what to do. The postman updates his route and the newspaper sends an offer. When a pizza shop opens next month, it can start reading the board without the Sharmas changing anything.</p></div>
+
+<pre class="mermaid">
+flowchart LR
+  CO[Checkout service] -- publishes OrderPlaced --> BUS[Event bus / broker]
+  BUS --> INV[Invoice service]
+  BUS --> STK[Inventory service]
+  BUS --> EM[Email service]
+  BUS -.-> LOY["New: Loyalty service, no change to checkout"]
+</pre>
+
+<h3>Events vs commands vs queries</h3>
+<div class="tbl"><table><thead><tr><th></th><th>Command</th><th>Event</th><th>Query</th></tr></thead><tbody>
+<tr><td>Meaning</td><td>"Please do X"</td><td>"X happened"</td><td>"Tell me X"</td></tr>
+<tr><td>Naming</td><td>Imperative: <code>ApproveInvoice</code></td><td>Past tense: <code>InvoiceApproved</code></td><td><code>GetInvoice</code></td></tr>
+<tr><td>Receivers</td><td>Exactly one owner</td><td>Zero to many</td><td>One</td></tr>
+<tr><td>Can be rejected?</td><td>Yes</td><td>No, it already happened</td><td>N/A</td></tr>
+<tr><td>Coupling</td><td>Sender knows receiver</td><td>Publisher does not know subscribers</td><td>Caller knows callee</td></tr>
+<tr><td>Transport</td><td>Queue, RPC/HTTP</td><td>Topic / stream</td><td>HTTP/gRPC</td></tr>
+</tbody></table></div>
+<div class="callout key"><span class="lbl">Key idea</span><p>Test: can the receiver say no? If yes, it is a command. Events are facts; consumers may ignore them but cannot reject them.</p></div>
+
+<div class="quiz" data-id="eda16-1">
+  <p class="qq">Which message name is correctly a domain <em>event</em>?</p>
+  <ol>
+    <li>SendWelcomeEmail</li>
+    <li>ReserveStock</li>
+    <li data-correct>PaymentCaptured</li>
+    <li>GetOrder</li>
+  </ol>
+  <div class="why"><p>Past tense states a fact that already happened. The first two are commands (imperative, one owner, can be refused) and the last is a query. If you find yourself naming an event in the imperative, you are probably sending a disguised command.</p></div>
+</div>
+
+<h3>Kinds of events</h3>
+<p>Martin Fowler's "What do you mean by Event-Driven?" (2017) separates patterns people lump together.</p>
+<ol>
+<li><strong>Event notification:</strong> a thin message ("Order 42 changed"). Consumers call back for details. Small messages, but callback load and coupling to the source's API.</li>
+<li><strong>Event-carried state transfer:</strong> the event carries the data consumers need, so they keep a local copy and never call back. Fewer runtime dependencies, larger messages, duplicated data.</li>
+<li><strong>Event sourcing:</strong> events are the source of truth; state is derived by replaying them.</li>
+<li><strong>CQRS:</strong> separate write and read models, often linked by events.</li>
+</ol>
+<p>Also distinguish:</p>
+<ul>
+<li><strong>Domain events:</strong> business facts inside a service's model. Keep these private.</li>
+<li><strong>Integration events:</strong> public, versioned contracts for other services. Publish a stable subset.</li>
+<li><strong>Change events (CDC):</strong> row-level changes from a DB log. Useful plumbing, but they leak table structure, so wrap them into integration events where possible.</li>
+</ul>
+
+<div class="quiz" data-id="eda16-2">
+  <p class="qq">A consumer needs the customer's address when it receives <code>OrderPlaced</code>. With event-carried state transfer, how does it get it?</p>
+  <ol>
+    <li>It calls the customer service's API for every event</li>
+    <li data-correct>The address is in the event payload, or in the consumer's local copy built from earlier events</li>
+    <li>It reads the publisher's database</li>
+    <li>It asks the broker to look it up</li>
+  </ol>
+  <div class="why"><p>That is the point of the pattern: no callback, so the consumer works even when the source is down. The first option is event notification (thin event plus callback). Reading the publisher's database breaks ownership entirely.</p></div>
+</div>
+
+<h3>Benefits and costs</h3>
+<div class="grid2">
+<div><h4>Benefits</h4><ul><li>Loose coupling: add consumers without touching publishers</li><li>Resilience: a slow consumer does not hurt the publisher or others</li><li>Independent scaling; brokers absorb spikes</li><li>Auditability: a stream of business events is history</li><li>Real-time reactions into analytics, search, notifications</li></ul></div>
+<div><h4>Costs</h4><ul><li>Eventual consistency: the invoice exists a bit after <code>OrderPlaced</code></li><li>Harder to see the flow; needs tracing and catalogs (EventCatalog, AsyncAPI)</li><li>Duplicates, reordering and delays in every consumer</li><li>Schema evolution: events are contracts with unknown readers</li><li>Debugging and replay complexity</li><li>Hidden coupling on undocumented fields or timing: a distributed monolith in disguise</li></ul></div>
+</div>
+
+<h3>Delivery guarantees, carefully</h3>
+<div class="tbl"><table><thead><tr><th>Guarantee</th><th>How</th><th>Failure mode</th><th>Use for</th></tr></thead><tbody>
+<tr><td>At-most-once</td><td>Fire and forget, or ack before processing</td><td>Lost messages</td><td>Metrics samples, telemetry, presence updates superseded by the next one</td></tr>
+<tr><td>At-least-once</td><td>Ack after processing; redeliver without ack</td><td>Duplicates (consumer processes, crashes before ack)</td><td>Almost everything important, paired with idempotent consumers</td></tr>
+<tr><td>Exactly-once</td><td>Only inside one system or via idempotency</td><td>Cannot be guaranteed in general</td><td>See below</td></tr>
+</tbody></table></div>
+<p>Between independent systems on an unreliable network a sender cannot know whether the receiver processed a message (the Two Generals problem), so exactly-once <em>delivery</em> is not generally possible. What is achievable:</p>
+<ul>
+<li><strong>Exactly-once processing inside one system:</strong> Kafka transactions for read-process-write within Kafka; Flink checkpoints with transactional sinks.</li>
+<li><strong>Effectively-once end to end:</strong> at-least-once delivery plus idempotent processing (dedupe by message ID), or committing the result and the consumption position in one DB transaction.</li>
+</ul>
+<div class="callout key"><span class="lbl">The formula</span><p>At-least-once delivery + idempotent consumer = effectively-once. When a vendor says "exactly-once", ask: between which two points, and what happens to side effects outside your system?</p></div>
+
+<div class="quiz" data-id="eda16-3">
+  <p class="qq">A consumer processes a payment event, then crashes before sending the ack. The broker redelivers. Which guarantee is this, and what protects you?</p>
+  <ol>
+    <li>At-most-once; nothing is needed</li>
+    <li data-correct>At-least-once; an idempotent consumer, such as a dedup table keyed on event ID</li>
+    <li>Exactly-once; the broker guarantees a single effect</li>
+    <li>At-most-once; retry from the producer</li>
+  </ol>
+  <div class="why"><p>Ack-after-processing means no loss but possible duplicates. The broker cannot know your side effect happened, so the consumer must make reprocessing harmless. At-most-once would have acked first and lost the message on a crash.</p></div>
+</div>
+
+<h3>Making consumers idempotent</h3>
+<ol>
+<li><strong>Natural idempotency:</strong> "set status to SHIPPED" is safe. "Add 100 to balance" is not, but "apply payment P-123" can be if you record P-123.</li>
+<li><strong>Dedup table (inbox):</strong> store processed IDs under a unique constraint, in the same transaction as the business change.</li>
+<li><strong>Version checks:</strong> apply the event only if <code>event.version &gt; stored.version</code>. This also tolerates reordering for state-like events.</li>
+<li><strong>Idempotency keys for external calls:</strong> pass a key derived from the message (Stripe-style <code>Idempotency-Key</code>).</li>
+</ol>
+<pre><code>BEGIN;
+INSERT INTO processed_messages (consumer, message_id) VALUES ('billing', 'evt-9f2c'); -- fails if seen
+UPDATE accounts SET balance = balance + 100 WHERE id = 7;
+COMMIT;</code></pre>
+<p>A unique violation on the insert means it was already processed: skip and ack.</p>
+
+<div class="sort" data-id="eda16-sort" data-title="Naturally idempotent or not?" data-bins="Naturally idempotent|Needs a dedup mechanism">
+  <p>Which consumer operations are safe to repeat as they are?</p>
+  <ul>
+    <li data-bin="Naturally idempotent">Set order status to SHIPPED<span class="note">Applying it twice gives the same state.</span></li>
+    <li data-bin="Needs a dedup mechanism">Subtract 5 from stock<span class="note">Each repeat subtracts again. Record a movement ID with a unique constraint.</span></li>
+    <li data-bin="Needs a dedup mechanism">Send a confirmation email<span class="note">An external side effect repeats unless you track it or use an idempotency key.</span></li>
+    <li data-bin="Naturally idempotent">Upsert a customer profile by customer ID<span class="note">Overwrite semantics converge to one row (with a version check against stale data).</span></li>
+    <li data-bin="Needs a dedup mechanism">Charge a card<span class="note">A duplicate would double-charge; use the provider's idempotency key.</span></li>
+    <li data-bin="Naturally idempotent">Delete a cache entry<span class="note">Deleting an already missing key is harmless.</span></li>
+  </ul>
+</div>
+
+<h3>Ordering in EDA</h3>
+<ul>
+<li>Guarantee order per entity with partition keys or ordering keys.</li>
+<li>Make consumers robust to reordering where possible: version numbers, "latest version wins", or buffering.</li>
+<li>Avoid designs that need global ordering.</li>
+</ul>
+
+<h3>Choreography vs orchestration (preview)</h3>
+<div class="grid2">
+<div><h4>Choreography</h4><p>Each service reacts to events and emits new ones. No central brain. Simple for short flows; hard to see and change when long.</p></div>
+<div><h4>Orchestration</h4><p>A coordinator (workflow engine or saga orchestrator) sends commands and tracks state. Easier to see and manage; one more component to run.</p></div>
+</div>
+
+<div class="quiz" data-id="eda16-4">
+  <p class="qq">A flow spans 6 services across 5 teams and nobody can explain the full sequence. What is the best next move?</p>
+  <ol>
+    <li>Add more events so each team can react</li>
+    <li data-correct>Introduce an orchestrator (workflow engine) that owns the flow state, and keep events for facts</li>
+    <li>Move everything back to synchronous REST</li>
+    <li>Ask each team to document their own part only</li>
+  </ol>
+  <div class="why"><p>Choreography stops scaling when understanding the process needs a whiteboard and many teams. An orchestrator such as Temporal or Step Functions centralises the sequence and state. More events deepen the tangle, and per-team docs never show the end-to-end picture.</p></div>
+</div>
+
+<h3>Worked example: designing order events</h3>
+<p>Illustrative. A restaurant places a purchase order. The supplier confirms, inventory expects stock, goods arrive (GRN), the invoice is matched, accounting posts it.</p>
+<div class="tbl"><table><thead><tr><th>Event</th><th>Owner</th><th>Key</th><th>Payload</th><th>Consumers</th></tr></thead><tbody>
+<tr><td>PurchaseOrderPlaced.v1</td><td>Procurement</td><td>poId</td><td>tenant, supplier, lines, expected date</td><td>Supplier portal, Inventory, Analytics</td></tr>
+<tr><td>PurchaseOrderConfirmed.v1</td><td>Supplier portal</td><td>poId</td><td>confirmed lines, delivery date</td><td>Procurement, Notifications</td></tr>
+<tr><td>GoodsReceived.v1</td><td>Inventory</td><td>poId</td><td>received quantities, batch numbers</td><td>Invoicing (3-way match), Analytics</td></tr>
+<tr><td>InvoiceMatched.v1</td><td>Invoicing</td><td>invoiceId</td><td>poId, amounts, variances</td><td>Accounting sync, Notifications</td></tr>
+</tbody></table></div>
+<details class="try"><summary>Try it yourself first: what fields belong in the event envelope so any consumer can dedupe, order and trace it?</summary>
+<pre><code>{
+  "eventId": "01JDQ8Z7K3T6Q8W2V9M4N5P6R7",   // dedupe key
+  "type": "GoodsReceived",
+  "version": 1,                              // schema version
+  "source": "inventory-service",
+  "occurredAt": "2026-11-27T05:12:33.120Z",
+  "tenantId": "t_812",
+  "subject": "po_55120",
+  "entityVersion": 4,                        // for ordering / stale checks
+  "traceparent": "00-4bf92f35...-00f067aa0ba902b7-01",
+  "data": { "poId": "po_55120",
+    "lines": [{ "sku": "PANEER-1KG", "orderedQty": 20, "receivedQty": 18, "batch": "B-7781" }] }
+}</code></pre>
+<p>This follows the spirit of the CNCF CloudEvents spec (<code>id</code>, <code>source</code>, <code>type</code>, <code>time</code>, <code>subject</code>), so tools can route and trace events across systems.</p>
+<p>An idempotent consumer that combines an inbox with a version check (TypeScript and PostgreSQL):</p>
+<pre><code>export async function onGoodsReceived(evt: GoodsReceivedEvent) {
+  await db.tx(async (t) =&gt; {
+    const fresh = await t.result(
+      `INSERT INTO inbox(consumer, event_id) VALUES ('invoicing', $1) ON CONFLICT DO NOTHING`,
+      [evt.eventId]);
+    if (fresh.rowCount === 0) return;                 // duplicate delivery: skip
+
+    const updated = await t.result(
+      `UPDATE po_receipts SET lines = $2, entity_version = $3
+        WHERE po_id = $1 AND entity_version &lt; $3`,
+      [evt.data.poId, evt.data.lines, evt.entityVersion]);
+    if (updated.rowCount === 0) {
+      await t.none(`INSERT INTO po_receipts(po_id, lines, entity_version) VALUES ($1,$2,$3)
+                    ON CONFLICT (po_id) DO NOTHING`,
+        [evt.data.poId, evt.data.lines, evt.entityVersion]);
+    }
+    await t.none(`SELECT enqueue_match_job($1)`, [evt.data.poId]);  // same transaction
+  });
+}</code></pre>
+<p>The same idea in Python with SQLAlchemy:</p>
+<pre><code>def on_goods_received(evt: dict, session):
+    with session.begin():
+        inserted = session.execute(text(
+            "INSERT INTO inbox(consumer, event_id) VALUES ('invoicing', :id) ON CONFLICT DO NOTHING"),
+            {"id": evt["eventId"]}).rowcount
+        if not inserted:
+            return   # already processed
+        session.execute(text("""
+            INSERT INTO po_receipts(po_id, lines, entity_version) VALUES (:po, :lines, :v)
+            ON CONFLICT (po_id) DO UPDATE SET lines = EXCLUDED.lines,
+                entity_version = EXCLUDED.entity_version
+            WHERE po_receipts.entity_version &lt; EXCLUDED.entity_version"""),
+            {"po": evt["data"]["poId"], "lines": json.dumps(evt["data"]["lines"]),
+             "v": evt["entityVersion"]})</code></pre>
+<p>The inbox insert, the business change and the follow-up job all commit or roll back together, so a crash anywhere is safe to redeliver.</p>
+</details>
+
+<h3>Tools compared</h3>
+<div class="tbl"><table><thead><tr><th>Category</th><th>Options</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Event backbone (stream)</td><td>Kafka, Redpanda, Pulsar, Kinesis, Event Hubs</td><td>Replay, high volume, many consumers</td></tr>
+<tr><td>Pub/sub routing</td><td>SNS, Google Pub/Sub, Azure Event Grid, RabbitMQ topic exchanges, NATS</td><td>Fan-out with filtering</td></tr>
+<tr><td>Event bus with rules and SaaS integrations</td><td>AWS EventBridge, Azure Event Grid</td><td>Content-based routing, schema discovery, scheduler</td></tr>
+<tr><td>Schema management</td><td>Confluent Schema Registry, Apicurio, AWS Glue Schema Registry, EventBridge Schema Registry</td><td>Compatibility rules for evolving events</td></tr>
+<tr><td>Specs and catalogs</td><td>AsyncAPI, CloudEvents, EventCatalog</td><td>Document events like APIs</td></tr>
+<tr><td>Outbox / CDC</td><td>Debezium, cloud CDC services, custom relays</td><td>Reliable publishing</td></tr>
+<tr><td>Workflow / orchestration</td><td>Temporal, Step Functions, Camunda, Durable Functions</td><td>When choreography gets too complex</td></tr>
+</tbody></table></div>
+
+<h3>Production problems and fixes</h3>
+<div class="scenario" data-id="eda16-ghost" data-title="Confirmation emails for orders that don't exist">
+  <div class="step" data-step="start">
+    <p>Support reports customers received "order confirmed" emails, but the orders are not in the database. The logs show the checkout service publishes <code>OrderPlaced</code> right before <code>COMMIT</code>, and the commit sometimes fails on a constraint. What do you do first?</p>
+    <button data-go="apology">Send apologies and reconcile affected orders against emails sent</button>
+    <button data-go="removeevent">Stop publishing events and call the email service directly</button>
+    <button data-go="sleep">Add a 2-second delay before publishing</button>
+  </div>
+  <div class="step" data-step="removeevent" data-end="bad"><p>Calling email synchronously still happens before the commit result is known, so ghost emails remain, and you lose the decoupling that events gave you.</p></div>
+  <div class="step" data-step="sleep" data-end="bad"><p>A delay does not tie the event to the transaction outcome. It shrinks the race but a slow commit or rollback still produces ghosts, and it adds latency to every order.</p></div>
+  <div class="step" data-step="apology">
+    <p>Customers are informed and records reconciled. What is the permanent fix?</p>
+    <button data-go="outbox">Transactional outbox: write the event to an outbox table in the same transaction; a relay publishes after commit</button>
+    <button data-go="retrypub">Publish, and retry the DB commit until it succeeds</button>
+  </div>
+  <div class="step" data-step="outbox" data-end="good"><p>The event row and the order row commit atomically, so an event exists only if the order does. A relay (polling or Debezium CDC) publishes after commit with at-least-once delivery, which idempotent consumers already handle.</p></div>
+  <div class="step" data-step="retrypub" data-end="meh"><p>Retrying the commit cannot help when the cause is a real constraint failure, and a crash between publish and commit still leaves the two out of sync. Atomicity needs the outbox.</p></div>
+</div>
+
+<div class="tbl"><table><thead><tr><th>Symptom</th><th>Cause</th><th>Fix now / for good</th></tr></thead><tbody>
+<tr><td>Stock counts drift low</td><td>Redelivered <code>GoodsIssued</code> events applied twice ("subtract quantity")</td><td>Recompute from source records. For good: inbox table keyed by event ID in the same transaction, or "record movement M-123" with a unique constraint</td></tr>
+<tr><td>Finance consumer silently records zeros after <code>amount</code> renamed to <code>totalAmount</code></td><td>Breaking contract change, no registry or compatibility checks, consumer defaulted missing field to 0</td><td>Backfill and restore the old field. For good: schema registry with backward compatibility, additive changes only, new event version for breaking changes, consumer-driven contract tests, catalog with owners</td></tr>
+<tr><td>Broker traffic up 50x; two services ping-pong</td><td>A reacts to <code>CustomerUpdated</code> by updating a field, emitting another, and B does the same</td><td>Pause one consumer. For good: emit only on real state change, carry a causation ID and ignore self-caused events, review flows for cycles</td></tr>
+<tr><td>"Where did my order get stuck?" and five teams investigate</td><td>Choreographed flow with no end-to-end visibility</td><td>Trace logs by hand. For good: propagate trace context, build a process-tracking view or use an orchestrator, alert on "order without invoice after 15 min"</td></tr>
+</tbody></table></div>
+
+<div class="quiz" data-id="eda16-5">
+  <p class="qq">You must rename an event field that unknown consumers may read. What is the safest approach?</p>
+  <ol>
+    <li>Rename it and announce in a team chat</li>
+    <li data-correct>Add the new field while keeping the old one, run compatibility checks, and publish a new event version for a true breaking change</li>
+    <li>Rename it and make consumers default missing fields to zero</li>
+    <li>Delete the old event type and publish a new one the same day</li>
+  </ol>
+  <div class="why"><p>Events are contracts with unknown readers. Additive, backward-compatible changes (checked in a schema registry) let old consumers keep working while they migrate; a breaking change gets a new version run in parallel. Silent defaults, as in option 3, are exactly how finance recorded zeros.</p></div>
+</div>
+
+<div class="callout senior"><span class="lbl">The senior view</span>
+<ul>
+<li>Use events for facts and commands for requests. Naming them properly clarifies ownership.</li>
+<li>Publish integration events deliberately: stable, versioned, documented and owned. Do not leak database rows as your public contract.</li>
+<li>Default to at-least-once plus idempotency. Be suspicious of "exactly-once" claims and ask where the boundary is.</li>
+<li>Plan observability from day one: correlation IDs, trace propagation, event catalogs and "stuck process" alerts.</li>
+<li>Know when to stop choreographing: if understanding a flow needs a whiteboard and five teams, introduce orchestration.</li>
+</ul></div>
+
+<div class="order" data-id="eda16-order" data-title="Safe event handling in a consumer">
+  <p>Put these steps of a robust at-least-once consumer in order.</p>
+  <ol><li>Receive the event from the broker</li><li>Begin a DB transaction</li><li>Insert the event ID into the inbox (skip if it already exists)</li><li>Apply the business change, checking the entity version</li><li>Commit the transaction</li><li>Ack the message to the broker</li></ol>
+  <div class="why"><p>The inbox insert and business change commit atomically, so a duplicate is detected and skipped. Ack comes last: if the consumer crashes before it, the broker redelivers and the inbox makes that harmless. Acking first would risk losing the message.</p></div>
+</div>
+
+<h3>Key ideas</h3>
+<div class="flash">
+  <div class="fc"><div>Event vs command</div><div>Events state facts in past tense with zero to many listeners and cannot be rejected. Commands request an action from one owner and can be refused.</div></div>
+  <div class="fc"><div>Event notification vs state transfer</div><div>Notification is thin and needs a callback. State transfer carries the data so consumers keep a local copy, at the cost of larger payloads.</div></div>
+  <div class="fc"><div>At-least-once + idempotent = ?</div><div>Effectively-once. True exactly-once delivery is not generally possible between independent systems.</div></div>
+  <div class="fc"><div>Inbox pattern</div><div>Record processed event IDs under a unique constraint in the same transaction as the business change to skip duplicates.</div></div>
+  <div class="fc"><div>How to order events</div><div>Order per entity with partition keys and tolerate reordering with entity versions. Avoid global ordering.</div></div>
+  <div class="fc"><div>Events are contracts</div><div>Version them, register schemas, change additively and document owners.</div></div>
+  <div class="fc"><div>Choreography vs orchestration</div><div>Choreography is reactive with no central brain, good for short flows. Orchestration uses a coordinator that sends commands and tracks state, better for long ones.</div></div>
+</div>
+
+<h3>Interview questions</h3>
+<details class="q"><summary>What is the difference between an event and a command? How do you name each?</summary><div class="a">
+<p>A command asks one owner to do something and can be rejected, so it is named in the imperative (<code>ApproveInvoice</code>). An event states a fact that has already happened, goes to zero or more listeners, and cannot be rejected, so it is named in the past tense (<code>InvoiceApproved</code>).</p>
+<p>The test is whether the receiver can say no. Naming matters because it exposes ownership: the service that owns the fact publishes it, the service that owns the action receives the command.</p>
+</div></details>
+<details class="q"><summary>Compare event notification and event-carried state transfer. What are the trade-offs?</summary><div class="a">
+<p><strong>Notification:</strong> a thin event ("Order 42 changed"); consumers call back for details. Small messages and the source stays the single truth, but you get callback load, runtime dependency on the source, and coupling to its API.</p>
+<p><strong>State transfer:</strong> the event carries the data, and consumers keep a local copy. No callbacks and better resilience when the source is down, but larger messages, duplicated data, and a need to handle versions and staleness.</p>
+<p>I pick state transfer when consumers need the data reliably and often, and notification when payloads are big or sensitive.</p>
+</div></details>
+<details class="q"><summary>Explain at-most-once, at-least-once and exactly-once delivery. Why is exactly-once delivery hard?</summary><div class="a">
+<ul>
+<li><strong>At-most-once:</strong> ack before processing or fire and forget; messages can be lost. Fine for telemetry.</li>
+<li><strong>At-least-once:</strong> ack after processing; no loss but duplicates when a crash happens before the ack.</li>
+<li><strong>Exactly-once:</strong> each message has one effect.</li>
+</ul>
+<p>It is hard because over an unreliable network the sender cannot tell whether the receiver processed a message or only the ack was lost (Two Generals problem). Achievable versions are exactly-once processing within one system (Kafka transactions, Flink checkpoints) and effectively-once end to end via at-least-once plus idempotency. Ask where the boundary is and what happens to outside side effects.</p>
+</div></details>
+<details class="q"><summary>How do you make a consumer idempotent? Give two techniques.</summary><div class="a">
+<p><strong>Dedup table (inbox):</strong> insert the event ID under a unique constraint in the same transaction as the business change; a conflict means skip and ack.</p>
+<p><strong>Version check:</strong> apply only if <code>event.version</code> is greater than the stored version, which also handles out-of-order delivery.</p>
+<p>Others: make the operation naturally idempotent (set state, apply payment P-123 recorded by ID), and pass idempotency keys derived from the message to external APIs such as payment providers.</p>
+</div></details>
+<details class="q"><summary>What problems does event-driven architecture introduce, and how do you mitigate them?</summary><div class="a">
+<ul>
+<li><strong>Eventual consistency:</strong> design the UX for it, and show pending states.</li>
+<li><strong>Hard-to-see flows:</strong> trace context in events, event catalogs, AsyncAPI, "stuck process" alerts.</li>
+<li><strong>Duplicates, reordering, delay:</strong> idempotent consumers, versions, partition keys.</li>
+<li><strong>Schema evolution:</strong> registry, additive changes, new versions for breaks, contract tests.</li>
+<li><strong>Debugging and replay:</strong> correlation IDs, dead-letter queues, replay tooling.</li>
+<li><strong>Hidden coupling:</strong> document and own every event; do not rely on undocumented fields or timing.</li>
+</ul>
+</div></details>
+<details class="q"><summary>How do you evolve an event schema without breaking unknown consumers?</summary><div class="a">
+<p>Treat the event as a public contract. Register schemas in a registry (Confluent, Apicurio, Glue, EventBridge) with a backward compatibility rule enforced in CI. Make additive changes only: add optional fields, never rename or remove or change types. For a true breaking change, publish a new event version (<code>.v2</code>) in parallel and deprecate the old one with a date.</p>
+<p>Consumers should ignore unknown fields and never default missing required ones silently. Use consumer-driven contract tests and an event catalog that lists owners and known consumers.</p>
+</div></details>
+<details class="q"><summary>When would you choose orchestration over choreography?</summary><div class="a">
+<p>When the process is long-running or multi-step with state between steps: waiting for days or for human or external events, branching, per-step timeouts, and compensation when a later step fails. A workflow engine (Temporal, Step Functions, Camunda) gives visibility, retries and a single place to change the flow.</p>
+<p>Choreography is fine for short, fan-out style reactions with few teams. If understanding the flow needs a whiteboard and five teams, switch to orchestration for that flow and keep events for facts.</p>
+</div></details>
+<details class="q"><summary>How do you avoid publishing an event for a transaction that later rolls back?</summary><div class="a">
+<p>Use the transactional outbox. In the same DB transaction that changes the business data, insert the event into an outbox table. After commit, a relay (a polling job or CDC such as Debezium) publishes rows to the broker and marks them sent. The event exists only if the data change committed.</p>
+<p>This gives at-least-once publishing, so consumers must be idempotent (inbox or version checks). Publishing before commit, or doing a DB write and a broker publish as two separate steps, always leaves a failure window.</p>
+</div></details>
+</section>
